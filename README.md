@@ -2,7 +2,7 @@
 
 Rift73 | Technical report | 13 December 2026
 
-[Typeset paper (PDF)](FlashRelay.pdf) · [Architecture](flashrelay_arch.py) · [TensorRT converter](converter/README.md) · [License](LICENSE)
+[Typeset paper (PDF)](FlashRelay.pdf) · [Research compendium (PDF)](research.pdf) · [Architecture](flashrelay_arch.py) · [TensorRT converter](converter/README.md) · [License](LICENSE)
 
 Diagrams are embedded below; the PDF contains the typeset figures.
 
