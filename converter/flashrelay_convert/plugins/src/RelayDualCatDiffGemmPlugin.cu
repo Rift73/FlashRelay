@@ -1,0 +1,368 @@
+#include "rd_plugin_common.h"
+// Cycle-9 Multi-Arch (SM75..SM120) Fused CatDiff + GEMM + Residual Y_state TRT IPluginV3
+// Eliminates 85-170 MB cat_d intermediate + both Myelin Reshape copies with exact FP16-rounded diff math!
+// Inputs:
+//   0: y_state [1, H2, W2, 128] FP16
+//   1: z0      [1, H2, W2, 128] FP16
+//   2: h1      [1, H2, W2, 128] FP16
+//   3: h2      [1, H2, W2, 128] FP16
+//   4: u       [1, H2, W2, 128] FP16
+//   5: w_all   [N_TERMS, 128, 128] FP16 (row-major [N_TERMS, N_out=128, K_in=128] = each W_k^T!)
+//   6 (if n_extra >= 1): du1 [1, H2, W2, 128] FP16
+//   7 (if n_extra >= 2): du2 [1, H2, W2, 128] FP16
+// Output:
+//   0: x5_prime [1, H2, W2, 128] FP16
+#include <NvInfer.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstring>
+#include <new>
+
+namespace relaydual_catdiff_gemm {
+using namespace nvinfer1;
+
+__device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
+    unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(sm));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1,
+    float c0, float c1, float c2, float c3) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                   "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    float t0, t1, t2, t3;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                 : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                 : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a2), "r"(a3), "r"(b1), "f"(t0), "f"(t1), "f"(t2), "f"(t3));
+#endif
+}
+
+// XOR swizzle for 32-half (64-byte = 4x16B chunks) rows -> zero bank conflicts for ldmatrix & uint4 stores!
+__device__ __forceinline__ int swz32(int row, int col8) {
+    return col8 ^ (row & 3);
+}
+
+__device__ __forceinline__ uint4 sub_h8_fp32_rn(uint4 a, uint4 b) {
+    uint4 r;
+    __half2 const* pa = reinterpret_cast<__half2 const*>(&a);
+    __half2 const* pb = reinterpret_cast<__half2 const*>(&b);
+    __half2* pr = reinterpret_cast<__half2*>(&r);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fa = __half22float2(pa[i]);
+        float2 fb = __half22float2(pb[i]);
+        pr[i] = __floats2half2_rn(fa.x - fb.x, fa.y - fb.y);
+    }
+    return r;
+}
+
+__device__ __forceinline__ uint4 mix_d1_h8_fp32_rn(uint4 h2, uint4 u, uint4 z0, float delta_a) {
+    uint4 r;
+    __half2 const* ph2 = reinterpret_cast<__half2 const*>(&h2);
+    __half2 const* pu  = reinterpret_cast<__half2 const*>(&u);
+    __half2 const* pz  = reinterpret_cast<__half2 const*>(&z0);
+    __half2* pr = reinterpret_cast<__half2*>(&r);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float2 fh = __half22float2(ph2[i]);
+        float2 fu = __half22float2(pu[i]);
+        float2 fz = __half22float2(pz[i]);
+        float vx = 0.5f * (fh.x + fu.x) - fz.x;
+        float vy = 0.5f * (fh.y + fu.y) - fz.y;
+        if (delta_a != 0.0f) {
+            vx = fmaf(delta_a, fu.x - fh.x, vx);
+            vy = fmaf(delta_a, fu.y - fh.y, vy);
+        }
+        pr[i] = __floats2half2_rn(vx, vy);
+    }
+    return r;
+}
+
+template<int N_EXTRA, int SUB_MODE>
+__global__ __launch_bounds__(256, 2)
+void catdiff_gemm_bm128_bn128_bk32_kernel(
+    __half const* __restrict__ y_state,
+    __half const* __restrict__ z0,
+    __half const* __restrict__ h1,
+    __half const* __restrict__ h2,
+    __half const* __restrict__ u,
+    __half const* __restrict__ w_all, // [2+N_EXTRA, 128, 128] row-major (each [N=128, K=128])
+    __half const* __restrict__ du1,
+    __half const* __restrict__ du2,
+    __half* __restrict__ out,
+    int M,
+    float delta_a) {
+    constexpr int BM = 128, BN = 128, BK = 32;
+    constexpr int N_TERMS = 2 + N_EXTRA;
+    constexpr int K_SLICES = N_TERMS * 4; // 4 slices of BK=32 per 128-ch term
+
+    // Double-buffered SMEM: 2 * (128*32 + 128*32) * 2B = 32,768 B (fits SM75..SM120 with 2 CTAs/SM on SM86+!)
+    __shared__ __half smA[2][BM][BK];
+    __shared__ __half smB[2][BN][BK];
+
+    int const tid = threadIdx.x;
+    int const warp = tid >> 5;
+    int const lane = tid & 31;
+    int const wm = warp >> 1; // 0..3 -> 32 rows each
+    int const wn = warp & 1;  // 0..1 -> 64 cols each
+    int const m0 = blockIdx.x * BM;
+    if (m0 >= M) return;
+
+    float acc[2][8][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni)
+            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+
+    auto load_slice = [&](int ks, int st) RD_LAMBDA_INLINE {
+        int const term = ks >> 2;
+        int const k_off = (ks & 3) * BK; // 0, 32, 64, 96
+        // 256 threads load 512 uint4s of A (128x32) and 512 uint4s of B (128x32)
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int const u4_idx = tid + it * 256;
+            int const r = u4_idx >> 2;       // 0..127
+            int const c8 = u4_idx & 3;       // 0..3 (8-half chunk in 0..31)
+            int const gr = m0 + r;
+            uint4 valA = make_uint4(0, 0, 0, 0);
+            if (gr < M) {
+                size_t const off = static_cast<size_t>(gr) * 128 + k_off + c8 * 8;
+                if (term == 0) {
+                    uint4 vh1 = *reinterpret_cast<uint4 const*>(h1 + off);
+                    uint4 vz0 = *reinterpret_cast<uint4 const*>(z0 + off);
+                    valA = sub_h8_fp32_rn(vh1, vz0);
+                } else if (term == 1) {
+                    uint4 vh2 = *reinterpret_cast<uint4 const*>(h2 + off);
+                    uint4 vu  = *reinterpret_cast<uint4 const*>(u  + off);
+                    uint4 vz0 = *reinterpret_cast<uint4 const*>(z0 + off);
+                    valA = mix_d1_h8_fp32_rn(vh2, vu, vz0, delta_a);
+                } else if (term == 2) {
+                    if constexpr (N_EXTRA >= 1) {
+                        uint4 v1 = *reinterpret_cast<uint4 const*>(du1 + off);
+                        if constexpr (SUB_MODE == 1) {
+                            uint4 vu = *reinterpret_cast<uint4 const*>(u + off);
+                            valA = sub_h8_fp32_rn(v1, vu);
+                        } else {
+                            valA = v1;
+                        }
+                    }
+                } else {
+                    if constexpr (N_EXTRA >= 2) {
+                        uint4 v2 = *reinterpret_cast<uint4 const*>(du2 + off);
+                        if constexpr (SUB_MODE == 1) {
+                            uint4 v1 = *reinterpret_cast<uint4 const*>(du1 + off);
+                            valA = sub_h8_fp32_rn(v2, v1);
+                        } else {
+                            valA = v2;
+                        }
+                    }
+                }
+            }
+            reinterpret_cast<uint4*>(smA[st][r])[swz32(r, c8)] = valA;
+
+            // Load W_term[n=r, k=k_off + c8*8]
+            size_t const woff = (static_cast<size_t>(term) * 128 + r) * 128 + k_off + c8 * 8;
+            uint4 valB = *reinterpret_cast<uint4 const*>(w_all + woff);
+            reinterpret_cast<uint4*>(smB[st][r])[swz32(r, c8)] = valB;
+        }
+    };
+
+    auto compute_slice = [&](int st) RD_LAMBDA_INLINE {
+        #pragma unroll
+        for (int kh = 0; kh < 2; ++kh) { // two k=16 steps inside BK=32
+            unsigned a_frag[2][4];
+            #pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int const r = wm * 32 + mi * 16 + (lane & 15);
+                int const c8 = kh * 2 + (lane >> 4);
+                ldmatrix_x4(a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                            &smA[st][r][swz32(r, c8) * 8]);
+            }
+            #pragma unroll
+            for (int nj2 = 0; nj2 < 4; ++nj2) { // 4 x 16 = 64 cols per warp
+                int const nr = wn * 64 + nj2 * 16 + (lane & 15);
+                int const c8 = kh * 2 + (lane >> 4);
+                unsigned b0, b1, b2, b3;
+                ldmatrix_x4(b0, b1, b2, b3, &smB[st][nr][swz32(nr, c8) * 8]);
+                #pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    mma_m16n8k16_f32(
+                        acc[mi][nj2 * 2 + 0][0], acc[mi][nj2 * 2 + 0][1],
+                        acc[mi][nj2 * 2 + 0][2], acc[mi][nj2 * 2 + 0][3],
+                        a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                        b0, b2,
+                        acc[mi][nj2 * 2 + 0][0], acc[mi][nj2 * 2 + 0][1],
+                        acc[mi][nj2 * 2 + 0][2], acc[mi][nj2 * 2 + 0][3]);
+                    mma_m16n8k16_f32(
+                        acc[mi][nj2 * 2 + 1][0], acc[mi][nj2 * 2 + 1][1],
+                        acc[mi][nj2 * 2 + 1][2], acc[mi][nj2 * 2 + 1][3],
+                        a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
+                        b1, b3,
+                        acc[mi][nj2 * 2 + 1][0], acc[mi][nj2 * 2 + 1][1],
+                        acc[mi][nj2 * 2 + 1][2], acc[mi][nj2 * 2 + 1][3]);
+                }
+            }
+        }
+    };
+
+    load_slice(0, 0);
+    __syncthreads();
+    for (int ks = 0; ks < K_SLICES; ++ks) {
+        int const cur = ks & 1;
+        int const nxt = cur ^ 1;
+        if (ks + 1 < K_SLICES) {
+            load_slice(ks + 1, nxt);
+        }
+        compute_slice(cur);
+        __syncthreads();
+    }
+
+    // Epilogue: add y_state in FP32 (matching torch.addmm + FP16 store) and write directly to global out!
+    // m16n8 fragment mapping: row0 = lane>>2, row1 = row0 + 8; col = (lane&3)*2 (+0,+1)
+    int const r_in_16 = lane >> 2;
+    int const c_in_8  = (lane & 3) << 1;
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int const r0 = m0 + wm * 32 + mi * 16 + r_in_16;
+        int const r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            int const c0 = wn * 64 + ni * 8 + c_in_8;
+            if (r0 < M) {
+                __half2 y0 = *reinterpret_cast<__half2 const*>(y_state + static_cast<size_t>(r0) * 128 + c0);
+                float2 fy0 = __half22float2(y0);
+                *reinterpret_cast<__half2*>(out + static_cast<size_t>(r0) * 128 + c0) =
+                    __floats2half2_rn(fy0.x + acc[mi][ni][0], fy0.y + acc[mi][ni][1]);
+            }
+            if (r1 < M) {
+                __half2 y1 = *reinterpret_cast<__half2 const*>(y_state + static_cast<size_t>(r1) * 128 + c0);
+                float2 fy1 = __half22float2(y1);
+                *reinterpret_cast<__half2*>(out + static_cast<size_t>(r1) * 128 + c0) =
+                    __floats2half2_rn(fy1.x + acc[mi][ni][2], fy1.y + acc[mi][ni][3]);
+            }
+        }
+    }
+}
+
+class CatDiffGemmPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    int n_extra_;
+    float alpha_u_;
+    int sub_mode_;
+    PluginField f_[3];
+    PluginFieldCollection fc_;
+    void init_fields() {
+        f_[0] = {"n_extra", &n_extra_, PluginFieldType::kINT32, 1};
+        f_[1] = {"alpha_u", &alpha_u_, PluginFieldType::kFLOAT32, 1};
+        f_[2] = {"sub_mode", &sub_mode_, PluginFieldType::kINT32, 1};
+        fc_ = {3, f_};
+    }
+public:
+    CatDiffGemmPlugin(int ne, float au, int sm) : n_extra_(ne), alpha_u_(au), sub_mode_(sm) { init_fields(); }
+    IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
+        if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
+        if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
+        if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
+        return nullptr;
+    }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) CatDiffGemmPlugin(n_extra_, alpha_u_, sub_mode_); }
+    char const* getPluginName() const noexcept override { return "RelayDualCatDiffGemm_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override {
+        return io[pos].desc.format == TensorFormat::kLINEAR && io[pos].desc.type == DataType::kHALF;
+    }
+    int32_t getOutputDataTypes(DataType* dt, int32_t, DataType const*, int32_t) const noexcept override { dt[0] = DataType::kHALF; return 0; }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t, IExprBuilder&) noexcept override {
+        out[0] = in[0]; return 0;
+    }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
+                    void* const* out, void*, cudaStream_t stream) noexcept override {
+        int const M = static_cast<int>(inDesc[0].dims.d[0] * inDesc[0].dims.d[1] * inDesc[0].dims.d[2]);
+        float const delta_a = 0.5f * (alpha_u_ - 1.0f);
+        dim3 grid((M + 127) / 128, 1, 1);
+        auto const* ys = static_cast<__half const*>(in[0]);
+        auto const* z0 = static_cast<__half const*>(in[1]);
+        auto const* h1 = static_cast<__half const*>(in[2]);
+        auto const* h2 = static_cast<__half const*>(in[3]);
+        auto const* u  = static_cast<__half const*>(in[4]);
+        auto const* w  = static_cast<__half const*>(in[5]);
+        auto* o = static_cast<__half*>(out[0]);
+        if (n_extra_ == 0) {
+            catdiff_gemm_bm128_bn128_bk32_kernel<0, 0><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, nullptr, nullptr, o, M, delta_a);
+        } else if (n_extra_ == 1) {
+            auto const* du1 = static_cast<__half const*>(in[6]);
+            if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<1, 1><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a);
+            else                catdiff_gemm_bm128_bn128_bk32_kernel<1, 0><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a);
+        } else {
+            auto const* du1 = static_cast<__half const*>(in[6]);
+            auto const* du2 = static_cast<__half const*>(in[7]);
+            if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<2, 1><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
+            else                catdiff_gemm_bm128_bn128_bk32_kernel<2, 0><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+class Creator final : public IPluginCreatorV3One {
+    PluginField f_[3];
+    PluginFieldCollection fc_;
+public:
+    Creator() {
+        f_[0] = {"n_extra", nullptr, PluginFieldType::kINT32, 1};
+        f_[1] = {"alpha_u", nullptr, PluginFieldType::kFLOAT32, 1};
+        f_[2] = {"sub_mode", nullptr, PluginFieldType::kINT32, 1};
+        fc_ = {3, f_};
+    }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int ne = 0; float au = 1.0f; int sm = 0;
+        if (fc) {
+            for (int i = 0; i < fc->nbFields; ++i) {
+                if (!fc->fields[i].data || fc->fields[i].length != 1) continue;
+                if (!std::strcmp(fc->fields[i].name, "n_extra")) ne = *static_cast<int const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "alpha_u")) au = *static_cast<float const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "sub_mode")) sm = *static_cast<int const*>(fc->fields[i].data);
+            }
+        }
+        return new (std::nothrow) CatDiffGemmPlugin(ne, au, sm);
+    }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    char const* getPluginName() const noexcept override { return "RelayDualCatDiffGemm_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+};
+} // namespace relaydual_catdiff_gemm
+
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_catdiff(int32_t& count) noexcept {
+    static relaydual_catdiff_gemm::Creator c1;
+    static nvinfer1::IPluginCreatorInterface* const list[] = {&c1};
+    count = 1;
+    return list;
+}
+
+#ifndef RD_UNIFIED_PLUGIN_LIB
+extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return rd_get_creators_catdiff(nb);
+}
+extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+#endif

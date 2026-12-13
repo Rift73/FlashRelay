@@ -1,0 +1,610 @@
+#include "rd_plugin_common.h"
+// Cycle-8 RelayRefine SM120 Vectorized 16-Byte (uint4) Tail & Reconstruction Plugin Suite:
+//   1. RelayRefineTailIn_TRT        : body_up + side_up + full -> out(2,H,W,48) NHWC
+//   2. RelayRefineTailOut_TRT       : raw_t + full + sp0 + sp1 -> t_act(1,H,W,32), in_conv_in(1,H,W,64) NHWC
+//   3. RelayRefineTailOutSource_TRT : raw_t + full + sp0 + sp1 + G -> t_act(32), p_bar(16), src_b(128) NHWC
+//   4. RelayRefinePackPhaseIn_TRT   : t_act + dv_pu + full + p_bar -> in_conv_in(64) = [t_act + scale*PS_2(dv_pu), full, p_bar]
+#include <NvInfer.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <new>
+
+namespace relayrefine_tail {
+using namespace nvinfer1;
+
+__device__ __forceinline__ float exact_gelu(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+}
+
+__global__ __launch_bounds__(256, 4)
+void rr_tail_in_kernel(
+    __half const* __restrict__ body_up, __half const* __restrict__ side_up,
+    __half const* __restrict__ full, __half* __restrict__ out, int H, int W) {
+    constexpr int NUM_WARPS = 8;
+    __shared__ __half sm0[NUM_WARPS][4][48];
+    __shared__ __half sm1[NUM_WARPS][4][48];
+
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int const H2 = H >> 1, W2 = W >> 1;
+    int const tile = blockIdx.x * NUM_WARPS + warp;
+    if (tile >= H2 * W2) return;
+    int const iy = tile / W2, ix = tile - iy * W2, hw = H * W;
+
+    uint2 const bu = __ldg(reinterpret_cast<uint2 const*>(body_up + tile * 128) + lane);
+    __half const* bh = reinterpret_cast<__half const*>(&bu);
+    sm0[warp][0][lane] = bh[0]; sm0[warp][1][lane] = bh[1];
+    sm0[warp][2][lane] = bh[2]; sm0[warp][3][lane] = bh[3];
+
+    __half s00 = bh[0], s01 = bh[1], s10 = bh[2];
+    if (iy > 0 && ix > 0) {
+        uint2 const q = __ldg(reinterpret_cast<uint2 const*>(side_up + ((iy - 1) * W2 + (ix - 1)) * 128) + lane);
+        s00 = reinterpret_cast<__half const*>(&q)[3];
+    }
+    if (iy > 0) {
+        uint2 const q = __ldg(reinterpret_cast<uint2 const*>(side_up + ((iy - 1) * W2 + ix) * 128) + lane);
+        s01 = reinterpret_cast<__half const*>(&q)[2];
+    }
+    if (ix > 0) {
+        uint2 const q = __ldg(reinterpret_cast<uint2 const*>(side_up + (iy * W2 + (ix - 1)) * 128) + lane);
+        s10 = reinterpret_cast<__half const*>(&q)[1];
+    }
+    uint2 const q11 = __ldg(reinterpret_cast<uint2 const*>(side_up + tile * 128) + lane);
+    sm1[warp][0][lane] = s00; sm1[warp][1][lane] = s01;
+    sm1[warp][2][lane] = s10; sm1[warp][3][lane] = reinterpret_cast<__half const*>(&q11)[0];
+
+    int const y0 = iy << 1, x0 = ix << 1;
+    if (lane < 8) {
+        int const uv = lane >> 1, g = lane & 1;
+        int const pix = (y0 + (uv >> 1)) * W + (x0 + (uv & 1));
+        uint4 const fv = __ldg(reinterpret_cast<uint4 const*>(full + pix * 16) + g);
+        reinterpret_cast<uint4*>(&sm0[warp][uv][32])[g] = fv;
+        reinterpret_cast<uint4*>(&sm1[warp][uv][32])[g] = fv;
+    }
+    __syncwarp();
+    if (lane < 24) {
+        int const uv = lane / 6, g = lane - uv * 6;
+        int const pix = (y0 + (uv >> 1)) * W + (x0 + (uv & 1));
+        reinterpret_cast<uint4*>(out + pix * 48)[g] = reinterpret_cast<uint4 const*>(sm0[warp][uv])[g];
+        reinterpret_cast<uint4*>(out + (hw + pix) * 48)[g] = reinterpret_cast<uint4 const*>(sm1[warp][uv])[g];
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void rr_tail_out_kernel(
+    __half const* __restrict__ raw_t, __half const* __restrict__ full,
+    __half const* __restrict__ sp0, __half const* __restrict__ sp1,
+    __half* __restrict__ t_act, __half* __restrict__ in_conv_in, int H, int W) {
+    constexpr int NUM_WARPS = 8;
+    __shared__ __half sm_p[NUM_WARPS][4][16];
+
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int const H2 = H >> 1, W2 = W >> 1;
+    int const tile = blockIdx.x * NUM_WARPS + warp;
+    if (tile >= H2 * W2) return;
+    int const iy = tile / W2, ix = tile - iy * W2, hw = H * W;
+
+    if (lane < 16) {
+        uint2 const p0q = __ldg(reinterpret_cast<uint2 const*>(sp0 + tile * 64) + lane);
+        __half const* p0h = reinterpret_cast<__half const*>(&p0q);
+        __half b0 = p0h[0], b1 = p0h[1], b2 = p0h[2];
+        if (iy > 0 && ix > 0) {
+            uint2 const q = __ldg(reinterpret_cast<uint2 const*>(sp1 + ((iy - 1) * W2 + (ix - 1)) * 64) + lane);
+            b0 = __float2half_rn(0.5f * (__half2float(p0h[0]) + __half2float(reinterpret_cast<__half const*>(&q)[3])));
+        }
+        if (iy > 0) {
+            uint2 const q = __ldg(reinterpret_cast<uint2 const*>(sp1 + ((iy - 1) * W2 + ix) * 64) + lane);
+            b1 = __float2half_rn(0.5f * (__half2float(p0h[1]) + __half2float(reinterpret_cast<__half const*>(&q)[2])));
+        }
+        if (ix > 0) {
+            uint2 const q = __ldg(reinterpret_cast<uint2 const*>(sp1 + (iy * W2 + (ix - 1)) * 64) + lane);
+            b2 = __float2half_rn(0.5f * (__half2float(p0h[2]) + __half2float(reinterpret_cast<__half const*>(&q)[1])));
+        }
+        uint2 const q3 = __ldg(reinterpret_cast<uint2 const*>(sp1 + tile * 64) + lane);
+        sm_p[warp][0][lane] = b0; sm_p[warp][1][lane] = b1; sm_p[warp][2][lane] = b2;
+        sm_p[warp][3][lane] = __float2half_rn(0.5f * (__half2float(p0h[3]) + __half2float(reinterpret_cast<__half const*>(&q3)[0])));
+    }
+    __syncwarp();
+
+    int const uv = lane >> 3, g = lane & 7;
+    int const pix = ((iy << 1) + (uv >> 1)) * W + ((ix << 1) + (uv & 1));
+    uint4 out_v;
+    if (g < 4) {
+        uint4 const r0 = __ldg(reinterpret_cast<uint4 const*>(raw_t + pix * 32) + g);
+        uint4 const r1 = __ldg(reinterpret_cast<uint4 const*>(raw_t + (hw + pix) * 32) + g);
+        __half2 const* h0 = reinterpret_cast<__half2 const*>(&r0);
+        __half2 const* h1 = reinterpret_cast<__half2 const*>(&r1);
+        __half2* ho = reinterpret_cast<__half2*>(&out_v);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 const a = __half22float2(h0[k]), b = __half22float2(h1[k]);
+            ho[k] = __floats2half2_rn(0.5f * (exact_gelu(a.x) + exact_gelu(b.x)), 0.5f * (exact_gelu(a.y) + exact_gelu(b.y)));
+        }
+        reinterpret_cast<uint4*>(t_act + pix * 32)[g] = out_v;
+    } else if (g < 6) {
+        out_v = __ldg(reinterpret_cast<uint4 const*>(full + pix * 16) + (g - 4));
+    } else {
+        out_v = reinterpret_cast<uint4 const*>(sm_p[warp][uv])[g - 6];
+    }
+    reinterpret_cast<uint4*>(in_conv_in + pix * 64)[g] = out_v;
+}
+
+__global__ __launch_bounds__(256, 4)
+void rr_tail_out_source_kernel(
+    __half const* __restrict__ raw_t, __half const* __restrict__ full,
+    __half const* __restrict__ sp0, __half const* __restrict__ sp1, __half const* __restrict__ G,
+    __half* __restrict__ t_act, __half* __restrict__ p_bar, __half* __restrict__ src_out, int H, int W) {
+    constexpr int NUM_WARPS = 8;
+    __shared__ __half sm_p[NUM_WARPS][4][16];
+    __shared__ float sm_k[NUM_WARPS][4][32];
+    __shared__ float sm_h[NUM_WARPS][128];
+
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int const H2 = H >> 1, W2 = W >> 1;
+    int const tile = blockIdx.x * NUM_WARPS + warp;
+    if (tile >= H2 * W2) return;
+    int const iy = tile / W2, ix = tile - iy * W2, hw = H * W;
+
+    if (lane < 16) {
+        uint2 const p0q = __ldg(reinterpret_cast<uint2 const*>(sp0 + tile * 64) + lane);
+        __half const* p0h = reinterpret_cast<__half const*>(&p0q);
+        __half b0 = p0h[0], b1 = p0h[1], b2 = p0h[2];
+        if (iy > 0 && ix > 0) {
+            uint2 const q = __ldg(reinterpret_cast<uint2 const*>(sp1 + ((iy - 1) * W2 + (ix - 1)) * 64) + lane);
+            b0 = __float2half_rn(0.5f * (__half2float(p0h[0]) + __half2float(reinterpret_cast<__half const*>(&q)[3])));
+        }
+        if (iy > 0) {
+            uint2 const q = __ldg(reinterpret_cast<uint2 const*>(sp1 + ((iy - 1) * W2 + ix) * 64) + lane);
+            b1 = __float2half_rn(0.5f * (__half2float(p0h[1]) + __half2float(reinterpret_cast<__half const*>(&q)[2])));
+        }
+        if (ix > 0) {
+            uint2 const q = __ldg(reinterpret_cast<uint2 const*>(sp1 + (iy * W2 + (ix - 1)) * 64) + lane);
+            b2 = __float2half_rn(0.5f * (__half2float(p0h[2]) + __half2float(reinterpret_cast<__half const*>(&q)[1])));
+        }
+        uint2 const q3 = __ldg(reinterpret_cast<uint2 const*>(sp1 + tile * 64) + lane);
+        sm_p[warp][0][lane] = b0; sm_p[warp][1][lane] = b1; sm_p[warp][2][lane] = b2;
+        sm_p[warp][3][lane] = __float2half_rn(0.5f * (__half2float(p0h[3]) + __half2float(reinterpret_cast<__half const*>(&q3)[0])));
+    }
+    __syncwarp();
+
+    int const uv = lane >> 3, g = lane & 7;
+    int const pix = ((iy << 1) + (uv >> 1)) * W + ((ix << 1) + (uv & 1));
+    if (g < 4) {
+        uint4 const r0 = __ldg(reinterpret_cast<uint4 const*>(raw_t + pix * 32) + g);
+        uint4 const r1 = __ldg(reinterpret_cast<uint4 const*>(raw_t + (hw + pix) * 32) + g);
+        __half2 const* h0 = reinterpret_cast<__half2 const*>(&r0);
+        __half2 const* h1 = reinterpret_cast<__half2 const*>(&r1);
+        uint4 out_v; __half2* ho = reinterpret_cast<__half2*>(&out_v);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 const a = __half22float2(h0[k]), b = __half22float2(h1[k]);
+            __half2 const hv = __floats2half2_rn(0.5f * (exact_gelu(a.x) + exact_gelu(b.x)), 0.5f * (exact_gelu(a.y) + exact_gelu(b.y)));
+            ho[k] = hv;
+            if (g < 2) {
+                float2 const fv = __half22float2(hv);
+                sm_k[warp][uv][g * 8 + k * 2 + 0] = fv.x;
+                sm_k[warp][uv][g * 8 + k * 2 + 1] = fv.y;
+            }
+        }
+        reinterpret_cast<uint4*>(t_act + pix * 32)[g] = out_v;
+    } else if (g == 4) {
+        uint4 const fv = __ldg(reinterpret_cast<uint4 const*>(full + pix * 16));
+        __half2 const* hf = reinterpret_cast<__half2 const*>(&fv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 const ff = __half22float2(hf[k]);
+            sm_k[warp][uv][24 + k * 2 + 0] = ff.x;
+            sm_k[warp][uv][24 + k * 2 + 1] = ff.y;
+        }
+    } else if (g >= 6) {
+        uint4 const pv = reinterpret_cast<uint4 const*>(sm_p[warp][uv])[g - 6];
+        reinterpret_cast<uint4*>(p_bar + pix * 16)[g - 6] = pv;
+        if (g == 6) {
+            __half2 const* hp = reinterpret_cast<__half2 const*>(&pv);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 const fp = __half22float2(hp[k]);
+                sm_k[warp][uv][16 + k * 2 + 0] = fp.x;
+                sm_k[warp][uv][16 + k * 2 + 1] = fp.y;
+            }
+        }
+    }
+    __syncwarp();
+
+    float const k00 = sm_k[warp][0][lane], k01 = sm_k[warp][1][lane], k10 = sm_k[warp][2][lane], k11 = sm_k[warp][3][lane];
+    float const h0 = 0.5f * (k00 + k01 + k10 + k11), h1 = 0.5f * (k00 - k01 + k10 - k11);
+    float const h2 = 0.5f * (k00 + k01 - k10 - k11), h3 = 0.5f * (k00 - k01 - k10 + k11);
+    float hs = h0 + h1 + h2 + h3;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) hs += __shfl_xor_sync(0xffffffffu, hs, off);
+    float const hmean = hs * (1.0f / 128.0f);
+    float const d0 = h0 - hmean, d1 = h1 - hmean, d2 = h2 - hmean, d3 = h3 - hmean;
+    float hsq = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) hsq += __shfl_xor_sync(0xffffffffu, hsq, off);
+    float const hinv = rsqrtf(hsq * (1.0f / 128.0f) + 1e-5f);
+    sm_h[warp][lane + 0] = d0 * hinv; sm_h[warp][lane + 32] = d1 * hinv;
+    sm_h[warp][lane + 64] = d2 * hinv; sm_h[warp][lane + 96] = d3 * hinv;
+    __syncwarp();
+
+    uint2 const gq = __ldg(reinterpret_cast<uint2 const*>(G + tile * 128) + lane);
+    float2 const ga = __half22float2(*reinterpret_cast<__half2 const*>(&gq.x));
+    float2 const gb = __half22float2(*reinterpret_cast<__half2 const*>(&gq.y));
+    float gs = ga.x + ga.y + gb.x + gb.y;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) gs += __shfl_xor_sync(0xffffffffu, gs, off);
+    float const gmean = gs * (1.0f / 128.0f);
+    float const ev[4] = {ga.x - gmean, ga.y - gmean, gb.x - gmean, gb.y - gmean};
+    float gsq = ev[0]*ev[0] + ev[1]*ev[1] + ev[2]*ev[2] + ev[3]*ev[3];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) gsq += __shfl_xor_sync(0xffffffffu, gsq, off);
+    float const ginv = rsqrtf(gsq * (1.0f / 128.0f) + 1e-5f);
+    constexpr float C_G = 0.9354143466934853f, C_H = 0.3535533905932738f;
+    float out4[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int const c = lane * 4 + k, pidx = (73 * c + 19) & 127;
+        float const psgn = (__popc(c & 85) & 1) ? -1.0f : 1.0f;
+        out4[k] = C_G * (ev[k] * ginv) + C_H * (sm_h[warp][pidx] * psgn);
+    }
+    __half2 const lo = __floats2half2_rn(out4[0], out4[1]), hi = __floats2half2_rn(out4[2], out4[3]);
+    reinterpret_cast<uint2*>(src_out + tile * 128)[lane] = make_uint2(*reinterpret_cast<unsigned const*>(&lo), *reinterpret_cast<unsigned const*>(&hi));
+}
+
+__global__ __launch_bounds__(256, 4)
+void rr_pack_phase_in_kernel(
+    __half const* __restrict__ t_act, __half const* __restrict__ dv_pu,
+    __half const* __restrict__ full, __half const* __restrict__ p_bar,
+    __half* __restrict__ in_conv_in, int H, int W, float scale) {
+    constexpr int NUM_WARPS = 8;
+    int const warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int const H2 = H >> 1, W2 = W >> 1;
+    int const tile = blockIdx.x * NUM_WARPS + warp;
+    if (tile >= H2 * W2) return;
+    int const iy = tile / W2, ix = tile - iy * W2;
+    int const uv = lane >> 3, g = lane & 7;
+    int const pix = ((iy << 1) + (uv >> 1)) * W + ((ix << 1) + (uv & 1));
+
+    uint4 out_v;
+    if (g < 4) {
+        uint4 const tv = __ldg(reinterpret_cast<uint4 const*>(t_act + pix * 32) + g);
+        uint4 const dv = __ldg(reinterpret_cast<uint4 const*>(dv_pu + tile * 128 + uv * 32) + g);
+        __half2 const* ht = reinterpret_cast<__half2 const*>(&tv);
+        __half2 const* hd = reinterpret_cast<__half2 const*>(&dv);
+        __half2* ho = reinterpret_cast<__half2*>(&out_v);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 const a = __half22float2(ht[k]), b = __half22float2(hd[k]);
+            ho[k] = __floats2half2_rn(fmaf(scale, b.x, a.x), fmaf(scale, b.y, a.y));
+        }
+    } else if (g < 6) {
+        out_v = __ldg(reinterpret_cast<uint4 const*>(full + pix * 16) + (g - 4));
+    } else {
+        out_v = __ldg(reinterpret_cast<uint4 const*>(p_bar + pix * 16) + (g - 6));
+    }
+    reinterpret_cast<uint4*>(in_conv_in + pix * 64)[g] = out_v;
+}
+
+
+__global__ __launch_bounds__(256, 4)
+void rr_cat_diff_kernel(
+    __half const* __restrict__ h1, __half const* __restrict__ h2,
+    __half const* __restrict__ u, __half const* __restrict__ z0,
+    __half const* __restrict__ du, __half* __restrict__ out, int N, int has_du) {
+    int const idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int const total_u4 = N * 16; // 128 halves = 16 uint4 per token
+    if (idx >= total_u4) return;
+    int const tok = idx >> 4;
+    int const g = idx & 15;
+    int const out_stride = has_du ? 48 : 32; // uint4 stride (384 or 256 halves)
+    uint4 const qz = __ldg(reinterpret_cast<uint4 const*>(z0) + idx);
+    uint4 const q1 = __ldg(reinterpret_cast<uint4 const*>(h1) + idx);
+    uint4 const q2 = __ldg(reinterpret_cast<uint4 const*>(h2) + idx);
+    uint4 const qu = __ldg(reinterpret_cast<uint4 const*>(u) + idx);
+    __half2 const* hz = reinterpret_cast<__half2 const*>(&qz);
+    __half2 const* h1p = reinterpret_cast<__half2 const*>(&q1);
+    __half2 const* h2p = reinterpret_cast<__half2 const*>(&q2);
+    __half2 const* hup = reinterpret_cast<__half2 const*>(&qu);
+    uint4 o0, o1;
+    __half2* p0 = reinterpret_cast<__half2*>(&o0);
+    __half2* p1 = reinterpret_cast<__half2*>(&o1);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 const fz = __half22float2(hz[k]);
+        float2 const f1 = __half22float2(h1p[k]);
+        float2 const f2 = __half22float2(h2p[k]);
+        float2 const fu = __half22float2(hup[k]);
+        p0[k] = __floats2half2_rn(f1.x - fz.x, f1.y - fz.y);
+        p1[k] = __floats2half2_rn(0.5f * (f2.x + fu.x) - fz.x, 0.5f * (f2.y + fu.y) - fz.y);
+    }
+    uint4* dst = reinterpret_cast<uint4*>(out) + tok * out_stride;
+    dst[g] = o0;
+    dst[16 + g] = o1;
+    if (has_du) {
+        dst[32 + g] = __ldg(reinterpret_cast<uint4 const*>(du) + idx);
+    }
+}
+
+#define CAP_IFACE \
+    IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override { \
+        if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this); \
+        if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this); \
+        if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this); \
+        return nullptr; }
+
+class RRTailInPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    PluginFieldCollection fc_{0, nullptr};
+public:
+    CAP_IFACE
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailInPlugin(); }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    char const* getPluginName() const noexcept override { return "RelayRefineTailIn_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
+        if (!out || no != 1 || ni != 3) return 1; out[0] = DataType::kHALF; return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
+        if (!in || !out || ni != 3 || no != 1 || ns != 0) return 1;
+        out[0].nbDims = 4; out[0].d[0] = b.constant(2); out[0].d[1] = in[2].d[1]; out[0].d[2] = in[2].d[2]; out[0].d[3] = b.constant(48);
+        return 0;
+    }
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        return io && ni == 3 && no == 1 && p >= 0 && p < 4 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        return (ni == 3 && no == 1 && in[0].desc.dims.d[3] == 128 && in[1].desc.dims.d[3] == 128 && in[2].desc.dims.d[3] == 16) ? 0 : 1;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
+        int H = in[2].dims.d[1], W = in[2].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        rr_tail_in_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
+            static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+            static_cast<__half const*>(inputs[2]), static_cast<__half*>(outputs[0]), H, W);
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+class RRTailOutPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    PluginFieldCollection fc_{0, nullptr};
+public:
+    CAP_IFACE
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailOutPlugin(); }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    char const* getPluginName() const noexcept override { return "RelayRefineTailOut_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 2; }
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
+        if (!out || no != 2 || ni != 4) return 1; out[0] = out[1] = DataType::kHALF; return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
+        if (!in || !out || ni != 4 || no != 2 || ns != 0) return 1;
+        out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = in[1].d[1]; out[0].d[2] = in[1].d[2]; out[0].d[3] = b.constant(32);
+        out[1].nbDims = 4; out[1].d[0] = b.constant(1); out[1].d[1] = in[1].d[1]; out[1].d[2] = in[1].d[2]; out[1].d[3] = b.constant(64);
+        return 0;
+    }
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        return io && ni == 4 && no == 2 && p >= 0 && p < 6 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        return (ni == 4 && no == 2 && in[0].desc.dims.d[3] == 32 && in[1].desc.dims.d[3] == 16 && in[2].desc.dims.d[3] == 64 && in[3].desc.dims.d[3] == 64) ? 0 : 1;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
+        int H = in[1].dims.d[1], W = in[1].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        rr_tail_out_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
+            static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+            static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+            static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+class RRTailOutSourcePlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    PluginFieldCollection fc_{0, nullptr};
+public:
+    CAP_IFACE
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailOutSourcePlugin(); }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    char const* getPluginName() const noexcept override { return "RelayRefineTailOutSource_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 3; }
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
+        if (!out || no != 3 || ni != 5) return 1; out[0] = out[1] = out[2] = DataType::kHALF; return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
+        if (!in || !out || ni != 5 || no != 3 || ns != 0) return 1;
+        out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = in[1].d[1]; out[0].d[2] = in[1].d[2]; out[0].d[3] = b.constant(32);
+        out[1].nbDims = 4; out[1].d[0] = b.constant(1); out[1].d[1] = in[1].d[1]; out[1].d[2] = in[1].d[2]; out[1].d[3] = b.constant(16);
+        out[2] = in[4];
+        return 0;
+    }
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        return io && ni == 5 && no == 3 && p >= 0 && p < 8 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        return (ni == 5 && no == 3 && in[0].desc.dims.d[3] == 32 && in[1].desc.dims.d[3] == 16 && in[4].desc.dims.d[3] == 128) ? 0 : 1;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
+        int H = in[1].dims.d[1], W = in[1].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        rr_tail_out_source_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
+            static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+            static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+            static_cast<__half const*>(inputs[4]),
+            static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W);
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+class RRPackPhaseInPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    float scale_;
+    PluginField f_[1];
+    PluginFieldCollection fc_;
+    void init_f() { f_[0] = {"scale", &scale_, PluginFieldType::kFLOAT32, 1}; fc_ = {1, f_}; }
+public:
+    explicit RRPackPhaseInPlugin(float sc = 0.125f) : scale_(sc) { init_f(); }
+    CAP_IFACE
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRPackPhaseInPlugin(scale_); }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    char const* getPluginName() const noexcept override { return "RelayRefinePackPhaseIn_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
+        if (!out || no != 1 || ni != 4) return 1; out[0] = DataType::kHALF; return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
+        if (!in || !out || ni != 4 || no != 1 || ns != 0) return 1;
+        out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = in[0].d[1]; out[0].d[2] = in[0].d[2]; out[0].d[3] = b.constant(64);
+        return 0;
+    }
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        return io && ni == 4 && no == 1 && p >= 0 && p < 5 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        return (ni == 4 && no == 1 && in[0].desc.dims.d[3] == 32 && in[1].desc.dims.d[3] == 128 && in[2].desc.dims.d[3] == 16 && in[3].desc.dims.d[3] == 16) ? 0 : 1;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
+        int H = in[0].dims.d[1], W = in[0].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        rr_pack_phase_in_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
+            static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+            static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+            static_cast<__half*>(outputs[0]), H, W, scale_);
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+template <typename T, char const* NAME>
+class SimpleCreator final : public IPluginCreatorV3One {
+    PluginFieldCollection fc_{0, nullptr};
+public:
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const*, TensorRTPhase) noexcept override { return new (std::nothrow) T(); }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    char const* getPluginName() const noexcept override { return NAME; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+};
+
+class RRPackPhaseInCreator final : public IPluginCreatorV3One {
+    PluginField f_[1];
+    PluginFieldCollection fc_;
+public:
+    RRPackPhaseInCreator() { f_[0] = {"scale", nullptr, PluginFieldType::kFLOAT32, 1}; fc_ = {1, f_}; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        float sc = 0.125f;
+        if (fc) {
+            for (int i = 0; i < fc->nbFields; ++i) {
+                if (fc->fields[i].data && fc->fields[i].length == 1 && !std::strcmp(fc->fields[i].name, "scale"))
+                    sc = *static_cast<float const*>(fc->fields[i].data);
+            }
+        }
+        return new (std::nothrow) RRPackPhaseInPlugin(sc);
+    }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    char const* getPluginName() const noexcept override { return "RelayRefinePackPhaseIn_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+};
+
+
+class RRCatDiffPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    int has_du_;
+    PluginField f_[1];
+    PluginFieldCollection fc_;
+    void init_f() { f_[0] = {"has_du", &has_du_, PluginFieldType::kINT32, 1}; fc_ = {1, f_}; }
+    int ni_req() const { return has_du_ ? 5 : 4; }
+public:
+    explicit RRCatDiffPlugin(int hd = 0) : has_du_(hd) { init_f(); }
+    CAP_IFACE
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRCatDiffPlugin(has_du_); }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    char const* getPluginName() const noexcept override { return "RelayRefineCatDiff_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
+        if (!out || no != 1 || ni != ni_req()) return 1; out[0] = DataType::kHALF; return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
+        if (!in || !out || ni != ni_req() || no != 1 || ns != 0) return 1;
+        out[0] = in[0]; out[0].d[3] = b.constant(has_du_ ? 384 : 256); return 0;
+    }
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        return io && ni == ni_req() && no == 1 && p >= 0 && p < ni + 1 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        return (ni == ni_req() && no == 1 && in[0].desc.dims.d[3] == 128) ? 0 : 1;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
+        int N = in[0].dims.d[0] * in[0].dims.d[1] * in[0].dims.d[2];
+        int total_u4 = N * 16;
+        rr_cat_diff_kernel<<<(total_u4 + 255) / 256, 256, 0, stream>>>(
+            static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+            static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+            has_du_ ? static_cast<__half const*>(inputs[4]) : nullptr,
+            static_cast<__half*>(outputs[0]), N, has_du_);
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+class RRCatDiffCreator final : public IPluginCreatorV3One {
+    PluginField f_[1];
+    PluginFieldCollection fc_;
+public:
+    RRCatDiffCreator() { f_[0] = {"has_du", nullptr, PluginFieldType::kINT32, 1}; fc_ = {1, f_}; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int hd = 0;
+        if (fc) {
+            for (int i = 0; i < fc->nbFields; ++i) {
+                if (fc->fields[i].data && fc->fields[i].length == 1 && !std::strcmp(fc->fields[i].name, "has_du"))
+                    hd = *static_cast<int const*>(fc->fields[i].data);
+            }
+        }
+        return new (std::nothrow) RRCatDiffPlugin(hd);
+    }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    char const* getPluginName() const noexcept override { return "RelayRefineCatDiff_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+};
+
+static char const kTI[] = "RelayRefineTailIn_TRT";
+static char const kTO[] = "RelayRefineTailOut_TRT";
+static char const kTOS[] = "RelayRefineTailOutSource_TRT";
+} // namespace relayrefine_tail
+
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_refinetail(int32_t& count) noexcept {
+    static relayrefine_tail::SimpleCreator<relayrefine_tail::RRTailInPlugin, relayrefine_tail::kTI> c1;
+    static relayrefine_tail::SimpleCreator<relayrefine_tail::RRTailOutPlugin, relayrefine_tail::kTO> c2;
+    static relayrefine_tail::SimpleCreator<relayrefine_tail::RRTailOutSourcePlugin, relayrefine_tail::kTOS> c3;
+    static relayrefine_tail::RRPackPhaseInCreator c4;
+    static relayrefine_tail::RRCatDiffCreator c5;
+    static nvinfer1::IPluginCreatorInterface* const list[] = {&c1, &c2, &c3, &c4, &c5};
+    count = 5;
+    return list;
+}
+
+#ifndef RD_UNIFIED_PLUGIN_LIB
+extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return rd_get_creators_refinetail(nb);
+}
+extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+#endif

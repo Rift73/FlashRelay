@@ -1,0 +1,6 @@
+torch>=2.6
+numpy>=1.26
+onnx>=1.16
+safetensors>=0.4
+pillow>=10.0
+cuda-bindings>=12.6

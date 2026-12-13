@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.engine
+*.engine.unchecked
+*.engine.failed
+*.onnx
+*.o
+*.obj
+*.exp
+*.lib
+.DS_Store
+Thumbs.db
+converter/venv/
+converter/cache/

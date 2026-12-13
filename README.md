@@ -1,0 +1,175 @@
+# FlashRelay: Dual-Origin Bifocal Attention and Tile-Routed Context for Image Super-Resolution
+
+Rift73 | Technical report | 13 December 2026
+
+[Typeset paper (PDF)](FlashRelay.pdf) · [Architecture](flashrelay_arch.py) · [TensorRT converter](converter/README.md) · [License](LICENSE)
+
+Diagrams are embedded below; the PDF contains the typeset figures.
+
+### Abstract
+
+FlashRelay is a ×2 single-image super-resolution Transformer operating on half-resolution PixelUnshuffle-2 (PU2) token grids at two shifted origins, (0, 0) and (1, 1). Each trunk block applies split-head bifocal window attention—pairing local 8 × 8 windows with wide 32 × 32 windows—using stationary 2D relative Fourier bias factorized directly into query and key channels. Nine deeper blocks replace dense wide-window attention with tile-coarsened sparse routing (**Flash-IET**), which chains deterministic two-hop candidate selection (*Seed → Reuse → Explore*) with exact algebraic Fourier phase rotation across tile displacements. At the trunk exit, a zero-sort regional adaptive token dictionary (**Flash-ATD**) aggregates 64 soft-clustered atoms across 3 × 3 neighborhoods of 32 × 32 tiles. Trunk features pass through a 13-block multi-tap synthesis stage, merge with the (1, 1) auxiliary stream, and conclude with a two-block Haar-fed exit refinement tower and bicubic image skip. Low-fan-in structural parameters use inference-folded scale reparameterization (**SlowGain**) during training and fold losslessly into plain tensors at export. This report describes the architecture, training conditioning, and deployment workflow.
+
+```mermaid
+flowchart TB
+  X["RGB input (B x 3 x H x W)"] --> M["Mean shift + 3x3 LR stem (16 ch)"]
+  M --> P0["Origin (0,0) PU2 trunk<br/>C=128, H/2 x W/2"]
+  M --> P1["Origin (1,1) PU2 auxiliary stream<br/>phase crossings at G0, G2, G4, G5"]
+  P0 --> TRUNK["Residual trunk G0 - G4 (33 blocks)<br/>Bifocal W8 + W32 and 5x Flash-IET"]
+  P1 <-->|"phase crossings and reverse projections"| TRUNK
+  TRUNK --> ATD["Regional Flash-ATD<br/>64 atoms over 3x3 of 32x32 tiles"]
+  ATD --> G5["Synthesis stage G5 (13 blocks)<br/>LR feature-chart bridge, 4x Flash-IET, 3-tap readout"]
+  G5 --> TAIL["Dual-origin tail fusion<br/>origin (0,0) and (1,1) averaging"]
+  P1 --> TAIL
+  TAIL --> EXIT["Exit refinement tower (2 blocks)<br/>Haar feedback -> side-tapped Haar detail head"]
+  X -->|"2x bicubic image skip"| SUM["Sum and crop"]
+  EXIT --> SUM
+  SUM --> OUT["Restored RGB (B x 3 x 2H x 2W)"]
+```
+
+*Figure 1. FlashRelay data flow. Dual-origin PU2 tokenization drives a 33-block trunk with regional Flash-ATD, a 13-block multi-tap synthesis stage, and a two-block Haar exit refinement tower.*
+
+## 1  Overview and geometry
+
+For RGB input x of shape B × 3 × H × W, FlashRelay pads the input to a multiple of 4 (reflecting boundaries where valid), subtracts the RGB mean (0.4488, 0.4371, 0.4040), predicts a ×2 residual through a 48-block backbone, and adds a ×2 bicubic skip before cropping back to 2H × 2W:
+
+y = crop<sub>2H,2W</sub> [ R(x − μ) + Bicubic<sub>2×</sub>(x) ].   (1)
+
+| Property | Value |
+|---|---|
+| Factory / scale | `flashrelay(scale=2)` (×2) |
+| Token grid | Dual-origin PU2 (`H/2 × W/2`), origins `(0, 0)` and `(1, 1)` |
+| Channel width / FFN | 128 channels / 128-channel spatial-gated FFN |
+| Attention heads | 4 heads (`d_qk = 24` + 8 Fourier lanes, `d_v = 32`) |
+| Trunk groups (`G0–G4`) | 5 groups, depths `(7, 6, 7, 6, 7)` — 33 blocks |
+| Synthesis stage (`G5`) | 13 blocks with 3-tap residual readout |
+| Exit tower | 2 refinement blocks + side-tapped Haar detail head |
+| Total depth / parameters | 48 active blocks / 8.765M folded parameters |
+
+*Table 1. FlashRelay architectural summary.*
+
+### Dual-origin packing
+
+A single `PixelUnshuffle(2)` grid fixes 2 × 2 cell boundaries on even input coordinates. To preserve sub-pixel alignment across boundaries, FlashRelay extracts a 16-channel full-resolution feature map, concatenates it with the mean-shifted RGB input (19 channels), and packs two half-resolution streams through a shared 3 × 3 stem convolution: a primary stream at origin `(0, 0)` and an auxiliary stream shifted by `(+1, +1)` pixels. The auxiliary stream exchanges information with the primary trunk through `PhaseCrossing` modules after groups 0, 2, 4, and 5, injects reverse-projected updates back into the primary trunk at groups 2 and 4, and averages with the primary stream during tail reconstruction.
+
+## 2  Bifocal attention and Flash-IET
+
+### 2.1  Bifocal W8 + W32 blocks
+
+Every block normalizes tokens in FP32, projects `Q`, `K`, `V`, and a sigmoid output gate through a unified linear layer with per-row weight normalization on `Q`, `K`, and the gate, and splits its four attention heads between two spatial scales:
+
+- **Near heads (`8 × 8` windows, `16 × 16` input pixels):** capture fine edge structure, alternating shifts of `0` and `4` tokens across consecutive blocks.
+- **Far heads (`32 × 32` windows, `64 × 64` input pixels):** capture medium-range texture and structure, alternating shifts of `0` and `16` tokens.
+
+The first block (`G0.0`) allocates all four heads to near windows `(4, 0)`. Subsequent trunk blocks use `(2, 2)` splits, shifting to `(1, 3)` far-heavy splits in parts of `G4` and `G5`. Both scales encode relative position via stationary 2D Fourier factors (four learned 2D frequencies per head with bounded cosine and sine amplitudes) concatenated as 8 extra lanes onto the 24 content channels of `Q` and `K` [5]. Following attention, a 3 × 3 depthwise spatial-gated FFN with FP32 inner gate normalization updates each token.
+
+```mermaid
+flowchart LR
+  subgraph BIFOCAL["Bifocal Attention (W8 + W32)"]
+    direction TB
+    B1["Unified QKVG projection<br/>with row weight norm"] --> B2["Near heads: 8x8 windows<br/>Far heads: 32x32 windows"]
+    B2 --> B3["Stationary 2D Fourier lanes<br/>+ sigmoid gate + DW3x3 FFN"]
+  end
+  subgraph IET["Flash-IET (9 Blocks in G2, G4, G5)"]
+    direction TB
+    I1["Seed: 16x16 tile descriptors<br/>top-3 of 16 neighbors + self"] --> I2["Reuse: inherit tile IDs<br/>zero routing overhead"]
+    I1 --> I3["Explore: 2-hop expansion via<br/>top-2 attention-mass donors"]
+  end
+  subgraph ATD["Regional Flash-ATD (G4 Exit)"]
+    direction TB
+    A1["Soft-cluster 32x32 tiles<br/>into 64 dictionary slots"] --> A2["3x3 tile neighborhood sum<br/>192x192 input-pixel context"]
+    A2 --> A3["Gated cosine readout<br/>residual broadcast"]
+  end
+```
+
+*Figure 2. FlashRelay's three spatial context mechanisms: dense split-head bifocal attention, two-hop tile-routed Flash-IET, and regional 64-atom Flash-ATD.*
+
+### 2.2  Tile-coarsened sparse routing (Flash-IET)
+
+Nine blocks—three in `G2` (`seed`, `reuse`, `explore`), two in `G4` (`seed`, `explore`), and four in `G5` (`seed`, `reuse`, `explore`, `reuse`)—replace fixed `32 × 32` far windows with **Flash-IET** [4]:
+
+1. Tokens are partitioned into `16 × 16` tiles (`256` tokens per tile) and summarized by L2-normalized mean query and key descriptors.
+2. **Seed** blocks score a fixed 16-neighbor candidate pool (8 immediate and 8 dilated probes) with a distance penalty and deterministic lexicographic tie-breaking, retaining each query tile's self tile plus its top-3 donors (`1,024` keys total) and recording per-tile attention mass.
+3. **Reuse** blocks inherit the upstream donor tile IDs directly.
+4. **Explore** blocks expand two hops by unioning the donor lists of the top-2 non-self seed neighbors by attention mass (up to 11 unique candidates) and reranking the top 3 plus self.
+
+Relative position across arbitrary tile displacements Δ = 16(t<sub>k</sub> − t<sub>q</sub>) is preserved without a global bias table by rotating each tile's local Fourier key factors algebraically:
+
+B(u, v + Δ) = Σ<sub>f</sub> [ a<sub>f</sub> cos(ω<sub>f</sub><sup>T</sup>(u − v − Δ)) + b<sub>f</sub> sin(ω<sub>f</sub><sup>T</sup>(u − v − Δ)) ].   (2)
+
+## 3  Regional Flash-ATD, synthesis, and exit tower
+
+### 3.1  Regional Flash-ATD
+
+At the end of `G4`, `RegionalFlashATD` refines the trunk with a 64-atom adaptive token dictionary [3] without token sorting. Normalized tokens in each `32 × 32` tile compute soft cosine affinities against 64 learned dictionary keys, accumulate weighted token sums and weights over a `3 × 3` neighborhood of tiles (`96 × 96` tokens, spanning `192 × 192` input pixels), add learned residual dictionary values, and broadcast the result back through a zero-initialized per-channel gate.
+
+### 3.2  Multi-tap synthesis and Haar exit tower
+
+Before `G5`, a feature-chart bridge combines the pixel-shuffled trunk state with the full-resolution stem map and repacks it to the PU2 grid. Thirteen blocks process this state in three segments, emitting taps at blocks 4, 8, 12, and 13 that combine into a three-tap difference residual with a learnable blending scalar.
+
+In the reconstruction tail, the `(0, 0)` and `(1, 1)` streams unpack to full LR resolution, concatenate with the stem map, pass through a shared 3 × 3 mixer, and average. A 2 × 2 Haar transform summarizes the averaged tail, mid-trunk dual-origin side taps, and stem map into a signed-permuted feedback tensor that drives two dedicated exit blocks (`priv_block`, `priv_block_2`). Their residual feeds `SideTappedPhaseHead`, which predicts zero-DC horizontal, vertical, and diagonal Haar detail sub-bands added to the main RGB head before `PixelShuffle(2)` and the bicubic skip.
+
+## 4  Inference-folded SlowGain conditioning
+
+Under a uniform AdamW learning rate, low-fan-in structural parameters evolve much more slowly than bulk linear projections. During training, FlashRelay wraps five structural parameter classes—all 3 × 3 depthwise convolutions, Q/K/Gate weight-norm gains, LayerNorm weights, far Fourier amplitudes, and boundary convolutions (`stem_full`, `tail_mix`, `chart_e`)—plus the linear Flash-ATD output gate using power-of-two scale reparameterization with g = 4:
+
+W<sub>eff</sub> = g · W<sub>opt</sub>,   W<sub>opt</sub><sup>(0)</sup> = W<sup>(0)</sup> / g.   (3)
+
+At initialization, W<sub>eff</sub> = W<sup>(0)</sup> is an exact identity; under AdamW, effective updates scale by g. Parameters inside exponentials (Flash-ATD dictionary keys and inverse temperatures) remain at g = 1 to preserve dictionary rank. Calling `prepare_for_export()` multiplies all gain factors and per-row weight norms back into plain weights with zero inference overhead.
+
+## 5  Usage and deployment
+
+### PyTorch and `traiNNer`
+
+[flashrelay_arch.py](flashrelay_arch.py) requires only PyTorch and registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` when placed in `traiNNer/archs/` (`network_g: { type: flashrelay, scale: 2 }`):
+
+```python
+import copy
+import torch
+from flashrelay_arch import flashrelay
+
+model = flashrelay(scale=2)          # Training (SlowGain x4 active)
+
+# Fold SlowGain and weight norms on an eval copy before inference or export:
+deploy = copy.deepcopy(model).eval()
+deploy.prepare_for_export()
+with torch.inference_mode():
+    sr = deploy(torch.rand(1, 3, 256, 256))
+```
+
+Keep the unfolded model and checkpoint for training resumption; folding is intended for inference and export copies only.
+
+### TensorRT deployment
+
+The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports trained checkpoints into self-contained `.engine` files with FlashRelay's CUDA kernels embedded directly inside the engine, so any application using the same TensorRT version can load the engine with no external plugin library:
+
+```text
+flashrelay-convert model.safetensors --size 576x576
+flashrelay-convert model.safetensors --min 256x256 --opt 576x576 --max 1280x720
+flashrelay-convert model.safetensors --size 576x576 --test photo.png
+```
+
+## 6  Terminology
+
+| Term | Meaning |
+|---|---|
+| PU2 | PixelUnshuffle by 2: packs `2 × 2` input neighborhoods into half-resolution tokens. |
+| Dual-origin `(0,0)` / `(1,1)` | Parallel PU2 streams aligned to even and shifted odd input coordinates. |
+| Bifocal `W8 + W32` | Split-head attention pairing `8 × 8` near windows and `32 × 32` far windows. |
+| Flash-IET | `16 × 16` tile-routed sparse far attention with two-hop *Seed → Reuse → Explore* chaining. |
+| Regional Flash-ATD | Zero-sort 64-atom adaptive dictionary aggregated across `3 × 3` of `32 × 32` tiles. |
+| SlowGain | Training-time `g = 4` scale reparameterization folded losslessly prior to export. |
+
+## References
+
+[1] J. Liang, J. Cao, G. Sun, K. Zhang, L. Van Gool, and R. Timofte. SwinIR: Image Restoration Using Swin Transformer. *ICCV Workshops*, 2021. [arXiv:2108.10257](https://arxiv.org/abs/2108.10257).
+
+[2] X. Chen, X. Wang, J. Zhou, Y. Qiao, and C. Dong. Activating More Pixels in Image Super-Resolution Transformer (HAT). *CVPR*, 2023. [arXiv:2205.04437](https://arxiv.org/abs/2205.04437).
+
+[3] L. Zhang, Y. Li, X. Zhou, X. Zhao, and S. Gu. Transcending the Limit of Local Window: Advanced Super-Resolution Transformer with Adaptive Token Dictionary (ATD). *CVPR*, 2024. [arXiv:2401.08209](https://arxiv.org/abs/2401.08209).
+
+[4] C. Meng, W. Long, and S. Gu. From Local Windows to Adaptive Candidates via Individualized Exploratory: Rethinking Attention for Image Super-Resolution (IET). 2026. [arXiv:2601.08341](https://arxiv.org/abs/2601.08341).
+
+[5] D. Lee, S. Yun, J. Im, and Y. Ro. Rank-Factorized Implicit Neural Bias: Scaling Super-Resolution Transformer with FlashAttention. 2026. [arXiv:2603.06738](https://arxiv.org/abs/2603.06738).
+
+[6] T. Dao. FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning. *ICLR*, 2024. [arXiv:2307.08691](https://arxiv.org/abs/2307.08691).

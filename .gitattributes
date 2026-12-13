@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.pdf binary
+*.dll binary
+*.so binary
+*.png binary
+*.jpg binary
+*.safetensors binary
+*.pth binary
+*.onnx binary
+*.engine binary
