@@ -581,6 +581,19 @@ def _select_top3_lex(
     return torch.cat((q_self.expand(bsz, nf, nt, 1), chosen), dim=-1)
 
 
+_SEED_OFFSETS_CACHE: dict[torch.device, Tensor] = {}
+
+
+def _get_seed_offsets(dev: torch.device) -> Tensor:
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    t = _SEED_OFFSETS_CACHE.get(dev)
+    if t is None:
+        t = torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
+        _SEED_OFFSETS_CACHE[dev] = t
+    return t
+
+
 @torch.no_grad()
 def _route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int) -> Tensor:
     bsz, nf, nt, _ = dq.shape
@@ -588,7 +601,7 @@ def _route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int) -> Tensor:
     q_idx = torch.arange(nt, device=dev, dtype=torch.long)
     qy = (q_idx // tw).unsqueeze(-1)
     qx = (q_idx % tw).unsqueeze(-1)
-    offs = torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
+    offs = _get_seed_offsets(dev)
     cy = qy + offs[:, 0].unsqueeze(0)
     cx = qx + offs[:, 1].unsqueeze(0)
     in_bounds = (cy >= 0) & (cy < th) & (cx >= 0) & (cx < tw)
@@ -1383,15 +1396,33 @@ class FlashRelay(nn.Module):
             res._ensure_cuda_accel()
         return res
 
+    def prepare_for_compile(
+        self,
+        input_shape: tuple[int, ...] | None = None,
+        input_dtype: torch.dtype | None = None,
+    ) -> None:
+        """Load CUDA training kernels and prewarm static tables before compile or CUDA Graph capture."""
+        del input_shape, input_dtype
+        if self.mean.is_cuda:
+            _get_seed_offsets(self.mean.device)
+            self._ensure_cuda_accel()
+            if self._cuda_accel_ready and _CUDA_ACCEL is not None:
+                _CUDA_ACCEL.prewarm_device_tables(self.mean.device, _SEED_OFFSETS)
+
     def forward(self, x: Tensor) -> Tensor:
         check = self.use_check and self.training and torch.is_grad_enabled()
+        in_lowp = x.dtype in (torch.bfloat16, torch.float16) or (
+            x.is_cuda
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16)
+        )
         if (
             self._cuda_accel_ready
             and _CUDA_ACCEL is not None
             and self.training
             and torch.is_grad_enabled()
             and x.is_cuda
-            and x.dtype in (torch.bfloat16, torch.float16)
+            and in_lowp
             and not torch.onnx.is_in_onnx_export()
         ):
             return _CUDA_ACCEL.forward_train(self, x, check, sys.modules[__name__])
