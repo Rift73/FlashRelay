@@ -9,7 +9,7 @@
 // Fused FP32 bicubic x2 skip + NHWC16 FP16 residual epilogue -> FP32 NCHW output.
 // Supports arbitrary (H, W) (including non-multiples of 16 via bounds guards after barriers).
 __device__ __forceinline__ float2 rd_output_round(float x, float y) {
-    return __half22float2(__floats2half2_rn(x, y));
+    return make_float2(x, y);
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void c16_bicubic_cast_output(
@@ -103,7 +103,10 @@ public:
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 2 && no == 1 && in[0].desc.dims.d[1] == 3) ? 0 : 1;
+        if (!in || ni != 2 || no != 1) return 1;
+        if (in[0].desc.dims.nbDims != 4 || in[1].desc.dims.nbDims != 4) return 1;
+        if (in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[1] != 3 || in[1].desc.dims.d[3] != 16) return 1;
+        return 0;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t,
                             DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }

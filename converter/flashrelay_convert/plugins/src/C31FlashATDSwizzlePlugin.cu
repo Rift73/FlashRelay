@@ -450,12 +450,16 @@ public:
         if (pos >= 2 && pos < nbIn) return io[pos].desc.type == DataType::kFLOAT;
         return false;
     }
-    int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t nbIn, DynamicPluginTensorDesc const*, int32_t nbOut) noexcept override {
+        if (!in || nbIn != 6 || nbOut != 1) return 1;
+        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[3] != 128) return 1;
+        if (in[1].desc.dims.nbDims != 2 || in[1].desc.dims.d[0] != 64 || in[1].desc.dims.d[1] != 128) return 1;
+        return 0;
+    }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override {
         int64_t maxH = in[0].max.d[1] > 0 ? in[0].max.d[1] : in[0].desc.dims.d[1];
         int64_t maxW = in[0].max.d[2] > 0 ? in[0].max.d[2] : in[0].desc.dims.d[2];
-        if (maxH <= 0) maxH = 288;
-        if (maxW <= 0) maxW = 288;
+        if (maxH <= 0 || maxW <= 0) return 0;
         size_t const max_nt = static_cast<size_t>((maxH + 31) / 32) * static_cast<size_t>((maxW + 31) / 32);
         return align256(max_nt * 64 * 128 * sizeof(float))
              + align256(max_nt * 64 * sizeof(float))

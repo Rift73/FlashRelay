@@ -797,21 +797,35 @@ public:
         if (opos == 2) return io[pos].desc.type == DataType::kFLOAT;
         return false;
     }
-    int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t nbIn, DynamicPluginTensorDesc const*, int32_t nbOut) noexcept override {
+        int const req_in = (mode_ == 0) ? 6 : (mode_ == 1 ? 8 : 7);
+        if (!in || nbIn != req_in || nbOut != getNbOutputs()) return 1;
+        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[3] != 448) return 1;
+        return 0;
+    }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override {
         if (mode_ == 2) return 0;
         int64_t maxH = in[0].max.d[1] > 0 ? in[0].max.d[1] : in[0].desc.dims.d[1];
         int64_t maxW = in[0].max.d[2] > 0 ? in[0].max.d[2] : in[0].desc.dims.d[2];
-        if (maxH <= 0) maxH = 288;
-        if (maxW <= 0) maxW = 288;
+        if (maxH <= 0 || maxW <= 0) return 0;
         size_t const max_nt = static_cast<size_t>((maxH + 15) / 16) * static_cast<size_t>((maxW + 15) / 16);
         return align256(2 * 2 * max_nt * 24 * sizeof(float));
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
         if (!aux_stream_) {
-            if (cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking) != cudaSuccess) return 1;
-            if (cudaEventCreateWithFlags(&ev_start_, cudaEventDisableTiming) != cudaSuccess) return 1;
-            if (cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) return 1;
+            cudaStream_t st = nullptr;
+            cudaEvent_t es = nullptr, ed = nullptr;
+            if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&es, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ed, cudaEventDisableTiming) != cudaSuccess) {
+                if (ed) cudaEventDestroy(ed);
+                if (es) cudaEventDestroy(es);
+                if (st) cudaStreamDestroy(st);
+                return 1;
+            }
+            aux_stream_ = st;
+            ev_start_ = es;
+            ev_done_ = ed;
         }
         return 0;
     }

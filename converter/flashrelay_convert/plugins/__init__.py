@@ -22,7 +22,7 @@ def plugin_library_path(explicit: str | Path | None = None) -> Path:
     if not p.is_file():
         raise FileNotFoundError(
             f"Prebuilt plugin library {p} is missing. Rebuild it with:\n"
-            f"  python \"{SRC_DIR / 'build_plugins.py'}\" --trt-include <path-to-NvInfer.h>"
+            f"  python \"{SRC_DIR / 'build_plugins.py'}\" --trt-include <tensorrt-include-dir>"
         )
     return p
 

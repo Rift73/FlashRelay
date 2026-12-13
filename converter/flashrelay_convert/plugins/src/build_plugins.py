@@ -44,24 +44,32 @@ SOURCES = (
 )
 
 
+def _cuda_version_key(path: Path) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", path.name)]
+    return tuple(nums) if nums else (0,)
+
+
 def find_nvcc(explicit: str | None) -> str:
     if explicit:
         return explicit
-    found = shutil.which("nvcc")
-    if found:
-        return found
     if platform.system() == "Windows":
         base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
         if base.exists():
-            versions = sorted(base.glob("v*"), reverse=True)
+            versions = sorted(base.glob("v*"), key=_cuda_version_key, reverse=True)
             for v in versions:
                 cand = v / "bin" / "nvcc.exe"
                 if cand.exists():
                     return str(cand)
+        found = shutil.which("nvcc")
+        if found:
+            return found
     else:
         for cand in ("/usr/local/cuda/bin/nvcc", "/usr/bin/nvcc"):
             if Path(cand).exists():
                 return cand
+        found = shutil.which("nvcc")
+        if found:
+            return found
     raise FileNotFoundError("nvcc not found; pass --nvcc or add CUDA bin to PATH.")
 
 
@@ -84,19 +92,26 @@ def find_trt_include(explicit: str | None) -> str:
             return val
     for root in (
         Path("/usr/include"),
+        Path("/usr/include/x86_64-linux-gnu"),
         Path("/usr/local/include"),
         Path("/usr/local/tensorrt/include"),
-        Path("/home/rift/chainner-linux/toolchains/tensorrt-11.4.0.106/include"),
     ):
         if (root / "NvInfer.h").exists():
             return str(root)
     raise FileNotFoundError("NvInfer.h not found; pass --trt-include or set TENSORRT_INCLUDE_DIR.")
 
 
-def audit_binary(binary: Path, cuobjdump: str) -> None:
+def audit_binary(binary: Path, cuobjdump: str, expected_arches: list[str] | None = None) -> None:
     print(f"\n[AUDIT] {binary.name} ({binary.stat().st_size / 1e6:.2f} MB) ...", flush=True)
     res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(binary)], text=True)
     entries = [line.strip() for line in res.splitlines() if "REG:" in line]
+    if not entries:
+        raise RuntimeError(f"Audit failed: no CUDA kernel resource entries found in {binary.name}!")
+    if expected_arches:
+        elf_list = subprocess.check_output([cuobjdump, "--list-elf", str(binary)], text=True)
+        missing = [sm for sm in expected_arches if f"sm_{sm}" not in elf_list]
+        if missing:
+            raise RuntimeError(f"Audit failed: missing requested SM cubins {missing} in {binary.name}!")
     spills = [e for e in entries if ("STACK:0 " not in e or "LOCAL:0 " not in e)]
     sass = subprocess.check_output([cuobjdump, "-sass", str(binary)], text=True)
     ldlstl = re.findall(r"\b(?:LDL|STL)(?:\.[A-Z0-9]+)*\b", sass)
@@ -189,31 +204,28 @@ def main() -> None:
         obj_map = {o.stem: o for o in objs}
         ordered_objs = [obj_map[Path(cu).stem] for cu in SOURCES]
 
+        staged_out = tmp_dir / out_path.name
         link_cmd = [nvcc, "--shared", "--cudart", "static", *gencodes]
         if is_win:
             link_cmd += ["-Xcompiler", "/MD"]
         else:
             link_cmd += ["-Xcompiler", "-fPIC"]
-        link_cmd += [str(o) for o in ordered_objs] + ["-o", str(out_path)]
+        link_cmd += [str(o) for o in ordered_objs] + ["-o", str(staged_out)]
         print(f"[LINK] {len(ordered_objs)} objects -> {out_path.name} ...", flush=True)
         res = subprocess.run(link_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"nvcc link failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
-        # Remove MSVC import lib / exp clutter next to DLL if generated
-        if is_win:
-            for ext in (".exp", ".lib"):
-                extra = out_path.with_suffix(ext)
-                if extra.exists():
-                    extra.unlink()
+        if args.audit:
+            cuobjdump = find_cuobjdump(nvcc)
+            if not cuobjdump:
+                raise FileNotFoundError("cuobjdump not found for --audit")
+            audit_binary(staged_out, cuobjdump, expected_arches=arches)
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(staged_out, out_path)
 
     print(f"[DONE] Built {out_path} ({out_path.stat().st_size / 1e6:.2f} MB) in {time.time() - t0:.1f}s", flush=True)
-
-    if args.audit:
-        cuobjdump = find_cuobjdump(nvcc)
-        if not cuobjdump:
-            raise FileNotFoundError("cuobjdump not found for --audit")
-        audit_binary(out_path, cuobjdump)
 
 
 if __name__ == "__main__":

@@ -53,11 +53,17 @@ def check_order(profile: tuple[tuple[int, int], ...]) -> None:
 
 
 def check_indexing(option: str, size: tuple[int, int]) -> None:
-    """Verify the largest QKVG tensor [1, H/2, W/2, 448] fits inside 32-bit element indexing."""
+    """Verify tensor indexing (< 2^31) and CUDA grid Y/Z launch bounds (<= 65535)."""
     height, width = size
     elements = (height // 2) * (width // 2) * 448
     if elements >= 2**31:
         raise ValueError(
             f"{option} {size_text(size)} is too large for FlashRelay's 32-bit kernel indexing: "
             f"({width // 2} x {height // 2} x 448 = {elements} >= 2^31); choose a smaller {option}"
+        )
+    max_axis_grid = 65535
+    if (width // 2 + 1) // 2 > max_axis_grid or (height // 2 + 1) // 2 > max_axis_grid:
+        raise ValueError(
+            f"{option} {size_text(size)} exceeds CUDA grid launch limits (max side {max_axis_grid * 4} px); "
+            f"choose a smaller {option}"
         )

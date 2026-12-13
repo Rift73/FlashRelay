@@ -22,7 +22,7 @@ TRUNK_GIB = 28.0
 OUTPUT_GIB = 0.35
 TRUNK_SECONDS = 3.0e-4
 
-# Engine runs FP16 body with FP32 accumulation; allow margin for FP16 rounding across sizes.
+# Engine runs FP16 Tensor Core body with FP32 I/O; allow margin for FP16 rounding across sizes.
 BASE_MPX = 0.0655
 EXPECTED_AT_BASE = 0.0025
 EXPECTED_PER_DOUBLING = 0.0010
@@ -59,7 +59,8 @@ def reference_output(
     x: np.ndarray,
     *,
     state_key: str | None,
-    folded: bool,
+    slow_gains_folded: bool,
+    wn_folded: bool,
 ) -> np.ndarray:
     """Compute the PyTorch FP32 reference output for `x` on CPU."""
     import torch
@@ -68,8 +69,10 @@ def reference_output(
     with torch.device("cpu"):
         model = arch.flashrelay(scale=scale)
     model.eval().requires_grad_(False)
-    if folded:
-        model.prepare_for_export()
+    if slow_gains_folded:
+        model.fold_for_export()
+    if wn_folded:
+        model.fold_weight_norms()
     model.load_state_dict(read_state(checkpoint, state_key)[0], strict=True)
     model.prepare_for_export()
     with torch.inference_mode():
@@ -132,12 +135,19 @@ def check_size(
     fit: Callable[[tuple[int, int]], bool],
 ) -> tuple[int, int] | None:
     height, width = wanted
+    # 1. Aspect-preserving height sweep from wanted down to smallest[0].
     for candidate in range(height, smallest[0] - 1, -ALIGNMENT):
         across = round(width * candidate / height / ALIGNMENT) * ALIGNMENT
-        size = (candidate, min(across, width))
-        if size[1] >= smallest[1] and fit(size):
+        size = (candidate, max(smallest[1], min(across, width)))
+        if fit(size):
             return size
-    return None
+    # 2. Width sweep at minimum height (handles wide profiles like min=512x512, opt=1920x512).
+    for across in range(width, smallest[1] - 1, -ALIGNMENT):
+        size = (smallest[0], across)
+        if fit(size):
+            return size
+    # 3. Always try the profile minimum directly before giving up.
+    return smallest if fit(smallest) else None
 
 
 def limit(size: tuple[int, int]) -> float:

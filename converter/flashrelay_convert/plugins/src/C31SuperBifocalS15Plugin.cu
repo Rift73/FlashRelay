@@ -492,9 +492,19 @@ public:
                             DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn, PluginTensorDesc const*, int32_t) noexcept override {
         if (n_near_ < 4 && !aux_stream_) {
-            if (cudaStreamCreateWithFlags(&aux_stream_, cudaStreamNonBlocking) != cudaSuccess) return 1;
-            if (cudaEventCreateWithFlags(&ev_start_, cudaEventDisableTiming) != cudaSuccess) return 1;
-            if (cudaEventCreateWithFlags(&ev_done_, cudaEventDisableTiming) != cudaSuccess) return 1;
+            cudaStream_t st = nullptr;
+            cudaEvent_t es = nullptr, ed = nullptr;
+            if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&es, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ed, cudaEventDisableTiming) != cudaSuccess) {
+                if (ed) cudaEventDestroy(ed);
+                if (es) cudaEventDestroy(es);
+                if (st) cudaStreamDestroy(st);
+                return 1;
+            }
+            aux_stream_ = st;
+            ev_start_ = es;
+            ev_done_ = ed;
         }
         if (n_near_ < 4 && inDesc && nbIn > 0) {
             int const H = static_cast<int>(inDesc[0].dims.d[1]);
@@ -508,8 +518,12 @@ public:
                     if (cudaMalloc(&w32_desc_d_, static_cast<size_t>(nt) * sizeof(int4)) != cudaSuccess) return 1;
                     w32_desc_cap_ = nt;
                 }
-                if (nt > 0 && cudaMemcpy(w32_desc_d_, h_desc.data(), static_cast<size_t>(nt) * sizeof(int4), cudaMemcpyHostToDevice) != cudaSuccess) {
-                    return 1;
+                if (nt > 0) {
+                    if (cudaMemcpyAsync(w32_desc_d_, h_desc.data(), static_cast<size_t>(nt) * sizeof(int4),
+                                        cudaMemcpyHostToDevice, aux_stream_) != cudaSuccess ||
+                        cudaStreamSynchronize(aux_stream_) != cudaSuccess) {
+                        return 1;
+                    }
                 }
                 w32_ntiles_ = nt;
                 last_H_ = H;

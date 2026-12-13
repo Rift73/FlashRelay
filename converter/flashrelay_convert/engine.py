@@ -90,6 +90,10 @@ def build_engine(
     if not parser.parse(onnx_bytes):
         errors = [str(parser.get_error(i)) for i in range(parser.num_errors)]
         raise RuntimeError("TensorRT could not read the ONNX:\n" + "\n".join(errors))
+    if network.num_inputs != 1 or network.num_outputs != 1:
+        raise RuntimeError(
+            f"Expected 1 input and 1 output in FlashRelay ONNX, got {network.num_inputs} and {network.num_outputs}."
+        )
 
     config = builder.create_builder_config()
     config.builder_optimization_level = OPTIMIZATION_LEVEL
@@ -101,8 +105,10 @@ def build_engine(
     image.name = input_name(spec)
     if profile is not None:
         opt_profile = builder.create_optimization_profile()
-        opt_profile.set_shape(image.name, *((1, 3, h, w) for h, w in profile))
-        config.add_optimization_profile(opt_profile)
+        if not opt_profile.set_shape(image.name, *((1, 3, h, w) for h, w in profile)):
+            raise RuntimeError("TensorRT rejected the optimization profile shape range.")
+        if config.add_optimization_profile(opt_profile) < 0:
+            raise RuntimeError("TensorRT failed to register the optimization profile.")
 
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:

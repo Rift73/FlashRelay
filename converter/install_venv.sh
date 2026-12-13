@@ -15,10 +15,26 @@ case "${TRT}" in
     ;;
 esac
 
-if [[ ! -x "${VENV}/bin/python" ]]; then
-  PY_SYS="$(command -v python3 || true)"
+check_py() {
+  "$1" -c "import sys; sys.exit(not ((3, 12) <= sys.version_info[:2] <= (3, 14) and sys.maxsize > 2**32))" >/dev/null 2>&1
+}
+
+if [[ -x "${VENV}/bin/python" ]]; then
+  if ! check_py "${VENV}/bin/python"; then
+    echo "Existing venv Python is unsupported (requires 64-bit Python 3.12-3.14). Delete ${VENV} and re-run." >&2
+    exit 1
+  fi
+else
+  PY_SYS=""
+  for cand in python3.14 python3.13 python3.12 python3; do
+    p="$(command -v "${cand}" || true)"
+    if [[ -n "${p}" ]] && check_py "${p}"; then
+      PY_SYS="${p}"
+      break
+    fi
+  done
   if [[ -z "${PY_SYS}" ]]; then
-    echo "No python3 found on PATH." >&2
+    echo "No usable 64-bit Python 3.12, 3.13, or 3.14 found on PATH." >&2
     exit 1
   fi
   echo "Creating venv with ${PY_SYS} ..."
@@ -26,27 +42,36 @@ if [[ ! -x "${VENV}/bin/python" ]]; then
 fi
 
 PY="${VENV}/bin/python"
-echo "Installing PyTorch (CPU), ONNX, CUDA bindings and helper packages ..."
+echo "Installing PyTorch (CPU) ..."
 "${PY}" -m pip install --disable-pip-version-check \
-  --extra-index-url https://download.pytorch.org/whl/cpu \
+  --index-url https://download.pytorch.org/whl/cpu \
+  "torch>=2.6"
+echo "Installing ONNX, CUDA bindings and helper packages ..."
+"${PY}" -m pip install --disable-pip-version-check \
   -r "${HERE}/requirements.txt"
 
 echo "Installing TensorRT ${TRT} ..."
-"${PY}" -m pip uninstall --disable-pip-version-check -y -q \
-  tensorrt-cu13 tensorrt_cu13_bindings tensorrt_cu13_libs || true
-"${PY}" -m pip install --disable-pip-version-check \
-  --extra-index-url https://pypi.nvidia.com \
-  "tensorrt_cu13_libs==${TRT}" "tensorrt_cu13_bindings==${TRT}"
-"${PY}" -m pip install --disable-pip-version-check --no-deps \
-  "tensorrt-cu13==${TRT}"
+if ! "${PY}" -c "import sys; from importlib.metadata import version; sys.exit(version('tensorrt_cu13_libs') != sys.argv[1])" "${TRT}" >/dev/null 2>&1; then
+  "${PY}" -m pip install --disable-pip-version-check --force-reinstall --no-deps \
+    --extra-index-url https://pypi.nvidia.com \
+    "tensorrt_cu13_libs==${TRT}" "tensorrt_cu13_bindings==${TRT}"
+  "${PY}" -m pip install --disable-pip-version-check --force-reinstall --no-deps \
+    "tensorrt-cu13==${TRT}"
+fi
 
 "${PY}" - "${HERE}" <<'PYEOF'
-import os, pathlib, stat, sys, sysconfig
+import pathlib, stat, sys, sysconfig
 home = pathlib.Path(sys.argv[1]).resolve()
 purelib = pathlib.Path(sysconfig.get_paths()["purelib"])
 (purelib / "flashrelay_convert.pth").write_text(str(home) + "\n", encoding="utf-8")
 launcher = pathlib.Path(sys.executable).with_name("flashrelay-convert")
-launcher.write_text(f"#!/usr/bin/env bash\nexec \"{sys.executable}\" -m flashrelay_convert \"$@\"\n", encoding="utf-8")
+launcher.write_text(
+    "#!/usr/bin/env bash\n"
+    'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+    'exec "${SCRIPT_DIR}/python" -m flashrelay_convert "$@"\n',
+    encoding="utf-8",
+    newline="\n",
+)
 launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 PYEOF
 

@@ -40,7 +40,7 @@ TensorRT-only ONNX file (--onnx), into a self-contained TensorRT engine with
 FlashRelay's CUDA kernels embedded (--engine), or into both (default).
 
 The ONNX holds FlashRelay's TensorRT plugin nodes: only this tool's engine build
-can read it. Precision is mixed: FP16 trunk with FP32 accumulation and FP32 I/O.
+can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O.
 
 <input> is a checkpoint (.safetensors or .pth) or an .onnx file written by this tool;
 from an .onnx file only an engine is built."""
@@ -80,7 +80,7 @@ def model_name(onnx_stem: str) -> str:
 
 
 def run_child(
-    mode: str, engine: Path, args: argparse.Namespace, source: Path, target: Path
+    mode: str, engine: Path, args: argparse.Namespace, source: Path, target: Path, *, raise_on_error: bool = False
 ) -> None:
     done = subprocess.run(
         [
@@ -98,6 +98,8 @@ def run_child(
         check=False,
     )
     if done.returncode:
+        if raise_on_error:
+            raise RuntimeError(f"engine runner exited with status {done.returncode}")
         sys.exit(done.returncode)
 
 
@@ -117,7 +119,7 @@ def sidecar_contents(
         "tool": f"flashrelay-convert {__version__}",
         "model": "flashrelay",
         "scale": spec["scale"],
-        "plugins": "embedded",
+        "plugins": "embedded (requires IRuntime::setEngineHostCodeAllowed(true) / runtime.engine_host_code_allowed = True)",
         "input": {
             "name": input_name(spec),
             "layout": "NCHW, batch 1, RGB",
@@ -147,7 +149,8 @@ def self_check(
     profile: tuple[tuple[int, int], ...] | None,
     scale: int,
     state_key: str | None,
-    folded: bool,
+    slow_gains_folded: bool,
+    wn_folded: bool,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -168,7 +171,10 @@ def self_check(
     with tempfile.TemporaryDirectory(prefix="flashrelay-convert-") as temporary:
         source, result = Path(temporary, "x.npy"), Path(temporary, "y.npy")
         np.save(source, x)
-        run_child("check", engine, args, source, result)
+        try:
+            run_child("check", engine, args, source, result, raise_on_error=True)
+        except RuntimeError as error:
+            return {"passed": False, "compared": False, "failure": str(error)}
         output = np.load(result)
 
     if size is None:
@@ -179,11 +185,11 @@ def self_check(
             + f" at {size_text(smallest)}, and {free:.1f} GiB of memory is free"
         )
         if not bool(np.isfinite(output).all()):
-            return {"passed": False, "failure": "the engine's output is not finite."}
+            return {"passed": False, "compared": False, "failure": "the engine's output is not finite."}
         print(
-            f"Self-check: comparison skipped ({reason}); the engine loaded and gave finite output."
+            f"Self-check: numerical comparison skipped ({reason}); finite-output smoke test passed."
         )
-        return {"passed": True, "compared": False, "reason": reason}
+        return {"passed": True, "compared": False, "smoke_only": True, "reason": reason}
 
     memory, seconds = reference.cost(scale, size)
     if size != wanted:
@@ -204,7 +210,8 @@ def self_check(
         scale,
         x,
         state_key=state_key,
-        folded=folded,
+        slow_gains_folded=slow_gains_folded,
+        wn_folded=wn_folded,
     )
     diff_l2 = reference.relative_l2(output, expected)
     db = reference.psnr_db(output, expected)
@@ -345,7 +352,8 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     onnx_bytes: bytes | None = None
     manifest: dict[str, Any]
     state_key_used: str | None = None
-    folded = False
+    slow_gains_folded = False
+    wn_folded = False
 
     if from_onnx:
         onnx_bytes = args.input.read_bytes()
@@ -366,6 +374,10 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
                 parser.error(f"this ONNX is fixed to {size_text(fixed_size)}; do not pass --min/--opt/--max")
             if args.size is not None and args.size != fixed_size:
                 parser.error(f"this ONNX is fixed to {size_text(fixed_size)}, not {size_text(args.size)}")
+            try:
+                check_indexing("--size", fixed_size)
+            except ValueError as error:
+                parser.error(str(error))
             args.size = fixed_size
         base_name = model_name(args.input.stem)
     else:
@@ -378,21 +390,30 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         except ValueError as error:
             parser.error(str(error))
         state, state_key_used = read_state(args.input, args.state_key)
-        scale, folded = detect(state)
+        scale, slow_gains_folded, wn_folded = detect(state)
         base_name = args.input.stem
         key_note = f", key {state_key_used!r}" if state_key_used else ""
-        fold_note = ", folded" if folded else ""
+        if slow_gains_folded and wn_folded:
+            fold_note = ", folded"
+        elif slow_gains_folded:
+            fold_note = ", slow-gains folded"
+        elif wn_folded:
+            fold_note = ", weight-norms folded"
+        else:
+            fold_note = ""
         print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note}{fold_note})")
 
     if args.test is not None:
         pixels, _ = read_image(args.test)
         img_sz = pixels.shape[:2]
-        if profile is None:
-            assert args.size is not None
-            if img_sz != args.size:
+        is_fixed_profile = profile is None or profile[0] == profile[2]
+        if is_fixed_profile:
+            fixed_target = args.size if profile is None else profile[0]
+            assert fixed_target is not None
+            if img_sz != fixed_target:
                 raise UserError(
                     f"{args.test.name} is {size_text(img_sz)}, but the fixed engine takes only"
-                    f" {size_text(args.size)} (resize/crop the image or build a range engine)."
+                    f" {size_text(fixed_target)} (resize/crop the image or build a range engine)."
                 )
         else:
             pad_sz = padded(img_sz)
@@ -411,7 +432,6 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     onnx_path = out_dir / output_name(base_name, onnx_shape, ".onnx")
     engine_stem = output_name(base_name, engine_shape, f"_trt{trt_version}")
     engine_path = out_dir / f"{engine_stem}.engine"
-    unchecked_path = out_dir / f"{engine_stem}.engine.unchecked"
     failed_path = out_dir / f"{engine_stem}.engine.failed"
     sidecar_path = out_dir / f"{engine_stem}.json"
     test_out_path = out_dir / f"{engine_stem}_{args.test.stem}.png" if args.test else None
@@ -420,7 +440,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if write_onnx:
         planned.append(onnx_path)
     if write_engine:
-        planned.extend((engine_path, unchecked_path, failed_path, sidecar_path))
+        planned.extend((engine_path, failed_path, sidecar_path))
         if test_out_path is not None:
             planned.append(test_out_path)
     _check_existing(planned, args.overwrite)
@@ -433,7 +453,8 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             scale=scale,
             size=None if profile is not None else args.size,
             state_key=args.state_key,
-            folded=folded,
+            slow_gains_folded=slow_gains_folded,
+            wn_folded=wn_folded,
         )
         if write_onnx:
             onnx_path.write_bytes(onnx_bytes)
@@ -452,29 +473,39 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         verbose=args.verbose,
         plugin_lib=args.plugin_lib,
     )
-    if args.overwrite:
-        for stale in (engine_path, unchecked_path, failed_path):
-            stale.unlink(missing_ok=True)
-    unchecked_path.write_bytes(engine_bytes)
 
-    check_record: dict[str, Any] | None = None
-    if not from_onnx and not args.no_verify:
-        check_record = self_check(
-            unchecked_path,
-            args,
-            profile,
-            scale,
-            state_key_used,
-            folded,
-        )
-        if not check_record["passed"]:
-            unchecked_path.replace(failed_path)
-            raise UserError(
-                f"Self-check failed: {check_record['failure']}\n"
-                f"Engine kept for inspection as {failed_path}."
+    # Stage to a unique temporary file so an existing working engine is never destroyed if verification fails.
+    fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=f".{engine_stem}.", suffix=".engine.unchecked")
+    staged_path = Path(tmp_name)
+    try:
+        with open(fd, "wb") as handle:
+            handle.write(engine_bytes)
+
+        check_record: dict[str, Any] | None = None
+        if not from_onnx and not args.no_verify:
+            check_record = self_check(
+                staged_path,
+                args,
+                profile,
+                scale,
+                state_key_used,
+                slow_gains_folded,
+                wn_folded,
             )
+            if not check_record["passed"]:
+                staged_path.replace(failed_path)
+                raise UserError(
+                    f"Self-check failed: {check_record['failure']}\n"
+                    f"Engine kept for inspection as {failed_path}."
+                )
 
-    unchecked_path.replace(engine_path)
+        staged_path.replace(engine_path)
+    except BaseException:
+        if staged_path.exists():
+            staged_path.unlink(missing_ok=True)
+        raise
+
+    failed_path.unlink(missing_ok=True)
     sidecar = sidecar_contents(manifest, profile, trt_version, gpu_label, check_record)
     sidecar_path.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")
     print(f"Engine: {engine_path} ({len(engine_bytes) / 1e6:.2f} MB)")

@@ -1047,15 +1047,32 @@ _G5_EXT_RE = re.compile(r"^g5_ext\.([0-3])\.(.+)$")
 
 
 def normalize_state_dict(state_dict: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize wrapper prefixes into flat FlashRelay state-dict keys."""
-    out: dict[str, Any] = {}
+    """Normalize wrapper prefixes and legacy checkpoint keys into flat FlashRelay keys."""
+    stripped: list[tuple[str, Any]] = []
     for raw_key, val in state_dict.items():
-        key = raw_key.removeprefix("_orig_mod.")
+        if not isinstance(raw_key, str):
+            raise ValueError(f"State dict key must be a string, got {type(raw_key).__name__}.")
+        key = raw_key
+        for wrap in ("_orig_mod.", "module."):
+            if key.startswith(wrap):
+                key = key[len(wrap) :]
         for pref in _COMPAT_PREFIXES:
             if key.startswith(pref):
                 key = key[len(pref) :]
                 break
-        if (m := _G4_SHIFT_RE.match(key)) is not None:
+        stripped.append((key, val))
+
+    # Legacy 7-block G4 layout had an excised block 3 and blocks numbered 0..2, 4..7.
+    # Never renumber native 7-block checkpoints that already use contiguous 0..6 indices.
+    keys_set = {k for k, _ in stripped}
+    legacy_g4 = (
+        any(k.startswith("groups.4.blocks.7.") for k in keys_set)
+        and not any(k.startswith("groups.4.blocks.3.") for k in keys_set)
+    )
+
+    out: dict[str, Any] = {}
+    for key, val in stripped:
+        if legacy_g4 and (m := _G4_SHIFT_RE.match(key)) is not None:
             key = f"groups.4.blocks.{int(m.group(1)) - 1}.{m.group(2)}"
         elif (m := _G5_C0_RE.match(key)) is not None:
             key = f"g5_blocks.{m.group(1)}.{m.group(2)}"
@@ -1065,6 +1082,8 @@ def normalize_state_dict(state_dict: Mapping[str, Any]) -> dict[str, Any]:
             key = f"g5_blocks.{int(m.group(1)) + 8}.{m.group(2)}"
         elif key.startswith("g5_blk13."):
             key = "g5_blocks.12." + key[len("g5_blk13.") :]
+        if key in out:
+            raise ValueError(f"Duplicate parameter key after normalization: {key!r}.")
         out[key] = val
     return out
 
@@ -1204,7 +1223,11 @@ class FlashRelay(nn.Module):
     def load_state_dict(
         self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
     ) -> Any:
-        if any(k.startswith(("_orig_mod.", "inner.")) for k in state_dict):
+        if any(
+            isinstance(k, str)
+            and k.startswith(("_orig_mod.", "module.", "inner.", "g5_cell_0.", "g5_blk13.", "groups.4.blocks.7."))
+            for k in state_dict
+        ):
             state_dict = normalize_state_dict(state_dict)
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
@@ -1365,4 +1388,5 @@ except ModuleNotFoundError as error:
     if error.name not in {"traiNNer", "traiNNer.utils", "traiNNer.utils.registry"}:
         raise
 else:
-    ARCH_REGISTRY.register(flashrelay)
+    if "flashrelay" not in ARCH_REGISTRY:
+        ARCH_REGISTRY.register(flashrelay)

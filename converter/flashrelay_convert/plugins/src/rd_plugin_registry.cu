@@ -34,10 +34,13 @@ void append_group(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx, Collect
 
 }  // namespace
 
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    static nvinfer1::IPluginCreatorInterface* creators[64];
-    static int32_t count = -1;
-    if (count < 0) {
+namespace {
+
+struct CreatorRegistry {
+    nvinfer1::IPluginCreatorInterface* creators[64];
+    int32_t count{0};
+
+    CreatorRegistry() noexcept {
         int32_t idx = 0;
         creators[idx++] = c15_stem80_plugin::get_creator();
         creators[idx++] = c16_tc_plugin::get_creator();
@@ -54,8 +57,14 @@ extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32
         append_group(creators, idx, rd_get_creators_spatialffn);
         count = idx;
     }
-    nb = count;
-    return creators;
+};
+
+}  // namespace
+
+extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    static CreatorRegistry const reg;
+    nb = reg.count;
+    return reg.creators;
 }
 
 extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}

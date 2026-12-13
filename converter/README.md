@@ -10,7 +10,7 @@ After each build from a checkpoint, the engine is loaded in a fresh process with
 
 ## What you need
 
-- **OS:** Windows 10/11 (64-bit) or Linux / WSL2 (`x86_64`).
+- **OS:** Windows 10/11 (64-bit, Visual C++ 2015–2022 Redistributable) or Linux / WSL2 (`x86_64`, `glibc >= 2.34`).
 - **GPU:** NVIDIA RTX 20 series or newer (`SM75+`) with a current NVIDIA driver.
 - **Python:** 64-bit Python 3.12, 3.13, or 3.14.
 - **No compiler required:** prebuilt CUDA plugin libraries for Windows and Linux are bundled. Visual Studio, GCC, and the CUDA Toolkit are not needed to convert models.
@@ -82,19 +82,19 @@ Outputs are written as `<model>_<size>.onnx`, `<model>_<size or range>_trt<versi
 
 The `.json` sidecar beside each engine records its exact interface:
 
-- **Input:** `input_aligned_4`, FP32, NCHW, batch 1, RGB in `[0, 1]`. Pad unaligned sizes to multiples of 4 (reflection padding) and crop the output.
+- **Input:** `input_aligned_4`, FP32, NCHW, batch 1, RGB in `[0, 1]`. For exact border parity with PyTorch, feed multiples of 4 (`>= 32`); unaligned inputs can be reflect/edge-padded to multiples of 4 and cropped after inference.
 - **Output:** `output`, FP32, NCHW, RGB, `2×` input width and height. Clip to `[0, 1]` before converting to 8-bit.
-- **No plugin library required:** deserialize directly with `IRuntime::deserializeCudaEngine` in the matching TensorRT version.
-- **Use CUDA graphs:** capture one `enqueueV3` / `execute_async_v3` call per shape and replay the graph for subsequent frames to eliminate host launch overhead.
+- **No plugin library required (trusted engines):** enable embedded host code on your TensorRT runtime (`runtime.engine_host_code_allowed = True` in Python, or `IRuntime::setEngineHostCodeAllowed(true)` in C++) before calling `deserializeCudaEngine` in the matching TensorRT version. Because embedded plugins execute native code, enable this only for trusted engines you built yourself.
+- **Use CUDA graphs:** capture one `enqueueV3` / `execute_async_v3` call per execution context and shape (after one uncaptured warm-up call for that shape), then replay the graph for subsequent frames.
 
 ## Limits
 
-- Supports the FlashRelay ×2 architecture only.
-- The largest input size must keep `448 × (W / 2) × (H / 2) < 2^31` for 32-bit kernel indexing.
+- Supports the FlashRelay ×2 architecture (batch 1, FP16 Tensor Core trunk, FP32 I/O) only.
+- The largest input size must keep `448 × (W / 2) × (H / 2) < 2^31` and both dimensions `<= 262,140` px for 32-bit indexing and CUDA grid launch bounds.
 
 ## Rebuilding the CUDA plugins (optional)
 
-Source files and the build script live in [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/). Rebuilding requires NVCC (CUDA 12.6+ or 13.x), TensorRT 11.x headers (`NvInfer.h`), and GCC (Linux) or MSVC x64 (Windows):
+Source files and the build script live in [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/). Rebuilding the full default target set (`SM75, SM80, SM86, SM89, SM120 + PTX`) requires NVCC (CUDA 12.8+ or 13.x), TensorRT 11.x headers (`NvInfer.h`), and GCC (Linux) or an MSVC x64 Developer Command Prompt (Windows):
 
 ```bash
 python flashrelay_convert/plugins/src/build_plugins.py --audit

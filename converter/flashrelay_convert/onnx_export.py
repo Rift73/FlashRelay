@@ -704,7 +704,7 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
     sf.register_buffer("exp_dw_b", sf.dw.bias.float().contiguous().detach(), persistent=False)
     sf.register_buffer("exp_fc2_wt", sf.fc2.weight.t().half().contiguous().detach(), persistent=False)
 
-    w12 = torch.cat((model.tail_last.weight.detach().half(), model.phase_head.exp_haar_w.detach().half()), dim=1).contiguous()
+    w12 = torch.cat((model.tail_last.weight.detach().float(), model.phase_head.exp_haar_w.detach().float()), dim=1).half().contiguous()
     b12 = (model.tail_last.bias.detach().float() + model.phase_head.exp_haar_b.detach().float()).half().contiguous()
     w16 = torch.zeros((16, w12.shape[1], 3, 3), dtype=w12.dtype, device=w12.device)
     b16 = torch.zeros((16,), dtype=b12.dtype, device=b12.device)
@@ -771,39 +771,71 @@ def _rewrite_stem80_tailcast(model: onnx.ModelProto) -> None:
     g = model.graph
     nodes = list(g.node)
     init_map = {t.name: t for t in g.initializer}
-
-    for n in nodes:
-        if n.op_type == "PhaseRelayStemPack01_TRT" and len(n.output) == 3:
-            n.op_type = "C15Stem80_TRT"
-            p0_name, p1_name = n.output[1], n.output[2]
-            padded: set[str] = set()
-            for cnode in nodes:
-                if cnode.op_type == "Conv" and len(cnode.input) >= 2 and cnode.input[1] in init_map:
-                    w_arr = nh.to_array(init_map[cnode.input[1]])
-                    if w_arr.ndim == 4 and w_arr.shape[1] == 76 and cnode.input[1] not in padded:
-                        w80 = np.zeros((w_arr.shape[0], 80, w_arr.shape[2], w_arr.shape[3]), dtype=w_arr.dtype)
-                        w80[:, :76, :, :] = w_arr
-                        init_map[cnode.input[1]].CopyFrom(nh.from_array(w80, name=cnode.input[1]))
-                        padded.add(cnode.input[1])
-            for vi in g.value_info:
-                if vi.name in (p0_name, p1_name):
-                    for d in vi.type.tensor_type.shape.dim:
-                        if d.dim_value == 76:
-                            d.dim_value = 80
-
     cmap: dict[str, list[int]] = {}
     for idx, n in enumerate(nodes):
         for inp in n.input:
             cmap.setdefault(inp, []).append(idx)
+
+    def _downstream_convs(start_names: tuple[str, ...]) -> list[onnx.NodeProto]:
+        convs: list[onnx.NodeProto] = []
+        queue = list(start_names)
+        visited: set[str] = set()
+        while queue:
+            tname = queue.pop(0)
+            if tname in visited:
+                continue
+            visited.add(tname)
+            for cidx in cmap.get(tname, ()):
+                cnode = nodes[cidx]
+                if cnode.op_type == "Conv":
+                    convs.append(cnode)
+                elif cnode.op_type in ("Transpose", "Cast", "Identity"):
+                    queue.extend(cnode.output)
+        return convs
+
+    id_map = {n.output[0]: n.input[0] for n in nodes if n.op_type == "Identity" and len(n.input) >= 1 and len(n.output) >= 1}
+
+    def _resolve_init(name: str) -> str:
+        while name in id_map:
+            name = id_map[name]
+        return name
+
+    stem_rewritten = 0
+    for n in nodes:
+        if n.op_type == "PhaseRelayStemPack01_TRT" and len(n.output) == 3:
+            n.op_type = "C15Stem80_TRT"
+            stem_rewritten += 1
+            p0_name, p1_name = n.output[1], n.output[2]
+            padded_w: set[str] = set()
+            for cnode in _downstream_convs((p0_name, p1_name)):
+                if len(cnode.input) >= 2:
+                    wname = _resolve_init(cnode.input[1])
+                    if wname in init_map and wname not in padded_w:
+                        w_arr = nh.to_array(init_map[wname])
+                        if w_arr.ndim == 4 and w_arr.shape[1] == 76:
+                            w80 = np.zeros((w_arr.shape[0], 80, w_arr.shape[2], w_arr.shape[3]), dtype=w_arr.dtype)
+                            w80[:, :76, :, :] = w_arr
+                            init_map[wname].CopyFrom(nh.from_array(w80, name=wname))
+                            padded_w.add(wname)
+            for vi in g.value_info:
+                if vi.name in (p0_name, p1_name):
+                    dims = vi.type.tensor_type.shape.dim
+                    if len(dims) == 4 and dims[3].dim_value == 76:
+                        dims[3].dim_value = 80
+
     out_names = {o.name for o in g.output}
     in_names = {i.name for i in g.input}
     drop: set[int] = set()
+    tail_rewritten = 0
     for idx, n in enumerate(nodes):
         if n.op_type == "BandRelayBicubicAddNHWC_TRT" and len(n.output) == 1:
             y0 = n.output[0]
             c1 = cmap.get(y0, [])
             tail_fused = False
-            if len(c1) == 1 and nodes[c1[0]].op_type == "Cast":
+            if y0 in out_names:
+                n.op_type = "C16BicubicCastOutput_TRT"
+                tail_fused = True
+            elif len(c1) == 1 and nodes[c1[0]].op_type == "Cast":
                 y1 = nodes[c1[0]].output[0]
                 c2 = cmap.get(y1, [])
                 if len(c2) == 1 and nodes[c2[0]].op_type == "Cast" and nodes[c2[0]].output[0] in out_names:
@@ -818,16 +850,32 @@ def _rewrite_stem80_tailcast(model: onnx.ModelProto) -> None:
                     drop.add(c1[0])
                     tail_fused = True
             if tail_fused:
+                tail_rewritten += 1
                 prod = {nd.output[0]: nd for nd in nodes if len(nd.output) == 1}
-                p0 = prod.get(n.input[0])
-                if p0 is not None and p0.op_type == "Cast":
-                    p1 = prod.get(p0.input[0])
-                    if p1 is not None and p1.op_type == "Cast" and p1.input[0] in in_names:
-                        n.input[0] = p1.input[0]
+                cur = n.input[0]
+                while cur not in in_names:
+                    pnd = prod.get(cur)
+                    if pnd is not None and pnd.op_type in ("Cast", "Identity"):
+                        cur = pnd.input[0]
+                    else:
+                        break
+                if cur in in_names:
+                    n.input[0] = cur
     if drop:
         kept = [nd for i, nd in enumerate(nodes) if i not in drop]
         del g.node[:]
         g.node.extend(kept)
+
+    # Enforce strict postconditions so export never silently emits temporary or miswired plugins.
+    remaining_tmp = [nd.op_type for nd in g.node if nd.op_type in ("PhaseRelayStemPack01_TRT", "BandRelayBicubicAddNHWC_TRT")]
+    if remaining_tmp or stem_rewritten != 1 or tail_rewritten != 1:
+        raise RuntimeError(
+            f"ONNX stem/tail rewrite postcondition failed "
+            f"(stem={stem_rewritten}, tail={tail_rewritten}, remaining={remaining_tmp})."
+        )
+    tail_nodes = [nd for nd in g.node if nd.op_type == "C16BicubicCastOutput_TRT"]
+    if len(tail_nodes) != 1 or tail_nodes[0].input[0] not in in_names or tail_nodes[0].output[0] not in out_names:
+        raise RuntimeError("ONNX tail rewrite failed to wire C16BicubicCastOutput_TRT directly to FP32 graph I/O.")
 
 
 _S15_SITES = {
@@ -924,22 +972,43 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
                 cloned_biases += 1
 
     packed_w = k2_rewrites = k1v_rewrites = 0
+    packed_cache: dict[tuple[str, int, bool], str] = {}
+    orig_arrays: dict[str, np.ndarray] = {}
     for n in g.node:
         if n.op_type in _S15_SITES:
             is_elig = id(n) in elig_ng_ids
+            k1v_flag = bool(is_elig and use_k1v)
             for slot, axis in _S15_SITES[n.op_type]:
                 name = resolve(n.input[slot])
-                p = tensors[name]
-                w = nh.to_array(p)
-                assert uses[name] == 1, f"Shared weight {name} has {uses[name]} consumers!"
-                assert w.ndim == 2 and w.shape[1 - axis] == 128
-                if is_elig and use_k1v:
+                if name not in tensors:
+                    raise RuntimeError(f"Expected constant weight tensor {name!r} for {n.op_type}.")
+                cache_key = (name, axis, k1v_flag)
+                if cache_key in packed_cache:
+                    n.input[slot] = packed_cache[cache_key]
+                    continue
+                if name not in orig_arrays:
+                    orig_arrays[name] = nh.to_array(tensors[name]).copy()
+                w = orig_arrays[name]
+                if w.ndim != 2 or w.shape[1 - axis] != 128 or w.dtype != np.float16 or w.shape[axis] % 32 != 0:
+                    raise RuntimeError(f"Unexpected weight shape/dtype for {name!r}: {w.shape} {w.dtype}")
+                if k1v_flag:
+                    if axis != 0 or w.shape[0] != 448:
+                        raise RuntimeError(f"Unexpected K1-V weight shape for {name!r}: {w.shape}")
                     w_out = _s15_pack32(w, axis)
-                    assert axis == 0 and w.shape[0] == 448
                     w_out[192:320] = w[192:320]
-                    p.CopyFrom(nh.from_array(w_out.copy(order="C"), name=p.name))
+                    w_out = w_out.copy(order="C")
                 else:
-                    p.CopyFrom(nh.from_array(_s15_pack32(w, axis), name=p.name))
+                    w_out = _s15_pack32(w, axis)
+
+                if uses[name] == 1:
+                    p = tensors[name]
+                    p.CopyFrom(nh.from_array(w_out, name=p.name))
+                    packed_cache[cache_key] = n.input[slot]
+                else:
+                    clone_name = f"{name}__s15_a{axis}_k{int(k1v_flag)}"
+                    g.initializer.append(nh.from_array(w_out, name=clone_name))
+                    n.input[slot] = clone_name
+                    packed_cache[cache_key] = clone_name
                 packed_w += 1
             if is_elig and use_k2:
                 n.op_type = "C31NormGemmK2_TRT"
@@ -978,7 +1047,8 @@ def export_onnx(
     scale: int,
     size: tuple[int, int] | None,
     state_key: str | None,
-    folded: bool,
+    slow_gains_folded: bool,
+    wn_folded: bool,
 ) -> tuple[bytes, dict[str, Any]]:
     """Export `checkpoint` to TensorRT-only ONNX bytes and manifest.
 
@@ -993,17 +1063,31 @@ def export_onnx(
     with torch.device("cpu"):
         model: FlashRelay = arch.flashrelay(scale=scale)
     model.eval().requires_grad_(False)
-    if folded:
-        model.prepare_for_export()
+    if slow_gains_folded:
+        model.fold_for_export()
+    if wn_folded:
+        model.fold_weight_norms()
     try:
         model.load_state_dict(state, strict=True)
     except RuntimeError as error:
-        first = (str(error).strip() or "state dict mismatch").splitlines()[0]
-        raise UserError(f"Checkpoint weights do not match FlashRelay: {first}") from error
+        lines = [ln for ln in str(error).strip().splitlines() if ln.strip()]
+        detail = "\n  ".join(lines[:8]) if lines else "state dict mismatch"
+        raise UserError(f"Checkpoint weights do not match FlashRelay:\n  {detail}") from error
 
+    # Fold and derive all sensitive FP32 plugin tables (Fourier, ATD, Haar, LN, DW) BEFORE casting weights to FP16.
     model.prepare_for_export()
-    model = model.to(dtype=torch.float16).eval()
     graph_stats = install_trt_export(model, allow_half_qk=True)
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.is_floating_point():
+                param.data = param.data.to(dtype=torch.float16)
+                if not torch.isfinite(param.data).all().item():
+                    raise UserError("Model parameter overflowed to non-finite values after FP16 conversion.")
+        model.mean = model.mean.to(dtype=torch.float16)
+        for bname, buf in model.named_buffers():
+            if buf.is_floating_point() and not torch.isfinite(buf).all().item():
+                raise UserError(f"Derived export buffer {bname!r} contains non-finite values.")
+    model.eval()
 
     trace_h, trace_w = size if size is not None else DYNAMIC_TRACE_SIZE
     dummy = torch.zeros((1, 3, trace_h, trace_w), dtype=torch.float32)
@@ -1060,7 +1144,7 @@ def export_onnx(
 
 
 def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
-    """Read the FlashRelay export manifest from an ONNX file written by this tool."""
+    """Read and validate the FlashRelay export manifest and graph I/O contract."""
     try:
         proto = onnx.load_from_string(onnx_bytes)
     except Exception as error:
@@ -1071,8 +1155,24 @@ def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
                 manifest = json.loads(prop.value)
             except json.JSONDecodeError as error:
                 raise UserError(f"ONNX manifest is corrupted: {error}") from error
-            spec = manifest.get("specialization", {})
-            if spec.get("model") != "flashrelay":
-                raise UserError("ONNX manifest does not match FlashRelay.")
+            if not isinstance(manifest, dict) or manifest.get("format") != "flashrelay-trt-v1":
+                raise UserError("Unsupported or corrupted FlashRelay ONNX manifest format.")
+            spec = manifest.get("specialization")
+            if not isinstance(spec, dict) or spec.get("model") != "flashrelay" or spec.get("scale") != 2:
+                raise UserError("ONNX manifest does not match FlashRelay x2.")
+            if not isinstance(spec.get("dynamic"), bool):
+                raise UserError("ONNX manifest is missing a valid dynamic specialization flag.")
+            if not spec["dynamic"]:
+                h, w = spec.get("height"), spec.get("width")
+                if not (isinstance(h, int) and isinstance(w, int) and h >= 32 and w >= 32 and h % ALIGNMENT == 0 and w % ALIGNMENT == 0):
+                    raise UserError(f"ONNX manifest has an invalid fixed size: {w}x{h}.")
+            g = proto.graph
+            if len(g.input) != 1 or len(g.output) != 1:
+                raise UserError(f"Expected 1 ONNX input and 1 output, got {len(g.input)} and {len(g.output)}.")
+            if (
+                g.input[0].type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+                or g.output[0].type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+            ):
+                raise UserError("FlashRelay ONNX graph must have FP32 input and FP32 output.")
             return manifest
     raise UserError("This .onnx file was not written by flashrelay-convert.")

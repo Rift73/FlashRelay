@@ -629,16 +629,16 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<128, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<128, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-    
+        if (cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<128, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<128, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+            return 1;
+        }
         return 0;
     }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in, void* const* out, void*, cudaStream_t stream) noexcept override {
@@ -705,14 +705,14 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-
-        cudaFuncSetAttribute(c10_proj_fuse_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_proj_fuse_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_proj_fuse_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_proj_fuse_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_proj_fuse_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_proj_fuse_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-    
+        if (cudaFuncSetAttribute(c10_proj_fuse_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_proj_fuse_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+            return 1;
+        }
         return 0;
     }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in, void* const* out, void*, cudaStream_t stream) noexcept override {
@@ -821,9 +821,11 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
+        if (cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+            return 1;
+        }
         return 0;
     }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in, void* const* out, void*, cudaStream_t stream) noexcept override {

@@ -533,8 +533,7 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        cudaFuncSetAttribute(c12_spatial_ffn_fc2_add_16w<DO_SUB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152);
-        return 0;
+        return cudaFuncSetAttribute(c12_spatial_ffn_fc2_add_16w<DO_SUB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess ? 0 : 1;
     }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
         int const H = static_cast<int>(in[0].dims.d[1]), W = static_cast<int>(in[0].dims.d[2]);
