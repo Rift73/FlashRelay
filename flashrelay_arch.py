@@ -24,14 +24,86 @@ Training and export:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from functools import partial
 import math
+from pathlib import Path
 import re
+import sys
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
+
+_SDPA_OPS = (
+    torch.ops.aten._scaled_dot_product_flash_attention.default,
+    torch.ops.aten._scaled_dot_product_efficient_attention.default,
+    torch.ops.aten._scaled_dot_product_cudnn_attention.default,
+    torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default,
+)
+
+
+def _selective_checkpoint_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
+    del ctx, args, kwargs
+    if op in _SDPA_OPS:
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _run_selective_ckpt(fn: Any, *args: Any) -> Any:
+    first = args[0]
+    ctx_mgr: Any = nullcontext()
+    if not torch.compiler.is_compiling() and torch.is_autocast_enabled(first.device.type):
+        ctx_mgr = torch.autocast(
+            first.device.type,
+            dtype=torch.get_autocast_dtype(first.device.type),
+            cache_enabled=False,
+        )
+    with ctx_mgr:
+        return checkpoint(
+            fn,
+            *args,
+            use_reentrant=False,
+            context_fn=partial(create_selective_checkpoint_contexts, _selective_checkpoint_policy),
+        )
+
+
+def _load_cuda_accel() -> Any:
+    """Import optional `traiNNer.ops.flashrelay_accel` if installed alongside FlashRelay."""
+    try:
+        from traiNNer.ops import flashrelay_accel
+
+        return flashrelay_accel
+    except Exception:
+        pass
+    here = Path(__file__).resolve().parent
+    if (here / "traiNNer" / "ops" / "flashrelay_accel.py").is_file():
+        here_str = str(here)
+        if here_str not in sys.path:
+            sys.path.insert(0, here_str)
+        try:
+            from traiNNer.ops import flashrelay_accel
+
+            return flashrelay_accel
+        except Exception:
+            pass
+    return None
+
+
+_CUDA_ACCEL: Any = _load_cuda_accel()
+
+
+def prewarm_device_tables(device: torch.device, max_th: int = 8, max_tw: int = 8) -> None:
+    """Pre-populate static coordinate/offset tables on CUDA before CUDA Graph capture."""
+    if _CUDA_ACCEL is not None and _CUDA_ACCEL.ensure_loaded(allow_jit=True):
+        _CUDA_ACCEL.prewarm_device_tables(device, _SEED_OFFSETS, max_th=max_th, max_tw=max_tw)
 
 _RGB_MEAN = (0.4488, 0.4371, 0.4040)
 _AMP_BOUND = 2.0
@@ -655,6 +727,27 @@ def _run_iet_block(
     return z + blk.ffn(blk.norm2(z)), out_seed_state, out_ids
 
 
+def _run_iet_block_reuse_only(blk: BifocalBlock, x: Tensor, tile_ids: Tensor) -> Tensor:
+    out, _, _ = _run_iet_block(blk, x, "reuse", None, tile_ids)
+    return out
+
+
+def _run_iet_block_ckpt(
+    blk: BifocalBlock,
+    x: Tensor,
+    role: str,
+    seed_state: tuple[Tensor, Tensor] | None,
+    reuse_ids: Tensor | None,
+) -> tuple[Tensor, tuple[Tensor, Tensor] | None, Tensor]:
+    if role == "reuse":
+        assert reuse_ids is not None
+        return _run_selective_ckpt(partial(_run_iet_block_reuse_only, blk), x, reuse_ids), seed_state, reuse_ids
+    with torch.no_grad():
+        _, out_seed_state, tile_ids = _run_iet_block(blk, x, role, seed_state, reuse_ids)
+    out = _run_selective_ckpt(partial(_run_iet_block_reuse_only, blk), x, tile_ids)
+    return out, out_seed_state, tile_ids
+
+
 # ---------------------------------------------------------------------------
 # 5. Residual Trunk Groups and Dual-Origin Crossing
 # ---------------------------------------------------------------------------
@@ -691,17 +784,20 @@ class FlashRelayGroup(nn.Module):
         self.mid_conv: nn.Conv2d | None = nn.Conv2d(dim, dim, 3, padding=1) if mid_conv else None
         self.conv = nn.Conv2d(dim, dim, 3, padding=1)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, use_check: bool = False) -> Tensor:
         seed_state: tuple[Tensor, Tensor] | None = None
         reuse_ids: Tensor | None = None
         for i, blk in enumerate(self.blocks):
             role = self.iet_roles.get(i, "std")
             if role != "std" and isinstance(blk, BifocalBlock):
-                x, seed_state, cur_ids = _run_iet_block(blk, x, role, seed_state, reuse_ids)
+                if use_check:
+                    x, seed_state, cur_ids = _run_iet_block_ckpt(blk, x, role, seed_state, reuse_ids)
+                else:
+                    x, seed_state, cur_ids = _run_iet_block(blk, x, role, seed_state, reuse_ids)
                 if role in ("seed", "explore"):
                     reuse_ids = cur_ids
             else:
-                x = blk(x)
+                x = _run_selective_ckpt(blk, x) if use_check else blk(x)
             if self.mid_conv is not None and i + 1 == self.mid_idx:
                 x = x + self.mid_conv(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         return x + self.conv(x.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
@@ -1104,14 +1200,18 @@ def _init_linear_and_ln(mod: nn.Module) -> None:
 class FlashRelay(nn.Module):
     """FlashRelay x2 super-resolution Transformer (C=128, 48 blocks, 8.765M folded params)."""
 
-    def __init__(self, scale: int = 2) -> None:
+    def __init__(self, scale: int = 2, use_check: bool = False) -> None:
         super().__init__()
         if scale != 2:
             raise ValueError(f"FlashRelay currently supports scale=2, got {scale}.")
         self.scale = scale
         self.dim = 128
         self.unit = 4
+        self.use_check = bool(use_check)
         self.g5_roles = dict(_G5_IET_ROLES)
+        self._cuda_accel_ready = bool(_CUDA_ACCEL is not None and _CUDA_ACCEL.is_available())
+        if self.use_check and _CUDA_ACCEL is not None:
+            _CUDA_ACCEL.enable_checkpoint_compile()
 
         self.mean: Tensor
         self.register_buffer("mean", torch.tensor(_RGB_MEAN).view(1, 3, 1, 1), persistent=False)
@@ -1261,7 +1361,41 @@ class FlashRelay(nn.Module):
         self.fold_weight_norms()
         return self
 
+    def _ensure_cuda_accel(self) -> None:
+        if _CUDA_ACCEL is not None and not self._cuda_accel_ready:
+            self._cuda_accel_ready = bool(_CUDA_ACCEL.ensure_loaded(allow_jit=True))
+
+    def to(self, *args: Any, **kwargs: Any) -> FlashRelay:
+        res = super().to(*args, **kwargs)
+        if res.training and res.mean.is_cuda:
+            res._ensure_cuda_accel()
+        return res
+
+    def train(self, mode: bool = True) -> FlashRelay:
+        res = super().train(mode)
+        if mode and res.mean.is_cuda:
+            res._ensure_cuda_accel()
+        return res
+
+    def cuda(self, device: int | torch.device | None = None) -> FlashRelay:
+        res = super().cuda(device)
+        if res.training:
+            res._ensure_cuda_accel()
+        return res
+
     def forward(self, x: Tensor) -> Tensor:
+        check = self.use_check and self.training and torch.is_grad_enabled()
+        if (
+            self._cuda_accel_ready
+            and _CUDA_ACCEL is not None
+            and self.training
+            and torch.is_grad_enabled()
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and not torch.onnx.is_in_onnx_export()
+        ):
+            return _CUDA_ACCEL.forward_train(self, x, check, sys.modules[__name__])
+
         _, _, h, w = x.shape
         pad_h = (self.unit - h % self.unit) % self.unit
         pad_w = (self.unit - w % self.unit) % self.unit
@@ -1281,7 +1415,7 @@ class FlashRelay(nn.Module):
         x_g2: Tensor | None = None
         s_g2: Tensor | None = None
         for g_idx, group in enumerate(self.groups):
-            state = group(state)
+            state = group(state, use_check=check)
             if g_idx == 0:
                 s_state = self.cross_g0(s_state, state)
             elif g_idx == 2:
@@ -1314,11 +1448,14 @@ class FlashRelay(nn.Module):
         for idx, blk in enumerate(self.g5_blocks):
             role = self.g5_roles.get(idx, "std")
             if role != "std" and isinstance(blk, BifocalBlock):
-                cur, seed_state, cur_ids = _run_iet_block(blk, cur, role, seed_state, reuse_ids)
+                if check:
+                    cur, seed_state, cur_ids = _run_iet_block_ckpt(blk, cur, role, seed_state, reuse_ids)
+                else:
+                    cur, seed_state, cur_ids = _run_iet_block(blk, cur, role, seed_state, reuse_ids)
                 if role in ("seed", "explore"):
                     reuse_ids = cur_ids
             else:
-                cur = blk(cur)
+                cur = _run_selective_ckpt(blk, cur) if check else blk(cur)
             if idx == 3:
                 h1 = cur
             elif idx == 7:
@@ -1361,7 +1498,10 @@ class FlashRelay(nn.Module):
         pi_nh = nh[..., self.perm_idx] * self.perm_sgn
         src = (_SQRT_7_8 * ng + _SQRT_1_8 * pi_nh).to(g_state.dtype)
 
-        p_out = self.priv_block_2(self.priv_block(src))
+        if check:
+            p_out = _run_selective_ckpt(self.priv_block_2, _run_selective_ckpt(self.priv_block, src))
+        else:
+            p_out = self.priv_block_2(self.priv_block(src))
         dv_pu = self.priv_proj(p_out - src)
         t_prime = t_act + 0.125 * F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)
         out = self.tail_last(t_act) + self.phase_head(t_prime, full, p_bar)
@@ -1377,9 +1517,9 @@ class FlashRelay(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def flashrelay(scale: int = 2) -> FlashRelay:
+def flashrelay(scale: int = 2, use_check: bool = False) -> FlashRelay:
     """FlashRelay x2 super-resolution model (C=128, 48 blocks, PU2 dual-origin trunk)."""
-    return FlashRelay(scale=scale)
+    return FlashRelay(scale=scale, use_check=use_check)
 
 
 try:

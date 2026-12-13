@@ -121,14 +121,15 @@ At initialization, W<sub>eff</sub> = W<sup>(0)</sup> is an exact identity; under
 
 ### PyTorch and `traiNNer`
 
-[flashrelay_arch.py](flashrelay_arch.py) requires only PyTorch and registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` when placed in `traiNNer/archs/` (`network_g: { type: flashrelay, scale: 2 }`):
+[flashrelay_arch.py](flashrelay_arch.py) requires only PyTorch and registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` when placed in `traiNNer/archs/` (`network_g: { type: flashrelay, scale: 2, use_check: false }`):
 
 ```python
 import copy
 import torch
 from flashrelay_arch import flashrelay
 
-model = flashrelay(scale=2)          # Training (SlowGain x4 active)
+model = flashrelay(scale=2)                  # Training (SlowGain x4 active)
+model_lowmem = flashrelay(scale=2, use_check=True)  # Selective checkpointing (~3.1 GiB at B=16)
 
 # Fold SlowGain and weight norms on an eval copy before inference or export:
 deploy = copy.deepcopy(model).eval()
@@ -138,6 +139,29 @@ with torch.inference_mode():
 ```
 
 Keep the unfolded model and checkpoint for training resumption; folding is intended for inference and export copies only.
+
+### CUDA training kernels and selective checkpointing
+
+Optional portable CUDA training ops and kernels follow `traiNNer`'s directory layout ([traiNNer/ops/](traiNNer/ops/) and [traiNNer/csrc/flashrelay/](traiNNer/csrc/flashrelay/)), accelerating mixed-precision training (BF16 on RTX 30/40/50 and FP16 + `GradScaler` on RTX 20/30/40/50) with zero local-memory register spills across `sm_75, sm_80, sm_86, sm_89, sm_120 + PTX`.
+
+To use in `traiNNer-redux`: copy `flashrelay_arch.py` into `traiNNer/archs/`, and copy `traiNNer/ops/` and `traiNNer/csrc/flashrelay/` into your `traiNNer/` folder (no `__init__.py` files are included, so existing files are not overwritten). Prebuild the 5-SM fatbin once—or let `flashrelay_ops.py` JIT-compile on first CUDA training run:
+
+```bash
+python traiNNer/csrc/flashrelay/build.py --audit
+```
+
+When available, `FlashRelay` dispatches to the compiled kernels automatically during CUDA BF16/FP16 training and falls back to pure PyTorch otherwise (CPU, FP32 eval, ONNX/TensorRT export, or environments without `nvcc`). Setting `use_check=True` enables non-reentrant selective activation checkpointing across all 48 blocks while retaining SDPA outputs, cutting peak activation VRAM by **~78%** (`13.89 → 3.09 GiB` at `B=16`, `6.14 GiB` at `B=32`) for **~13–15%** compute overhead.
+
+| Scenario (`128×128 → 256×256`, BF16, RTX 5090) | `eager` + graph (`~3s` startup) | `default` + graph | `max-autotune-no-cudagraphs` + graph | `max-autotune` (native) |
+|---|---:|---:|---:|---:|
+| `b16a1` (`use_check=False`, `13.9 GiB`) | `91.90 ms` (`174.1/s`) | `87.58 ms` (`182.7/s`) | **`80.09 ms`** (`199.8/s`) | `80.99 ms` (`197.6/s`) |
+| `b16a2` (`use_check=False`, `13.9 GiB`) | `191.50 ms` (`167.1/s`) | `174.96 ms` (`182.9/s`) | **`160.43 ms`** (`199.5/s`) | `177.98 ms` (`179.8/s`) |
+| `b8a4` (`use_check=False`, `7.1 GiB`) | `213.58 ms` (`149.8/s`) | `190.60 ms` (`167.9/s`) | **`179.70 ms`** (`178.1/s`) | `211.63 ms` (`151.2/s`) |
+| `b4a8` (`use_check=False`, `3.6 GiB`) | `256.28 ms` (`124.9/s`) | `222.61 ms` (`143.7/s`) | **`213.80 ms`** (`149.7/s`) | `275.15 ms` (`116.3/s`) |
+| `b16a1` (`use_check=True`, `3.1 GiB` default) | `113.28 ms` (`3.5 GiB`) | **`99.97 ms`** (`3.1 GiB`) | `93.81 ms` (`8.4 GiB`) | `93.55 ms` (`8.4 GiB`) |
+| `b32a1` (`use_check=True`, `6.1 GiB` default) | `233.27 ms` (`7.0 GiB`) | **`211.25 ms`** (`6.1 GiB`) | `197.07 ms` (`16.7 GiB`) | `195.87 ms` (`16.7 GiB`) |
+
+*Recommended pairing:* use `max-autotune-no-cudagraphs` + external CUDA Graph (with decoupled `_foreach` gradient accumulation for `accum > 1`) for maximum unchecked speed; use `default` + external CUDA Graph for lowest VRAM with `use_check=True` or strict `--deterministic` training; use `eager` + custom graph for instant ~3 s startup. Avoid nesting `mode="max-autotune"` inside an external CUDA Graph.
 
 ### TensorRT deployment
 

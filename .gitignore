@@ -12,3 +12,6 @@ __pycache__/
 Thumbs.db
 converter/venv/
 converter/cache/
+traiNNer/csrc/flashrelay/_build/
+traiNNer/csrc/flashrelay/*.so
+traiNNer/csrc/flashrelay/*.pyd
