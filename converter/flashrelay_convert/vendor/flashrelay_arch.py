@@ -1559,5 +1559,5 @@ except ModuleNotFoundError as error:
     if error.name not in {"traiNNer", "traiNNer.utils", "traiNNer.utils.registry"}:
         raise
 else:
-    if "flashrelay" not in ARCH_REGISTRY:
+    if not callable(getattr(ARCH_REGISTRY, "_obj_map", {}).get("flashrelay")):
         ARCH_REGISTRY.register(flashrelay)
