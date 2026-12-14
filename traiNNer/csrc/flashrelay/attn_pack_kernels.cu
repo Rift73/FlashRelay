@@ -158,97 +158,766 @@ __global__ void pack_window_qkv_fwd_kernel(
     }
 }
 
-// Single-pass fused unpadded bifocal pack: reads qkvg[B,H,W,448] ONCE (128-bit coalesced .cs)
-// and writes near Q/K/V, far Q/K/V, and gate in 1 kernel instead of 3!
-template <typename T>
-__global__ void bifocal_pack_std_unpadded_fwd_kernel(
+// Single-pass SMEM 8-pixel coalesced bifocal pack (unpadded & shifted, n_far >= 0):
+// Reads qkvg[B,H,W,448] ONCE (7,168 B SMEM -> 100% occupancy) and emits near Q/K/V,
+// far Q/K/V, and gate in 1 kernel with 512B warp-coalesced writes!
+template <typename T, bool PADDED>
+__global__ void bifocal_pack_std_smem8_fwd_kernel(
     const T* __restrict__ qkvg,     // [B, H, W, 448]
     const float* __restrict__ pq_n, // [nn, 64, 8]
     const float* __restrict__ pk_n, // [nn, 64, 8]
-    const float* __restrict__ pq_f, // [nf, 1024, 8]
+    const float* __restrict__ pq_f, // [nf, 1024, 8] (may be null if n_far==0)
     const float* __restrict__ pk_f, // [nf, 1024, 8]
     T* __restrict__ q_n, T* __restrict__ k_n, T* __restrict__ v_n,
     T* __restrict__ q_f, T* __restrict__ k_f, T* __restrict__ v_f,
     T* __restrict__ gate_out,
     int B, int H, int W,
     int n_near, int n_far,
-    int nh_n, int nw_n, int nh_f, int nw_f) {
-    // 64 threads per pixel: 0..55 copy qkvg[0..447], 56..63 emit Fourier lanes for all 4 heads (Q & K)
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int64_t pix = idx >> 6;
-    const int slot = static_cast<int>(idx & 63);
-    const int64_t total_pix = static_cast<int64_t>(B) * H * W;
-    if (pix >= total_pix) return;
-
-    const int x = static_cast<int>(pix % W);
-    const int64_t rem = pix / W;
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
     const int y = static_cast<int>(rem % H);
     const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
 
-    if (slot >= 40 && slot < 56) {
-        const int c8 = slot - 40;
-        st_vec8_cs(gate_out + pix * 128 + c8 * 8, ld_vec8_cs(qkvg + pix * 448 + slot * 8));
-        return;
+    __shared__ __align__(16) T sm[8][448];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    const Vec8<T>* src8 = reinterpret_cast<const Vec8<T>*>(qkvg + base_pix * 448);
+    Vec8<T>* sm8 = reinterpret_cast<Vec8<T>*>(&sm[0][0]);
+    for (int i = tid; i < 448; i += 256) {
+        sm8[i] = ld_vec8_cs(reinterpret_cast<const T*>(src8 + i));
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int p = tid >> 4, c8 = tid & 15;
+        st_vec8_cs(gate_out + (base_pix + p) * 128 + c8 * 8,
+                   *reinterpret_cast<const Vec8<T>*>(&sm[p][320 + c8 * 8]));
     }
 
-    if (slot >= 56) {
-        // 8 slots -> 4 heads x (Q=0, K=1) Fourier 8-lane tail (c8 == 3)
-        const int h_sub = slot - 56;
-        const int gh = h_sub >> 1;
-        const int is_k = h_sub & 1;
-        const bool is_near = (gh < n_near);
-        if (is_near) {
-            const int wy = y >> 3, ly = y & 7;
-            const int wx = x >> 3, lx = x & 7;
-            const int pos = (ly << 3) | lx;
-            const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
-            const int64_t off = ((wid * n_near + gh) * 64 + pos) * 32 + 24;
-            const float* p = (is_k ? pk_n : pq_n) + (static_cast<int64_t>(gh) * 64 + pos) * 8;
-            Vec8<T> v;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) v.v[i] = from_f32<T>(p[i]);
-            st_vec8_cs((is_k ? k_n : q_n) + off, v);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    for (int task = warp; task < 12; task += 8) {
+        const int kind = task >> 2;
+        const int gh = task & 3;
+        Vec8<T> val;
+        if (kind == 2) {
+            val = *reinterpret_cast<const Vec8<T>*>(&sm[p][192 + gh * 32 + c8 * 8]);
+        } else if (c8 < 3) {
+            val = *reinterpret_cast<const Vec8<T>*>(&sm[p][kind * 96 + gh * 24 + c8 * 8]);
+        }
+        if (!PADDED) {
+            if (gh < n_near) {
+                const int wy = y >> 3, ly = y & 7, wx = x0 >> 3;
+                const int pos = (ly << 3) | p;
+                if (kind < 2 && c8 == 3) {
+                    const float* fp = (kind == 0 ? pq_n : pk_n) + (static_cast<int64_t>(gh) * 64 + pos) * 8;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) val.v[k] = from_f32<T>(fp[k]);
+                }
+                const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+                T* dst = (kind == 0) ? q_n : ((kind == 1) ? k_n : v_n);
+                st_vec8_cs(dst + ((wid * n_near + gh) * 64 + pos) * 32 + c8 * 8, val);
+            } else {
+                const int fh = gh - n_near;
+                const int wy = y >> 5, ly = y & 31, wx = x0 >> 5, lx = (x0 & 31) + p;
+                const int pos = (ly << 5) | lx;
+                if (kind < 2 && c8 == 3) {
+                    const float* fp = (kind == 0 ? pq_f : pk_f) + (static_cast<int64_t>(fh) * 1024 + pos) * 8;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) val.v[k] = from_f32<T>(fp[k]);
+                }
+                const int64_t wid = (static_cast<int64_t>(b) * nh_f + wy) * nw_f + wx;
+                T* dst = (kind == 0) ? q_f : ((kind == 1) ? k_f : v_f);
+                st_vec8_cs(dst + ((wid * n_far + fh) * 1024 + pos) * 32 + c8 * 8, val);
+            }
+        } else {
+            const bool is_near = (gh < n_near);
+            const int lh = is_near ? gh : (gh - n_near);
+            const int sh_ws = is_near ? 3 : 5;
+            const int msk_ws = is_near ? 7 : 31;
+            const int L = is_near ? 64 : 1024;
+            const int pt = is_near ? pt_n : pt_f, pb = is_near ? pb_n : pb_f;
+            const int pl = is_near ? pl_n : pl_f, pr = is_near ? pr_n : pr_f;
+            const int nh = is_near ? nh_n : nh_f, nw = is_near ? nw_n : nw_f;
+            const int n_h = is_near ? n_near : n_far;
+            const float* fbase = is_near
+                ? ((kind == 0) ? pq_n : pk_n)
+                : ((kind == 0) ? pq_f : pk_f);
+            T* dst = is_near
+                ? ((kind == 0) ? q_n : ((kind == 1) ? k_n : v_n))
+                : ((kind == 0) ? q_f : ((kind == 1) ? k_f : v_f));
+
+            const MirrorImgs my = mirror_inverse_fast(y, H, pt, pb);
+            const MirrorImgs mx = mirror_inverse_fast(x, W, pl, pr);
+            for (int iy = 0; iy < my.cnt; ++iy) {
+                const int py = my.get(iy);
+                const int wy = py >> sh_ws, ly = py & msk_ws;
+                for (int ix = 0; ix < mx.cnt; ++ix) {
+                    const int px = mx.get(ix);
+                    const int wx = px >> sh_ws, lx = px & msk_ws;
+                    const int pos = (ly << sh_ws) | lx;
+                    Vec8<T> outv = val;
+                    if (kind < 2 && c8 == 3) {
+                        const float* fp = fbase + (static_cast<int64_t>(lh) * L + pos) * 8;
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(fp[k]);
+                    }
+                    const int64_t wid = (static_cast<int64_t>(b) * nh + wy) * nw + wx;
+                    st_vec8_cs(dst + ((wid * n_h + lh) * L + pos) * 32 + c8 * 8, outv);
+                }
+            }
+        }
+    }
+}
+
+// Single-pass SMEM 8-pixel coalesced W32-compact pack forward (8 kernels -> 1 kernel!)
+template <typename T>
+__global__ void w32compact_smem8_fwd_kernel(
+    const T* __restrict__ qkvg,
+    const float* __restrict__ pq_n, const float* __restrict__ pk_n,
+    const float* __restrict__ pq_f, const float* __restrict__ pk_f,
+    T* __restrict__ q_n, T* __restrict__ k_n, T* __restrict__ v_n,
+    T* __restrict__ q_c, T* __restrict__ k_c, T* __restrict__ v_c,
+    T* __restrict__ q_e, T* __restrict__ k_e, T* __restrict__ v_e,
+    T* __restrict__ q_i, T* __restrict__ k_i, T* __restrict__ v_i,
+    T* __restrict__ gate_out,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int nh_f, int nw_f, int n_e, int n_i) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm[8][448];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    const Vec8<T>* src8 = reinterpret_cast<const Vec8<T>*>(qkvg + base_pix * 448);
+    Vec8<T>* sm8 = reinterpret_cast<Vec8<T>*>(&sm[0][0]);
+    for (int i = tid; i < 448; i += 256) {
+        sm8[i] = ld_vec8_cs(reinterpret_cast<const T*>(src8 + i));
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int p = tid >> 4, c8 = tid & 15;
+        st_vec8_cs(gate_out + (base_pix + p) * 128 + c8 * 8,
+                   *reinterpret_cast<const Vec8<T>*>(&sm[p][320 + c8 * 8]));
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    for (int task = warp; task < 12; task += 8) {
+        const int kind = task >> 2;
+        const int gh = task & 3;
+        Vec8<T> val;
+        if (kind == 2) {
+            val = *reinterpret_cast<const Vec8<T>*>(&sm[p][192 + gh * 32 + c8 * 8]);
+        } else if (c8 < 3) {
+            val = *reinterpret_cast<const Vec8<T>*>(&sm[p][kind * 96 + gh * 24 + c8 * 8]);
+        }
+
+        if (gh < n_near) {
+            const MirrorImgs my = mirror_inverse_fast(y, H, pt_n, pb_n);
+            const MirrorImgs mx = mirror_inverse_fast(x, W, pl_n, pr_n);
+            T* dst = (kind == 0) ? q_n : ((kind == 1) ? k_n : v_n);
+            for (int iy = 0; iy < my.cnt; ++iy) {
+                const int py = my.get(iy), wy = py >> 3, ly = py & 7;
+                for (int ix = 0; ix < mx.cnt; ++ix) {
+                    const int px = mx.get(ix), wx = px >> 3, lx = px & 7;
+                    const int pos = (ly << 3) | lx;
+                    Vec8<T> outv = val;
+                    if (kind < 2 && c8 == 3) {
+                        const float* fp = (kind == 0 ? pq_n : pk_n) + (static_cast<int64_t>(gh) * 64 + pos) * 8;
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(fp[k]);
+                    }
+                    const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+                    st_vec8_cs(dst + ((wid * n_near + gh) * 64 + pos) * 32 + c8 * 8, outv);
+                }
+            }
         } else {
             const int fh = gh - n_near;
-            const int wy = y >> 5, ly = y & 31;
-            const int wx = x >> 5, lx = x & 31;
-            const int pos = (ly << 5) | lx;
-            const int64_t wid = (static_cast<int64_t>(b) * nh_f + wy) * nw_f + wx;
-            const int64_t off = ((wid * n_far + fh) * 1024 + pos) * 32 + 24;
-            const float* p = (is_k ? pk_f : pq_f) + (static_cast<int64_t>(fh) * 1024 + pos) * 8;
-            Vec8<T> v;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) v.v[i] = from_f32<T>(p[i]);
-            st_vec8_cs((is_k ? k_f : q_f) + off, v);
+            if (kind == 0) {
+                const int py = y + 16, px = x + 16;
+                const int wy = py >> 5, ly = py & 31, wx = px >> 5, lx = px & 31;
+                int bucket, win_u, vy0, vx0, vw;
+                compact_inverse_map(wy, wx, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
+                const int qi = (ly - vy0) * vw + (lx - vx0);
+                Vec8<T> outv = val;
+                if (c8 == 3) {
+                    const float* fp = pq_f + (static_cast<int64_t>(fh) * 1024 + ((ly << 5) | lx)) * 8;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(fp[k]);
+                }
+                T* dst = (bucket == 0) ? q_c : ((bucket == 1) ? q_e : q_i);
+                const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
+                const int q_len = (bucket == 0) ? 256 : ((bucket == 1) ? 512 : 1024);
+                const int64_t wid = static_cast<int64_t>(b) * n_u + win_u;
+                st_vec8_cs(dst + ((wid * n_far + fh) * q_len + qi) * 32 + c8 * 8, outv);
+            } else {
+                const MirrorImgs my = mirror_inverse_fast(y, H, 16, 16);
+                const MirrorImgs mx = mirror_inverse_fast(x, W, 16, 16);
+                for (int iy = 0; iy < my.cnt; ++iy) {
+                    const int py = my.get(iy), wy = py >> 5, ly = py & 31;
+                    for (int ix = 0; ix < mx.cnt; ++ix) {
+                        const int px = mx.get(ix), wx = px >> 5, lx = px & 31;
+                        int bucket, win_u, vy0, vx0, vw;
+                        compact_inverse_map(wy, wx, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
+                        const int pos = (ly << 5) | lx;
+                        Vec8<T> outv = val;
+                        if (kind == 1 && c8 == 3) {
+                            const float* fp = pk_f + (static_cast<int64_t>(fh) * 1024 + pos) * 8;
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(fp[k]);
+                        }
+                        T* dst = (kind == 1)
+                            ? ((bucket == 0) ? k_c : ((bucket == 1) ? k_e : k_i))
+                            : ((bucket == 0) ? v_c : ((bucket == 1) ? v_e : v_i));
+                        const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
+                        const int64_t wid = static_cast<int64_t>(b) * n_u + win_u;
+                        st_vec8_cs(dst + ((wid * n_far + fh) * 1024 + pos) * 32 + c8 * 8, outv);
+                    }
+                }
+            }
         }
-        return;
+    }
+}
+
+// Single-pass SMEM 8-pixel coalesced IET near + far Q + gate forward (3 kernels -> 1 kernel!)
+template <typename T>
+__global__ void iet_pack_near_q_gate_smem8_fwd_kernel(
+    const T* __restrict__ qkvg,       // [B, H, W, 448]
+    const float* __restrict__ pq_n,   // [nn, 64, 8]
+    const float* __restrict__ pk_n,   // [nn, 64, 8]
+    const float* __restrict__ pq_loc, // [nf, 256, 8]
+    T* __restrict__ q_n, T* __restrict__ k_n, T* __restrict__ v_n,
+    T* __restrict__ q_iet,            // [B*nf*nt, 1, 256, 32]
+    T* __restrict__ gate_out,         // [B, H, W, 128]
+    int B, int H, int W,
+    int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int th, int tw) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm[8][448];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    const Vec8<T>* src8 = reinterpret_cast<const Vec8<T>*>(qkvg + base_pix * 448);
+    Vec8<T>* sm8 = reinterpret_cast<Vec8<T>*>(&sm[0][0]);
+    for (int i = tid; i < 448; i += 256) {
+        sm8[i] = ld_vec8_cs(reinterpret_cast<const T*>(src8 + i));
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const int p = tid >> 4, c8 = tid & 15;
+        st_vec8_cs(gate_out + (base_pix + p) * 128 + c8 * 8,
+                   *reinterpret_cast<const Vec8<T>*>(&sm[p][320 + c8 * 8]));
     }
 
-    // slot 0..39: Q(0..11), K(12..23), V(24..39)
-    const Vec8<T> val = ld_vec8_cs(qkvg + pix * 448 + slot * 8);
-    int kind, gh, sub_c8;
-    if (slot < 12) {
-        kind = 0; gh = slot / 3; sub_c8 = slot % 3;
-    } else if (slot < 24) {
-        kind = 1; gh = (slot - 12) / 3; sub_c8 = (slot - 12) % 3;
-    } else {
-        kind = 2; gh = (slot - 24) >> 2; sub_c8 = (slot - 24) & 3;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+    const int n_near_tasks = 3 * n_near;
+    const int total_tasks = n_near_tasks + n_far;
+
+    for (int task = warp; task < total_tasks; task += 8) {
+        if (task < n_near_tasks) {
+            const int kind = task / n_near;
+            const int gh = task - kind * n_near;
+            Vec8<T> val;
+            if (kind == 2) {
+                val = *reinterpret_cast<const Vec8<T>*>(&sm[p][192 + gh * 32 + c8 * 8]);
+            } else if (c8 < 3) {
+                val = *reinterpret_cast<const Vec8<T>*>(&sm[p][kind * 96 + gh * 24 + c8 * 8]);
+            }
+            const MirrorImgs my = mirror_inverse_fast(y, H, pt_n, pb_n);
+            const MirrorImgs mx = mirror_inverse_fast(x, W, pl_n, pr_n);
+            T* dst = (kind == 0) ? q_n : ((kind == 1) ? k_n : v_n);
+            for (int iy = 0; iy < my.cnt; ++iy) {
+                const int py = my.get(iy), wy = py >> 3, ly = py & 7;
+                for (int ix = 0; ix < mx.cnt; ++ix) {
+                    const int px = mx.get(ix), wx = px >> 3, lx = px & 7;
+                    const int pos = (ly << 3) | lx;
+                    Vec8<T> outv = val;
+                    if (kind < 2 && c8 == 3) {
+                        const float* fp = (kind == 0 ? pq_n : pk_n) + (static_cast<int64_t>(gh) * 64 + pos) * 8;
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(fp[k]);
+                    }
+                    const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+                    st_vec8_cs(dst + ((wid * n_near + gh) * 64 + pos) * 32 + c8 * 8, outv);
+                }
+            }
+        } else {
+            const int fh = task - n_near_tasks;
+            const int gh = n_near + fh;
+            const int nt = th * tw;
+            const int ty = y >> 4, ly = y & 15;
+            const int tx = x0 >> 4, lx = (x0 & 15) + p;
+            const int tq = ty * tw + tx;
+            const int pos = (ly << 4) | lx;
+            Vec8<T> outv;
+            if (c8 < 3) {
+                outv = *reinterpret_cast<const Vec8<T>*>(&sm[p][gh * 24 + c8 * 8]);
+            } else {
+                const float* fp = pq_loc + (static_cast<int64_t>(fh) * 256 + pos) * 8;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(fp[k]);
+            }
+            const int64_t tok = ((static_cast<int64_t>(b) * n_far + fh) * nt + tq) * 256 + pos;
+            st_vec8_cs(q_iet + tok * 32 + c8 * 8, outv);
+        }
     }
+}
+
+// Warp-uniform SMEM 8-pixel coalesced bifocal pack backward (unpadded & shifted, n_far >= 0)
+template <typename T>
+__global__ void bifocal_pack_std_smem8_bwd_kernel(
+    const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
+    const T* __restrict__ dq_f, const T* __restrict__ dk_f, const T* __restrict__ dv_f,
+    const T* __restrict__ dgate, T* __restrict__ dqkvg,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm[8][448];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    if (tid < 128) {
+        const int p = tid >> 4, c8 = tid & 15;
+        *reinterpret_cast<Vec8<T>*>(&sm[p][320 + c8 * 8]) =
+            ld_vec8_cs(dgate + (base_pix + p) * 128 + c8 * 8);
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    for (int task = warp; task < 12; task += 8) {
+        const int kind = task >> 2;
+        const int gh = task & 3;
+        if (kind < 2 && c8 == 3) continue;
+        const bool is_near = (gh < n_near);
+        const int lh = is_near ? gh : (gh - n_near);
+        const int sh_ws = is_near ? 3 : 5;
+        const int msk_ws = is_near ? 7 : 31;
+        const int L = is_near ? 64 : 1024;
+        const int pt = is_near ? pt_n : pt_f, pb = is_near ? pb_n : pb_f;
+        const int pl = is_near ? pl_n : pl_f, pr = is_near ? pr_n : pr_f;
+        const int nh = is_near ? nh_n : nh_f, nw = is_near ? nw_n : nw_f;
+        const int n_h = is_near ? n_near : n_far;
+        const T* src = is_near
+            ? ((kind == 0) ? dq_n : ((kind == 1) ? dk_n : dv_n))
+            : ((kind == 0) ? dq_f : ((kind == 1) ? dk_f : dv_f));
+
+        const MirrorImgs my = mirror_inverse_fast(y, H, pt, pb);
+        const MirrorImgs mx = mirror_inverse_fast(x, W, pl, pr);
+        float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int iy = 0; iy < my.cnt; ++iy) {
+            const int py = my.get(iy);
+            const int wy = py >> sh_ws, ly = py & msk_ws;
+            for (int ix = 0; ix < mx.cnt; ++ix) {
+                const int px = mx.get(ix);
+                const int wx = px >> sh_ws, lx = px & msk_ws;
+                const int64_t wid = (static_cast<int64_t>(b) * nh + wy) * nw + wx;
+                const int64_t off = ((wid * n_h + lh) * L + ((ly << sh_ws) | lx)) * 32 + c8 * 8;
+                const Vec8<T> v = ld_vec8_cs(src + off);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) acc[k] += to_f32(v.v[k]);
+            }
+        }
+        Vec8<T> outv;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(acc[k]);
+        const int sm_c = (kind == 2) ? (192 + gh * 32 + c8 * 8) : (kind * 96 + gh * 24 + c8 * 8);
+        *reinterpret_cast<Vec8<T>*>(&sm[p][sm_c]) = outv;
+    }
+    __syncthreads();
+
+    Vec8<T>* dst8 = reinterpret_cast<Vec8<T>*>(dqkvg + base_pix * 448);
+    const Vec8<T>* sm8 = reinterpret_cast<const Vec8<T>*>(&sm[0][0]);
+    for (int i = tid; i < 448; i += 256) {
+        st_vec8_cs(reinterpret_cast<T*>(dst8 + i), sm8[i]);
+    }
+}
+
+// Warp-uniform SMEM 8-pixel coalesced unpack + sigmoid gate forward (128 threads = 4 warps = 1 warp/head!)
+template <typename T>
+__global__ void unpack_gate_std_smem8_fwd_kernel(
+    const T* __restrict__ o_near, const T* __restrict__ o_far,
+    const T* __restrict__ gate, T* __restrict__ gated_out,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pl_n, int nh_n, int nw_n,
+    int pt_f, int pl_f, int nh_f, int nw_f) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm_g[8][128];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    reinterpret_cast<Vec8<T>*>(&sm_g[0][0])[tid] = ld_vec8_cs(gate + base_pix * 128 + tid * 8);
+    __syncthreads();
+
+    const int gh = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    Vec8<T> ov;
     if (gh < n_near) {
-        const int wy = y >> 3, ly = y & 7;
-        const int wx = x >> 3, lx = x & 7;
-        const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
-        const int64_t off = ((wid * n_near + gh) * 64 + ((ly << 3) | lx)) * 32 + sub_c8 * 8;
-        T* dst = (kind == 0) ? q_n : ((kind == 1) ? k_n : v_n);
-        st_vec8_cs(dst + off, val);
+        const int py = y + pt_n, px = x + pl_n;
+        const int64_t wid = (static_cast<int64_t>(b) * nh_n + (py >> 3)) * nw_n + (px >> 3);
+        ov = ld_vec8_cs(o_near + ((wid * n_near + gh) * 64 + (((py & 7) << 3) | (px & 7))) * 32 + c8 * 8);
     } else {
         const int fh = gh - n_near;
-        const int wy = y >> 5, ly = y & 31;
-        const int wx = x >> 5, lx = x & 31;
-        const int64_t wid = (static_cast<int64_t>(b) * nh_f + wy) * nw_f + wx;
-        const int64_t off = ((wid * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + sub_c8 * 8;
-        T* dst = (kind == 0) ? q_f : ((kind == 1) ? k_f : v_f);
-        st_vec8_cs(dst + off, val);
+        const int py = y + pt_f, px = x + pl_f;
+        const int64_t wid = (static_cast<int64_t>(b) * nh_f + (py >> 5)) * nw_f + (px >> 5);
+        ov = ld_vec8_cs(o_far + ((wid * n_far + fh) * 1024 + (((py & 31) << 5) | (px & 31))) * 32 + c8 * 8);
+    }
+    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(&sm_g[p][gh * 32 + c8 * 8]);
+    Vec8<T> out;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
+        out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
+    }
+    *reinterpret_cast<Vec8<T>*>(&sm_g[p][gh * 32 + c8 * 8]) = out;
+    __syncthreads();
+    st_vec8_cs(gated_out + base_pix * 128 + tid * 8, reinterpret_cast<const Vec8<T>*>(&sm_g[0][0])[tid]);
+}
+
+// Low-register SMEM 8-pixel coalesced W32-compact pack backward (replaces 56-thread/pix scattered kernel)
+template <typename T>
+__global__ void w32compact_smem8_bwd_kernel(
+    const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
+    const T* __restrict__ dq_c, const T* __restrict__ dk_c, const T* __restrict__ dv_c,
+    const T* __restrict__ dq_e, const T* __restrict__ dk_e, const T* __restrict__ dv_e,
+    const T* __restrict__ dq_i, const T* __restrict__ dk_i, const T* __restrict__ dv_i,
+    const T* __restrict__ dgate,
+    T* __restrict__ dqkvg,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
+    int nh_f, int nw_f, int n_e, int n_i) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm[8][448];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    if (tid < 128) {
+        const int p = tid >> 4, c8 = tid & 15;
+        *reinterpret_cast<Vec8<T>*>(&sm[p][320 + c8 * 8]) =
+            ld_vec8_cs(dgate + (base_pix + p) * 128 + c8 * 8);
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    for (int task = warp; task < 12; task += 8) {
+        const int kind = task >> 2;
+        const int gh = task & 3;
+        if (kind < 2 && c8 == 3) continue;
+        Vec8<T> outv;
+        if (gh < n_near) {
+            const T* src = (kind == 0) ? dq_n : ((kind == 1) ? dk_n : dv_n);
+            const MirrorImgs my = mirror_inverse_fast(y, H, pt_n, pb_n);
+            const MirrorImgs mx = mirror_inverse_fast(x, W, pl_n, pr_n);
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int iy = 0; iy < my.cnt; ++iy) {
+                const int py = my.get(iy), wy = py >> 3, ly = py & 7;
+                for (int ix = 0; ix < mx.cnt; ++ix) {
+                    const int px = mx.get(ix), wx = px >> 3, lx = px & 7;
+                    const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+                    const Vec8<T> v = ld_vec8_cs(src + ((wid * n_near + gh) * 64 + ((ly << 3) | lx)) * 32 + c8 * 8);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) acc[k] += to_f32(v.v[k]);
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(acc[k]);
+        } else {
+            const int fh = gh - n_near;
+            if (kind == 0) {
+                const int py = y + 16, px = x + 16;
+                int bucket, win_u, vy0, vx0, vw;
+                compact_inverse_map(py >> 5, px >> 5, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
+                const int qi = ((py & 31) - vy0) * vw + ((px & 31) - vx0);
+                const T* src = (bucket == 0) ? dq_c : ((bucket == 1) ? dq_e : dq_i);
+                const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
+                const int q_len = (bucket == 0) ? 256 : ((bucket == 1) ? 512 : 1024);
+                const int64_t wid = static_cast<int64_t>(b) * n_u + win_u;
+                outv = ld_vec8_cs(src + ((wid * n_far + fh) * q_len + qi) * 32 + c8 * 8);
+            } else {
+                const MirrorImgs my = mirror_inverse_fast(y, H, 16, 16);
+                const MirrorImgs mx = mirror_inverse_fast(x, W, 16, 16);
+                float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                for (int iy = 0; iy < my.cnt; ++iy) {
+                    const int py = my.get(iy), wy = py >> 5, ly = py & 31;
+                    for (int ix = 0; ix < mx.cnt; ++ix) {
+                        const int px = mx.get(ix), wx = px >> 5, lx = px & 31;
+                        int bucket, win_u, vy0, vx0, vw;
+                        compact_inverse_map(wy, wx, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
+                        const T* src = (kind == 1)
+                            ? ((bucket == 0) ? dk_c : ((bucket == 1) ? dk_e : dk_i))
+                            : ((bucket == 0) ? dv_c : ((bucket == 1) ? dv_e : dv_i));
+                        const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
+                        const int64_t wid = static_cast<int64_t>(b) * n_u + win_u;
+                        const Vec8<T> v = ld_vec8_cs(src + ((wid * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + c8 * 8);
+                        #pragma unroll
+                        for (int k = 0; k < 8; ++k) acc[k] += to_f32(v.v[k]);
+                    }
+                }
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(acc[k]);
+            }
+        }
+        const int sm_c = (kind == 2) ? (192 + gh * 32 + c8 * 8) : (kind * 96 + gh * 24 + c8 * 8);
+        *reinterpret_cast<Vec8<T>*>(&sm[p][sm_c]) = outv;
+    }
+    __syncthreads();
+
+    Vec8<T>* dst8 = reinterpret_cast<Vec8<T>*>(dqkvg + base_pix * 448);
+    const Vec8<T>* sm8 = reinterpret_cast<const Vec8<T>*>(&sm[0][0]);
+    for (int i = tid; i < 448; i += 256) {
+        st_vec8_cs(reinterpret_cast<T*>(dst8 + i), sm8[i]);
+    }
+}
+
+// Warp-uniform SMEM 8-pixel coalesced W32-compact unpack + sigmoid gate forward (128 threads)
+template <typename T>
+__global__ void unpack_gate_w32compact_smem8_fwd_kernel(
+    const T* __restrict__ o_near,
+    const T* __restrict__ o_c, const T* __restrict__ o_e, const T* __restrict__ o_i,
+    const T* __restrict__ gate, T* __restrict__ gated_out,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pl_n, int nh_n, int nw_n,
+    int nh_f, int nw_f, int n_e, int n_i) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm_g[8][128];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    reinterpret_cast<Vec8<T>*>(&sm_g[0][0])[tid] = ld_vec8_cs(gate + base_pix * 128 + tid * 8);
+    __syncthreads();
+
+    const int gh = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    Vec8<T> ov;
+    if (gh < n_near) {
+        const int py = y + pt_n, px = x + pl_n;
+        const int64_t wid = (static_cast<int64_t>(b) * nh_n + (py >> 3)) * nw_n + (px >> 3);
+        ov = ld_vec8_cs(o_near + ((wid * n_near + gh) * 64 + (((py & 7) << 3) | (px & 7))) * 32 + c8 * 8);
+    } else {
+        const int fh = gh - n_near;
+        const int py = y + 16, px = x + 16;
+        int bucket, win_u, vy0, vx0, vw;
+        compact_inverse_map(py >> 5, px >> 5, nh_f, nw_f, bucket, win_u, vy0, vx0, vw);
+        const int qi = ((py & 31) - vy0) * vw + ((px & 31) - vx0);
+        const T* src = (bucket == 0) ? o_c : ((bucket == 1) ? o_e : o_i);
+        const int n_u = (bucket == 0) ? 4 : ((bucket == 1) ? n_e : n_i);
+        const int q_len = (bucket == 0) ? 256 : ((bucket == 1) ? 512 : 1024);
+        const int64_t wid = static_cast<int64_t>(b) * n_u + win_u;
+        ov = ld_vec8_cs(src + ((wid * n_far + fh) * q_len + qi) * 32 + c8 * 8);
+    }
+    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(&sm_g[p][gh * 32 + c8 * 8]);
+    Vec8<T> out;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
+        out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
+    }
+    *reinterpret_cast<Vec8<T>*>(&sm_g[p][gh * 32 + c8 * 8]) = out;
+    __syncthreads();
+    st_vec8_cs(gated_out + base_pix * 128 + tid * 8, reinterpret_cast<const Vec8<T>*>(&sm_g[0][0])[tid]);
+}
+
+// Warp-uniform SMEM 8-pixel coalesced IET unpack + sigmoid gate forward (128 threads)
+template <typename T>
+__global__ void iet_unpack_gate_smem8_fwd_kernel(
+    const T* __restrict__ o_near, const T* __restrict__ o_iet,
+    const T* __restrict__ gate, T* __restrict__ gated_out,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pl_n, int nh_n, int nw_n, int th, int tw) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm_g[8][128];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    reinterpret_cast<Vec8<T>*>(&sm_g[0][0])[tid] = ld_vec8_cs(gate + base_pix * 128 + tid * 8);
+    __syncthreads();
+
+    const int gh = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+
+    Vec8<T> ov;
+    if (gh < n_near) {
+        const int py = y + pt_n, px = x + pl_n;
+        const int64_t wid = (static_cast<int64_t>(b) * nh_n + (py >> 3)) * nw_n + (px >> 3);
+        ov = ld_vec8_cs(o_near + ((wid * n_near + gh) * 64 + (((py & 7) << 3) | (px & 7))) * 32 + c8 * 8);
+    } else {
+        const int fh = gh - n_near;
+        const int ty = y >> 4, ly = y & 15;
+        const int tx = x0 >> 4, lx = (x0 & 15) + p;
+        const int nt = th * tw;
+        const int tq = ty * tw + tx;
+        const int64_t off = (((static_cast<int64_t>(b) * n_far + fh) * nt + tq) * 256 + ((ly << 4) | lx)) * 32 + c8 * 8;
+        ov = ld_vec8_cs(o_iet + off);
+    }
+    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(&sm_g[p][gh * 32 + c8 * 8]);
+    Vec8<T> out;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
+        out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
+    }
+    *reinterpret_cast<Vec8<T>*>(&sm_g[p][gh * 32 + c8 * 8]) = out;
+    __syncthreads();
+    st_vec8_cs(gated_out + base_pix * 128 + tid * 8, reinterpret_cast<const Vec8<T>*>(&sm_g[0][0])[tid]);
+}
+
+// Warp-uniform SMEM 8-pixel coalesced IET near + far Q + gate backward (runs strictly before iet_bwd_far_kv_coherent!)
+template <typename T>
+__global__ void iet_bwd_near_q_gate_smem8_kernel(
+    const T* __restrict__ dq_n, const T* __restrict__ dk_n, const T* __restrict__ dv_n,
+    const T* __restrict__ dq_iet, const T* __restrict__ dgate,
+    T* __restrict__ dqkvg,
+    int B, int H, int W, int n_near, int n_far,
+    int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n, int th, int tw) {
+    const int64_t strip = blockIdx.x;
+    const int strips_w = W >> 3;
+    const int sx = static_cast<int>(strip % strips_w);
+    const int64_t rem = strip / strips_w;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+    const int x0 = sx << 3;
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) T sm[8][448];
+    const int64_t base_pix = (static_cast<int64_t>(b) * H + y) * W + x0;
+    if (tid < 128) {
+        const int p = tid >> 4, c8 = tid & 15;
+        *reinterpret_cast<Vec8<T>*>(&sm[p][320 + c8 * 8]) =
+            ld_vec8_cs(dgate + (base_pix + p) * 128 + c8 * 8);
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int p = lane >> 2;
+    const int c8 = lane & 3;
+    const int x = x0 + p;
+    const T zero_t = from_f32<T>(0.0f);
+
+    for (int task = warp; task < 12; task += 8) {
+        const int kind = task >> 2;
+        const int gh = task & 3;
+        if (kind < 2 && c8 == 3) continue;
+        Vec8<T> outv;
+        if (gh < n_near) {
+            const T* src = (kind == 0) ? dq_n : ((kind == 1) ? dk_n : dv_n);
+            const MirrorImgs my = mirror_inverse_fast(y, H, pt_n, pb_n);
+            const MirrorImgs mx = mirror_inverse_fast(x, W, pl_n, pr_n);
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (int iy = 0; iy < my.cnt; ++iy) {
+                const int py = my.get(iy), wy = py >> 3, ly = py & 7;
+                for (int ix = 0; ix < mx.cnt; ++ix) {
+                    const int px = mx.get(ix), wx = px >> 3, lx = px & 7;
+                    const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+                    const Vec8<T> v = ld_vec8_cs(src + ((wid * n_near + gh) * 64 + ((ly << 3) | lx)) * 32 + c8 * 8);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) acc[k] += to_f32(v.v[k]);
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) outv.v[k] = from_f32<T>(acc[k]);
+        } else if (kind == 0) {
+            const int fh = gh - n_near;
+            const int nt = th * tw;
+            const int ty = y >> 4, ly = y & 15;
+            const int tx = x0 >> 4, lx = (x0 & 15) + p;
+            const int tq = ty * tw + tx;
+            const int64_t off = (((static_cast<int64_t>(b) * n_far + fh) * nt + tq) * 256 + ((ly << 4) | lx)) * 32 + c8 * 8;
+            outv = ld_vec8_cs(dq_iet + off);
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) outv.v[k] = zero_t;
+        }
+        const int sm_c = (kind == 2) ? (192 + gh * 32 + c8 * 8) : (kind * 96 + gh * 24 + c8 * 8);
+        *reinterpret_cast<Vec8<T>*>(&sm[p][sm_c]) = outv;
+    }
+    __syncthreads();
+
+    Vec8<T>* dst8 = reinterpret_cast<Vec8<T>*>(dqkvg + base_pix * 448);
+    const Vec8<T>* sm8 = reinterpret_cast<const Vec8<T>*>(&sm[0][0]);
+    for (int i = tid; i < 448; i += 256) {
+        st_vec8_cs(reinterpret_cast<T*>(dst8 + i), sm8[i]);
     }
 }
 
@@ -2323,22 +2992,43 @@ static inline void launch_bifocal_pack_std_fwd_impl(
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
     int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
     cudaStream_t stream) {
-    if (n_far > 0 && pt_n == 0 && pb_n == 0 && pl_n == 0 && pr_n == 0 &&
-        pt_f == 0 && pb_f == 0 && pl_f == 0 && pr_f == 0) {
-        int64_t npix = static_cast<int64_t>(B) * H * W;
-        int64_t n = npix * 64;
-        bifocal_pack_std_unpadded_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
-            pq_n.data_ptr<float>(), pk_n.data_ptr<float>(),
-            pq_f.data_ptr<float>(), pk_f.data_ptr<float>(),
-            reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(q_f.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_f.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_f.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
-            B, H, W, n_near, n_far, nh_n, nw_n, nh_f, nw_f);
+    const bool unpadded = (pt_n == 0 && pb_n == 0 && pl_n == 0 && pr_n == 0 &&
+                           (n_far == 0 || (pt_f == 0 && pb_f == 0 && pl_f == 0 && pr_f == 0)));
+    const bool fast_smem8 = ((W & 7) == 0) &&
+                            (H > pt_n && H > pb_n && W > pl_n && W > pr_n) &&
+                            (n_far == 0 || (H > pt_f && H > pb_f && W > pl_f && W > pr_f));
+    if (fast_smem8) {
+        const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+        const float* pqf_p = (n_far > 0) ? pq_f.data_ptr<float>() : nullptr;
+        const float* pkf_p = (n_far > 0) ? pk_f.data_ptr<float>() : nullptr;
+        T* qf_p = (n_far > 0) ? reinterpret_cast<T*>(q_f.data_ptr<PtrT>()) : nullptr;
+        T* kf_p = (n_far > 0) ? reinterpret_cast<T*>(k_f.data_ptr<PtrT>()) : nullptr;
+        T* vf_p = (n_far > 0) ? reinterpret_cast<T*>(v_f.data_ptr<PtrT>()) : nullptr;
+        if (unpadded) {
+            bifocal_pack_std_smem8_fwd_kernel<T, false><<<strips, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
+                pq_n.data_ptr<float>(), pk_n.data_ptr<float>(), pqf_p, pkf_p,
+                reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+                qf_p, kf_p, vf_p,
+                reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
+                B, H, W, n_near, n_far,
+                pt_n, pb_n, pl_n, pr_n, nh_n, nw_n,
+                pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+        } else {
+            bifocal_pack_std_smem8_fwd_kernel<T, true><<<strips, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
+                pq_n.data_ptr<float>(), pk_n.data_ptr<float>(), pqf_p, pkf_p,
+                reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+                qf_p, kf_p, vf_p,
+                reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
+                B, H, W, n_near, n_far,
+                pt_n, pb_n, pl_n, pr_n, nh_n, nw_n,
+                pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+        }
         return;
     }
     {
@@ -2453,53 +3143,54 @@ bifocal_pack_std_bwd(
     auto dpk_f = torch::empty({nf, 1024, 8}, fopts);
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    int64_t n_dq = B * H * W * 56;
+    const bool fast_smem8 = ((W & 7) == 0) &&
+                            (H > pt_n && H > pb_n && W > pl_n && W > pr_n) &&
+                            (nf == 0 || (H > pt_f && H > pb_f && W > pl_f && W > pr_f));
+    auto launch_bwd = [&](auto dummy_t, auto dummy_pt) {
+        using T = decltype(dummy_t);
+        using PtrT = decltype(dummy_pt);
+        if (fast_smem8) {
+            const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+            bifocal_pack_std_smem8_bwd_kernel<T><<<strips, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
+                nf > 0 ? reinterpret_cast<const T*>(dqf.data_ptr<PtrT>()) : nullptr,
+                nf > 0 ? reinterpret_cast<const T*>(dkf.data_ptr<PtrT>()) : nullptr,
+                nf > 0 ? reinterpret_cast<const T*>(dvf.data_ptr<PtrT>()) : nullptr,
+                reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+        } else {
+            int64_t n_dq = B * H * W * 56;
+            bifocal_pack_std_bwd_dqkvg_kernel<T><<<(n_dq + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
+                nf > 0 ? reinterpret_cast<const T*>(dqf.data_ptr<PtrT>()) : nullptr,
+                nf > 0 ? reinterpret_cast<const T*>(dkf.data_ptr<PtrT>()) : nullptr,
+                nf > 0 ? reinterpret_cast<const T*>(dvf.data_ptr<PtrT>()) : nullptr,
+                reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
+        }
+        reduce_dpq_dpk_std_kernel<T, 256><<<nn * 64, 256, 0, stream>>>(
+            reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+            reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+            dpq_n.data_ptr<float>(), dpk_n.data_ptr<float>(),
+            static_cast<int>(B * nh_n * nw_n), nn, 64);
+        if (nf > 0) {
+            reduce_dpq_dpk_std_kernel<T, 64><<<nf * 1024, 64, 0, stream>>>(
+                reinterpret_cast<const T*>(dqf.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(dkf.data_ptr<PtrT>()),
+                dpq_f.data_ptr<float>(), dpk_f.data_ptr<float>(),
+                static_cast<int>(B * nh_f * nw_f), nf, 1024);
+        }
+    };
     if (dg.scalar_type() == torch::kBFloat16) {
-        bifocal_pack_std_bwd_dqkvg_kernel<__nv_bfloat16><<<(n_dq + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dqn.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(dkn.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(dvn.data_ptr<at::BFloat16>()),
-            nf > 0 ? reinterpret_cast<const __nv_bfloat16*>(dqf.data_ptr<at::BFloat16>()) : nullptr,
-            nf > 0 ? reinterpret_cast<const __nv_bfloat16*>(dkf.data_ptr<at::BFloat16>()) : nullptr,
-            nf > 0 ? reinterpret_cast<const __nv_bfloat16*>(dvf.data_ptr<at::BFloat16>()) : nullptr,
-            reinterpret_cast<const __nv_bfloat16*>(dg.data_ptr<at::BFloat16>()),
-            reinterpret_cast<__nv_bfloat16*>(dqkvg.data_ptr<at::BFloat16>()),
-            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
-        reduce_dpq_dpk_std_kernel<__nv_bfloat16, 256><<<nn * 64, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(dqn.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(dkn.data_ptr<at::BFloat16>()),
-            dpq_n.data_ptr<float>(), dpk_n.data_ptr<float>(),
-            static_cast<int>(B * nh_n * nw_n), nn, 64);
-        if (nf > 0) {
-            reduce_dpq_dpk_std_kernel<__nv_bfloat16, 64><<<nf * 1024, 64, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(dqf.data_ptr<at::BFloat16>()),
-                reinterpret_cast<const __nv_bfloat16*>(dkf.data_ptr<at::BFloat16>()),
-                dpq_f.data_ptr<float>(), dpk_f.data_ptr<float>(),
-                static_cast<int>(B * nh_f * nw_f), nf, 1024);
-        }
+        launch_bwd(__nv_bfloat16{}, at::BFloat16{});
     } else {
-        bifocal_pack_std_bwd_dqkvg_kernel<__half><<<(n_dq + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __half*>(dqn.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(dkn.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(dvn.data_ptr<at::Half>()),
-            nf > 0 ? reinterpret_cast<const __half*>(dqf.data_ptr<at::Half>()) : nullptr,
-            nf > 0 ? reinterpret_cast<const __half*>(dkf.data_ptr<at::Half>()) : nullptr,
-            nf > 0 ? reinterpret_cast<const __half*>(dvf.data_ptr<at::Half>()) : nullptr,
-            reinterpret_cast<const __half*>(dg.data_ptr<at::Half>()),
-            reinterpret_cast<__half*>(dqkvg.data_ptr<at::Half>()),
-            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, pt_f, pb_f, pl_f, pr_f, nh_f, nw_f);
-        reduce_dpq_dpk_std_kernel<__half, 256><<<nn * 64, 256, 0, stream>>>(
-            reinterpret_cast<const __half*>(dqn.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(dkn.data_ptr<at::Half>()),
-            dpq_n.data_ptr<float>(), dpk_n.data_ptr<float>(),
-            static_cast<int>(B * nh_n * nw_n), nn, 64);
-        if (nf > 0) {
-            reduce_dpq_dpk_std_kernel<__half, 64><<<nf * 1024, 64, 0, stream>>>(
-                reinterpret_cast<const __half*>(dqf.data_ptr<at::Half>()),
-                reinterpret_cast<const __half*>(dkf.data_ptr<at::Half>()),
-                dpq_f.data_ptr<float>(), dpk_f.data_ptr<float>(),
-                static_cast<int>(B * nh_f * nw_f), nf, 1024);
-        }
+        launch_bwd(__half{}, at::Half{});
     }
     return {dqkvg, dpq_n, dpk_n, dpq_f, dpk_f};
 }
@@ -2548,33 +3239,25 @@ std::vector<torch::Tensor> bifocal_pack_w32compact_fwd(
     auto launch = [&](auto dummy_t, auto dummy_pt) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        const T* qkvg_p = reinterpret_cast<const T*>(qkvg_c.data_ptr<PtrT>());
-        int64_t nn_tot = static_cast<int64_t>(B) * nh_n * nw_n * nn * 64 * 4;
-        pack_window_qkv_fwd_kernel<T><<<(nn_tot + 255) / 256, 256, 0, stream>>>(
-            qkvg_p, pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
+        const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+        w32compact_smem8_fwd_kernel<T><<<strips, 256, 0, stream>>>(
+            reinterpret_cast<const T*>(qkvg_c.data_ptr<PtrT>()),
+            pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
+            pqf_c.data_ptr<float>(), pkf_c.data_ptr<float>(),
             reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
             reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
             reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
-            B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, nn);
-        // 3 compact buckets: Q + KV
-        auto launch_bucket = [&](int bkt, int n_u, int qlen, torch::Tensor& qb, torch::Tensor& kb, torch::Tensor& vb) {
-            int64_t nq = static_cast<int64_t>(B) * n_u * nf * qlen * 4;
-            pack_w32compact_q_kernel<T><<<(nq + 255) / 256, 256, 0, stream>>>(
-                qkvg_p, pqf_c.data_ptr<float>(), reinterpret_cast<T*>(qb.data_ptr<PtrT>()),
-                B, H, W, nh_f, nw_f, nn, nf, bkt, n_u, qlen);
-            int64_t nkv = static_cast<int64_t>(B) * n_u * nf * 1024 * 4;
-            pack_w32compact_kv_kernel<T><<<(nkv + 255) / 256, 256, 0, stream>>>(
-                qkvg_p, pkf_c.data_ptr<float>(),
-                reinterpret_cast<T*>(kb.data_ptr<PtrT>()),
-                reinterpret_cast<T*>(vb.data_ptr<PtrT>()),
-                B, H, W, nh_f, nw_f, nn, nf, bkt, n_u);
-        };
-        launch_bucket(0, 4, 256, q_c, k_c, v_c);
-        launch_bucket(1, n_e, 512, q_e, k_e, v_e);
-        launch_bucket(2, n_i, 1024, q_i, k_i, v_i);
-        int64_t npix = static_cast<int64_t>(B) * H * W;
-        copy_gate_from_qkvg_kernel<T><<<(npix * 16 + 255) / 256, 256, 0, stream>>>(
-            qkvg_p, reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()), npix);
+            reinterpret_cast<T*>(q_c.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(k_c.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(v_c.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(q_e.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(k_e.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(v_e.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(q_i.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(k_i.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(v_i.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
+            B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
     };
     if (qkvg_c.scalar_type() == torch::kBFloat16) {
         launch(__nv_bfloat16{}, at::BFloat16{});
@@ -2621,8 +3304,8 @@ bifocal_pack_w32compact_bwd(
     auto launch = [&](auto dummy_t, auto dummy_pt) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
-        int64_t n_dq = B * H * W * 56;
-        bifocal_pack_w32compact_bwd_dqkvg_kernel<T><<<(n_dq + 255) / 256, 256, 0, stream>>>(
+        const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+        w32compact_smem8_bwd_kernel<T><<<strips, 256, 0, stream>>>(
             reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
             reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
             reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
@@ -2684,22 +3367,32 @@ torch::Tensor bifocal_unpack_gate_std_fwd(
     }
 
     auto out = torch::empty_like(g);
-    int64_t n = static_cast<int64_t>(B) * H * W * 16;
     auto stream = at::cuda::getCurrentCUDAStream();
+    auto launch = [&](auto dummy_t, auto dummy_pt) {
+        using T = decltype(dummy_t);
+        using PtrT = decltype(dummy_pt);
+        if ((W & 7) == 0) {
+            const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+            unpack_gate_std_smem8_fwd_kernel<T><<<strips, 128, 0, stream>>>(
+                reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
+                nf > 0 ? reinterpret_cast<const T*>(of.data_ptr<PtrT>()) : nullptr,
+                reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
+        } else {
+            int64_t n = static_cast<int64_t>(B) * H * W * 16;
+            bifocal_unpack_gate_std_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
+                nf > 0 ? reinterpret_cast<const T*>(of.data_ptr<PtrT>()) : nullptr,
+                reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
+        }
+    };
     if (g.scalar_type() == torch::kBFloat16) {
-        bifocal_unpack_gate_std_fwd_kernel<__nv_bfloat16><<<(n + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(on.data_ptr<at::BFloat16>()),
-            nf > 0 ? reinterpret_cast<const __nv_bfloat16*>(of.data_ptr<at::BFloat16>()) : nullptr,
-            reinterpret_cast<const __nv_bfloat16*>(g.data_ptr<at::BFloat16>()),
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
+        launch(__nv_bfloat16{}, at::BFloat16{});
     } else {
-        bifocal_unpack_gate_std_fwd_kernel<__half><<<(n + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __half*>(on.data_ptr<at::Half>()),
-            nf > 0 ? reinterpret_cast<const __half*>(of.data_ptr<at::Half>()) : nullptr,
-            reinterpret_cast<const __half*>(g.data_ptr<at::Half>()),
-            reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, pt_f, pl_f, nh_f, nw_f);
+        launch(__half{}, at::Half{});
     }
     return out;
 }
@@ -2792,10 +3485,10 @@ torch::Tensor bifocal_unpack_gate_w32compact_fwd(
     int n_i = (nh_f - 2) * (nw_f - 2);
 
     auto out = torch::empty_like(g);
-    int64_t n = static_cast<int64_t>(B) * H * W * 16;
     auto stream = at::cuda::getCurrentCUDAStream();
+    const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
     if (g.scalar_type() == torch::kBFloat16) {
-        bifocal_unpack_gate_w32compact_fwd_kernel<__nv_bfloat16><<<(n + 255) / 256, 256, 0, stream>>>(
+        unpack_gate_w32compact_smem8_fwd_kernel<__nv_bfloat16><<<strips, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(on.data_ptr<at::BFloat16>()),
             reinterpret_cast<const __nv_bfloat16*>(oc.data_ptr<at::BFloat16>()),
             reinterpret_cast<const __nv_bfloat16*>(oe.data_ptr<at::BFloat16>()),
@@ -2804,7 +3497,7 @@ torch::Tensor bifocal_unpack_gate_w32compact_fwd(
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
             B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, nh_f, nw_f, n_e, n_i);
     } else {
-        bifocal_unpack_gate_w32compact_fwd_kernel<__half><<<(n + 255) / 256, 256, 0, stream>>>(
+        unpack_gate_w32compact_smem8_fwd_kernel<__half><<<strips, 128, 0, stream>>>(
             reinterpret_cast<const __half*>(on.data_ptr<at::Half>()),
             reinterpret_cast<const __half*>(oc.data_ptr<at::Half>()),
             reinterpret_cast<const __half*>(oe.data_ptr<at::Half>()),
@@ -2917,21 +3610,38 @@ iet_pack_rot_fwd(
     auto gate_out = torch::empty({B, H, W, 128}, opts);
 
     auto stream = at::cuda::getCurrentCUDAStream();
+    const bool fast_smem8 = ((W & 7) == 0) && (pb_i == 0) && (pr_i == 0) &&
+                            (H > pt_n && H > pb_n && W > pl_n && W > pr_n);
     auto launch = [&](auto dummy_t, auto dummy_pt) {
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
         const T* qkvg_p = reinterpret_cast<const T*>(qkvg_c.data_ptr<PtrT>());
-        int64_t nn_tot = static_cast<int64_t>(B) * nh_n * nw_n * nn * 64 * 4;
-        pack_window_qkv_fwd_kernel<T><<<(nn_tot + 255) / 256, 256, 0, stream>>>(
-            qkvg_p, pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
-            reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
-            reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
-            B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, nn);
-        int64_t nqi = static_cast<int64_t>(B) * nf * nt * 256 * 4;
-        iet_pack_q_fwd_kernel<T><<<(nqi + 255) / 256, 256, 0, stream>>>(
-            qkvg_p, pql_c.data_ptr<float>(), reinterpret_cast<T*>(q_iet.data_ptr<PtrT>()),
-            B, H, W, pb_i, pr_i, th, tw, nn, nf);
+        if (fast_smem8) {
+            const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+            iet_pack_near_q_gate_smem8_fwd_kernel<T><<<strips, 256, 0, stream>>>(
+                qkvg_p, pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(), pql_c.data_ptr<float>(),
+                reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(q_iet.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, th, tw);
+        } else {
+            int64_t nn_tot = static_cast<int64_t>(B) * nh_n * nw_n * nn * 64 * 4;
+            pack_window_qkv_fwd_kernel<T><<<(nn_tot + 255) / 256, 256, 0, stream>>>(
+                qkvg_p, pqn_c.data_ptr<float>(), pkn_c.data_ptr<float>(),
+                reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+                B, H, W, 8, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, 0, nn);
+            int64_t nqi = static_cast<int64_t>(B) * nf * nt * 256 * 4;
+            iet_pack_q_fwd_kernel<T><<<(nqi + 255) / 256, 256, 0, stream>>>(
+                qkvg_p, pql_c.data_ptr<float>(), reinterpret_cast<T*>(q_iet.data_ptr<PtrT>()),
+                B, H, W, pb_i, pr_i, th, tw, nn, nf);
+            int64_t npix = static_cast<int64_t>(B) * H * W;
+            copy_gate_from_qkvg_kernel<T><<<(npix * 16 + 255) / 256, 256, 0, stream>>>(
+                qkvg_p, reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()), npix);
+        }
         int64_t nkvi = static_cast<int64_t>(B) * nf * nt * 1024 * 4;
         iet_pack_kv_rot_fwd_kernel<T><<<(nkvi + 255) / 256, 256, 0, stream>>>(
             qkvg_p, ids_c.data_ptr<int64_t>(), pkl_c.data_ptr<float>(),
@@ -2939,9 +3649,6 @@ iet_pack_rot_fwd(
             reinterpret_cast<T*>(k_iet.data_ptr<PtrT>()),
             reinterpret_cast<T*>(v_iet.data_ptr<PtrT>()),
             B, H, W, pb_i, pr_i, th, tw, nn, nf);
-        int64_t npix = static_cast<int64_t>(B) * H * W;
-        copy_gate_from_qkvg_kernel<T><<<(npix * 16 + 255) / 256, 256, 0, stream>>>(
-            qkvg_p, reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()), npix);
     };
     if (qkvg_c.scalar_type() == torch::kBFloat16) {
         launch(__nv_bfloat16{}, at::BFloat16{});
@@ -3004,16 +3711,29 @@ std::vector<torch::Tensor> iet_pack_rot_bwd(
         using T = decltype(dummy_t);
         using PtrT = decltype(dummy_pt);
         if (pb_i == 0 && pr_i == 0 && inv_mask_ptr != nullptr) {
-            const int n_slots = 56 - 7 * nf;
-            const int64_t n_nqg = B * H * W * n_slots;
-            iet_bwd_near_q_gate_kernel<T><<<(n_nqg + 255) / 256, 256, 0, stream>>>(
-                reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
-                reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
-                reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
-                reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
-                reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
-                reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
-                B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, th, tw);
+            const bool fast_smem8 = ((W & 7) == 0) && (H > pt_n && H > pb_n && W > pl_n && W > pr_n);
+            if (fast_smem8) {
+                const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+                iet_bwd_near_q_gate_smem8_kernel<T><<<strips, 256, 0, stream>>>(
+                    reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
+                    reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
+                    B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, th, tw);
+            } else {
+                const int n_slots = 56 - 7 * nf;
+                const int64_t n_nqg = B * H * W * n_slots;
+                iet_bwd_near_q_gate_kernel<T><<<(n_nqg + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<const T*>(dqn.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dkn.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dvn.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dqi.data_ptr<PtrT>()),
+                    reinterpret_cast<const T*>(dg.data_ptr<PtrT>()),
+                    reinterpret_cast<T*>(dqkvg.data_ptr<PtrT>()),
+                    B, H, W, nn, nf, pt_n, pb_n, pl_n, pr_n, nh_n, nw_n, th, tw);
+            }
             const int64_t tot_warps = static_cast<int64_t>(B) * nf * nt * 32;
             iet_bwd_far_kv_coherent_kernel<T><<<(tot_warps + 7) / 8, 256, 0, stream>>>(
                 reinterpret_cast<const T*>(dki.data_ptr<PtrT>()),
@@ -3083,22 +3803,32 @@ torch::Tensor iet_unpack_gate_fwd(
     int th = (H + pb_i) / 16, tw = (W + pr_i) / 16;
 
     auto out = torch::empty_like(g);
-    int64_t n = static_cast<int64_t>(B) * H * W * 16;
     auto stream = at::cuda::getCurrentCUDAStream();
+    auto launch = [&](auto dummy_t, auto dummy_pt) {
+        using T = decltype(dummy_t);
+        using PtrT = decltype(dummy_pt);
+        if ((W & 7) == 0) {
+            const int64_t strips = static_cast<int64_t>(B) * H * (W >> 3);
+            iet_unpack_gate_smem8_fwd_kernel<T><<<strips, 128, 0, stream>>>(
+                reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, th, tw);
+        } else {
+            int64_t n = static_cast<int64_t>(B) * H * W * 16;
+            iet_unpack_gate_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
+                reinterpret_cast<const T*>(on.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(oi.data_ptr<PtrT>()),
+                reinterpret_cast<const T*>(g.data_ptr<PtrT>()),
+                reinterpret_cast<T*>(out.data_ptr<PtrT>()),
+                B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, th, tw);
+        }
+    };
     if (g.scalar_type() == torch::kBFloat16) {
-        iet_unpack_gate_fwd_kernel<__nv_bfloat16><<<(n + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(on.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(oi.data_ptr<at::BFloat16>()),
-            reinterpret_cast<const __nv_bfloat16*>(g.data_ptr<at::BFloat16>()),
-            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, th, tw);
+        launch(__nv_bfloat16{}, at::BFloat16{});
     } else {
-        iet_unpack_gate_fwd_kernel<__half><<<(n + 255) / 256, 256, 0, stream>>>(
-            reinterpret_cast<const __half*>(on.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(oi.data_ptr<at::Half>()),
-            reinterpret_cast<const __half*>(g.data_ptr<at::Half>()),
-            reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-            B, H, W, nn, nf, pt_n, pl_n, nh_n, nw_n, th, tw);
+        launch(__half{}, at::Half{});
     }
     return out;
 }

@@ -156,6 +156,15 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float halfwarp_sum(float v) {
+    const unsigned mask = ((threadIdx.x & 16) == 0) ? 0x0000ffffu : 0xffff0000u;
+    v += __shfl_xor_sync(mask, v, 8);
+    v += __shfl_xor_sync(mask, v, 4);
+    v += __shfl_xor_sync(mask, v, 2);
+    v += __shfl_xor_sync(mask, v, 1);
+    return v;
+}
+
 __device__ __forceinline__ float warp_max(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {

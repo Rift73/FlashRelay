@@ -9,7 +9,7 @@
 namespace fr_train {
 
 // ===========================================================================
-// 1. C=128 SlowGain LayerNorm32 (arbitrary row stride >= 128, 0-atomic bwd)
+// 1. C=128 SlowGain LayerNorm32 (128-bit Vec8 half-warp, 0-atomic bwd)
 // ===========================================================================
 template <typename T>
 __global__ void ln128_gain_fwd_kernel(
@@ -23,46 +23,52 @@ __global__ void ln128_gain_fwd_kernel(
     int64_t x_row_stride,
     float w_gain,
     float eps) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+    // 128 threads = 8 half-warps = 8 rows/CTA; 16 lanes x Vec8 = 128 elems
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + hw;
     if (row >= M) return;
 
-    const int c0 = lane * 4;
-    const Vec4<T> xv = ld_vec4_cs(x + row * x_row_stride + c0);
-    float xf[4];
+    const int c0 = lane * 8;
+    const Vec8<T> xv = ld_vec8_cs(x + row * x_row_stride + c0);
+    float xf[8];
     float sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         xf[i] = to_f32(xv.v[i]);
         sum += xf[i];
     }
-    const float mean = warp_sum(sum) * (1.0f / 128.0f);
+    const float mean = halfwarp_sum(sum) * (1.0f / 128.0f);
 
     float var_sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         float d = xf[i] - mean;
         var_sum += d * d;
     }
-    const float rstd = rsqrtf(warp_sum(var_sum) * (1.0f / 128.0f) + eps);
+    const float rstd = rsqrtf(halfwarp_sum(var_sum) * (1.0f / 128.0f) + eps);
 
     if (lane == 0) {
         mean_out[row] = mean;
         rstd_out[row] = rstd;
     }
 
-    const float4 wv = *reinterpret_cast<const float4*>(w_raw + c0);
-    const float4 bv = *reinterpret_cast<const float4*>(b + c0);
-    const float wg[4] = {wv.x * w_gain, wv.y * w_gain, wv.z * w_gain, wv.w * w_gain};
-    const float bf[4] = {bv.x, bv.y, bv.z, bv.w};
+    const float4 w0 = *reinterpret_cast<const float4*>(w_raw + c0);
+    const float4 w1 = *reinterpret_cast<const float4*>(w_raw + c0 + 4);
+    const float4 b0 = *reinterpret_cast<const float4*>(b + c0);
+    const float4 b1 = *reinterpret_cast<const float4*>(b + c0 + 4);
+    const float wg[8] = {
+        w0.x * w_gain, w0.y * w_gain, w0.z * w_gain, w0.w * w_gain,
+        w1.x * w_gain, w1.y * w_gain, w1.z * w_gain, w1.w * w_gain
+    };
+    const float bf[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 
-    Vec4<T> yv;
+    Vec8<T> yv;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         yv.v[i] = from_f32<T>((xf[i] - mean) * rstd * wg[i] + bf[i]);
     }
-    st_vec4_cs(y + row * 128 + c0, yv);
+    st_vec8_cs(y + row * 128 + c0, yv);
 }
 
 template <typename T>
@@ -78,30 +84,34 @@ __global__ void ln128_gain_bwd_stage1_kernel(
     int64_t M,
     int64_t x_row_stride,
     float w_gain) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int c0 = lane * 4;
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int c0 = lane * 8;
 
-    const float4 wv = *reinterpret_cast<const float4*>(w_raw + c0);
-    const float wg[4] = {wv.x * w_gain, wv.y * w_gain, wv.z * w_gain, wv.w * w_gain};
+    const float4 w0 = *reinterpret_cast<const float4*>(w_raw + c0);
+    const float4 w1 = *reinterpret_cast<const float4*>(w_raw + c0 + 4);
+    const float wg[8] = {
+        w0.x * w_gain, w0.y * w_gain, w0.z * w_gain, w0.w * w_gain,
+        w1.x * w_gain, w1.y * w_gain, w1.z * w_gain, w1.w * w_gain
+    };
 
-    float acc_dw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc_db[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_dw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_db[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     const int64_t chunk = (M + gridDim.x - 1) / gridDim.x;
     const int64_t r_begin = static_cast<int64_t>(blockIdx.x) * chunk;
     const int64_t r_end = min(M, r_begin + chunk);
 
-    for (int64_t row = r_begin + warp; row < r_end; row += 4) {
+    for (int64_t row = r_begin + hw; row < r_end; row += 8) {
         const float mean = mean_in[row];
         const float rstd = rstd_in[row];
-        const Vec4<T> xv = *reinterpret_cast<const Vec4<T>*>(x + row * x_row_stride + c0);
-        const Vec4<T> dyv = *reinterpret_cast<const Vec4<T>*>(dy + row * 128 + c0);
+        const Vec8<T> xv = ld_vec8_cs(x + row * x_row_stride + c0);
+        const Vec8<T> dyv = ld_vec8_cs(dy + row * 128 + c0);
 
-        float u[4], p[4];
+        float u[8], p[8];
         float sum_p = 0.0f, sum_pu = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             float xf = to_f32(xv.v[i]);
             float dyf = to_f32(dyv.v[i]);
             u[i] = (xf - mean) * rstd;
@@ -111,29 +121,35 @@ __global__ void ln128_gain_bwd_stage1_kernel(
             acc_dw[i] += dyf * u[i];
             acc_db[i] += dyf;
         }
-        const float c1 = warp_sum(sum_p) * (1.0f / 128.0f);
-        const float c2 = warp_sum(sum_pu) * (1.0f / 128.0f);
+        const float c1 = halfwarp_sum(sum_p) * (1.0f / 128.0f);
+        const float c2 = halfwarp_sum(sum_pu) * (1.0f / 128.0f);
 
-        Vec4<T> dxv;
+        Vec8<T> dxv;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             dxv.v[i] = from_f32<T>(rstd * (p[i] - c1 - u[i] * c2));
         }
-        *reinterpret_cast<Vec4<T>*>(dx + row * 128 + c0) = dxv;
+        st_vec8_cs(dx + row * 128 + c0, dxv);
     }
 
-    __shared__ float sm_dw[4][128];
-    __shared__ float sm_db[4][128];
+    __shared__ float sm_dw[8][128];
+    __shared__ float sm_db[8][128];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        sm_dw[warp][c0 + i] = acc_dw[i];
-        sm_db[warp][c0 + i] = acc_db[i];
+    for (int i = 0; i < 8; ++i) {
+        sm_dw[hw][c0 + i] = acc_dw[i];
+        sm_db[hw][c0 + i] = acc_db[i];
     }
     __syncthreads();
 
     const int c = threadIdx.x;
-    partial_dw[blockIdx.x * 128 + c] = sm_dw[0][c] + sm_dw[1][c] + sm_dw[2][c] + sm_dw[3][c];
-    partial_db[blockIdx.x * 128 + c] = sm_db[0][c] + sm_db[1][c] + sm_db[2][c] + sm_db[3][c];
+    float tdw = 0.0f, tdb = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        tdw += sm_dw[r][c];
+        tdb += sm_db[r][c];
+    }
+    partial_dw[blockIdx.x * 128 + c] = tdw;
+    partial_db[blockIdx.x * 128 + c] = tdb;
 }
 
 __global__ void ln128_reduce_partials_kernel(
@@ -181,7 +197,7 @@ __global__ void ln128_reduce_partials_kernel(
 }
 
 // ===========================================================================
-// 2. Fused Residual Add + C=128 SlowGain LayerNorm32 (z = x + delta; y = LN(z))
+// 2. Fused Residual Add + C=128 SlowGain LayerNorm32 (128-bit Vec8 half-warp)
 // ===========================================================================
 template <typename T>
 __global__ void res_ln128_gain_fwd_kernel(
@@ -196,50 +212,55 @@ __global__ void res_ln128_gain_fwd_kernel(
     int64_t M,
     float w_gain,
     float eps) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + hw;
     if (row >= M) return;
 
-    const int c0 = lane * 4;
-    const Vec4<T> xv = ld_vec4_cs(x + row * 128 + c0);
-    const Vec4<T> dv = ld_vec4_cs(delta + row * 128 + c0);
+    const int c0 = lane * 8;
+    const Vec8<T> xv = ld_vec8_cs(x + row * 128 + c0);
+    const Vec8<T> dv = ld_vec8_cs(delta + row * 128 + c0);
 
-    Vec4<T> zv;
-    float zf[4];
+    Vec8<T> zv;
+    float zf[8];
     float sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         zv.v[i] = from_f32<T>(to_f32(xv.v[i]) + to_f32(dv.v[i]));
         zf[i] = to_f32(zv.v[i]);  // Exact low-precision rounding before LN32
         sum += zf[i];
     }
-    st_vec4_cs(z_out + row * 128 + c0, zv);
+    st_vec8_cs(z_out + row * 128 + c0, zv);
 
-    const float mean = warp_sum(sum) * (1.0f / 128.0f);
+    const float mean = halfwarp_sum(sum) * (1.0f / 128.0f);
     float var_sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         float d = zf[i] - mean;
         var_sum += d * d;
     }
-    const float rstd = rsqrtf(warp_sum(var_sum) * (1.0f / 128.0f) + eps);
+    const float rstd = rsqrtf(halfwarp_sum(var_sum) * (1.0f / 128.0f) + eps);
     if (lane == 0) {
         mean_out[row] = mean;
         rstd_out[row] = rstd;
     }
 
-    const float4 wv = *reinterpret_cast<const float4*>(w_raw + c0);
-    const float4 bv = *reinterpret_cast<const float4*>(b + c0);
-    const float wg[4] = {wv.x * w_gain, wv.y * w_gain, wv.z * w_gain, wv.w * w_gain};
-    const float bf[4] = {bv.x, bv.y, bv.z, bv.w};
+    const float4 w0 = *reinterpret_cast<const float4*>(w_raw + c0);
+    const float4 w1 = *reinterpret_cast<const float4*>(w_raw + c0 + 4);
+    const float4 b0 = *reinterpret_cast<const float4*>(b + c0);
+    const float4 b1 = *reinterpret_cast<const float4*>(b + c0 + 4);
+    const float wg[8] = {
+        w0.x * w_gain, w0.y * w_gain, w0.z * w_gain, w0.w * w_gain,
+        w1.x * w_gain, w1.y * w_gain, w1.z * w_gain, w1.w * w_gain
+    };
+    const float bf[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 
-    Vec4<T> yv;
+    Vec8<T> yv;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         yv.v[i] = from_f32<T>((zf[i] - mean) * rstd * wg[i] + bf[i]);
     }
-    st_vec4_cs(y_out + row * 128 + c0, yv);
+    st_vec8_cs(y_out + row * 128 + c0, yv);
 }
 
 template <typename T>
@@ -255,31 +276,35 @@ __global__ void res_ln128_gain_bwd_stage1_kernel(
     float* __restrict__ partial_db,
     int64_t M,
     float w_gain) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int c0 = lane * 4;
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int c0 = lane * 8;
 
-    const float4 wv = *reinterpret_cast<const float4*>(w_raw + c0);
-    const float wg[4] = {wv.x * w_gain, wv.y * w_gain, wv.z * w_gain, wv.w * w_gain};
+    const float4 w0 = *reinterpret_cast<const float4*>(w_raw + c0);
+    const float4 w1 = *reinterpret_cast<const float4*>(w_raw + c0 + 4);
+    const float wg[8] = {
+        w0.x * w_gain, w0.y * w_gain, w0.z * w_gain, w0.w * w_gain,
+        w1.x * w_gain, w1.y * w_gain, w1.z * w_gain, w1.w * w_gain
+    };
 
-    float acc_dw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc_db[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_dw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_db[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     const int64_t chunk = (M + gridDim.x - 1) / gridDim.x;
     const int64_t r_begin = static_cast<int64_t>(blockIdx.x) * chunk;
     const int64_t r_end = min(M, r_begin + chunk);
 
-    for (int64_t row = r_begin + warp; row < r_end; row += 4) {
+    for (int64_t row = r_begin + hw; row < r_end; row += 8) {
         const float mean = mean_in[row];
         const float rstd = rstd_in[row];
-        const Vec4<T> zv = *reinterpret_cast<const Vec4<T>*>(z_saved + row * 128 + c0);
-        const Vec4<T> dyv = *reinterpret_cast<const Vec4<T>*>(dy + row * 128 + c0);
-        const Vec4<T> dzsv = *reinterpret_cast<const Vec4<T>*>(dz_skip + row * 128 + c0);
+        const Vec8<T> zv = ld_vec8_cs(z_saved + row * 128 + c0);
+        const Vec8<T> dyv = ld_vec8_cs(dy + row * 128 + c0);
+        const Vec8<T> dzsv = ld_vec8_cs(dz_skip + row * 128 + c0);
 
-        float u[4], p[4];
+        float u[8], p[8];
         float sum_p = 0.0f, sum_pu = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             float zf = to_f32(zv.v[i]);
             float dyf = to_f32(dyv.v[i]);
             u[i] = (zf - mean) * rstd;
@@ -289,34 +314,40 @@ __global__ void res_ln128_gain_bwd_stage1_kernel(
             acc_dw[i] += dyf * u[i];
             acc_db[i] += dyf;
         }
-        const float c1 = warp_sum(sum_p) * (1.0f / 128.0f);
-        const float c2 = warp_sum(sum_pu) * (1.0f / 128.0f);
+        const float c1 = halfwarp_sum(sum_p) * (1.0f / 128.0f);
+        const float c2 = halfwarp_sum(sum_pu) * (1.0f / 128.0f);
 
-        Vec4<T> outv;
+        Vec8<T> outv;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             float dz_ln = to_f32(from_f32<T>(rstd * (p[i] - c1 - u[i] * c2)));
             outv.v[i] = from_f32<T>(to_f32(dzsv.v[i]) + dz_ln);
         }
-        *reinterpret_cast<Vec4<T>*>(dz_tot + row * 128 + c0) = outv;
+        st_vec8_cs(dz_tot + row * 128 + c0, outv);
     }
 
-    __shared__ float sm_dw[4][128];
-    __shared__ float sm_db[4][128];
+    __shared__ float sm_dw[8][128];
+    __shared__ float sm_db[8][128];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        sm_dw[warp][c0 + i] = acc_dw[i];
-        sm_db[warp][c0 + i] = acc_db[i];
+    for (int i = 0; i < 8; ++i) {
+        sm_dw[hw][c0 + i] = acc_dw[i];
+        sm_db[hw][c0 + i] = acc_db[i];
     }
     __syncthreads();
 
     const int c = threadIdx.x;
-    partial_dw[blockIdx.x * 128 + c] = sm_dw[0][c] + sm_dw[1][c] + sm_dw[2][c] + sm_dw[3][c];
-    partial_db[blockIdx.x * 128 + c] = sm_db[0][c] + sm_db[1][c] + sm_db[2][c] + sm_db[3][c];
+    float tdw = 0.0f, tdb = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        tdw += sm_dw[r][c];
+        tdb += sm_db[r][c];
+    }
+    partial_dw[blockIdx.x * 128 + c] = tdw;
+    partial_db[blockIdx.x * 128 + c] = tdb;
 }
 
 // ===========================================================================
-// 3. Fused GELU + Split(128, 128) + SlowGain LayerNorm32 on gate branch
+// 3. Fused GELU + Split(128, 128) + SlowGain LayerNorm32 (128-bit Vec8)
 // ===========================================================================
 template <typename T>
 __global__ void gelu_split_ln128_fwd_kernel(
@@ -330,57 +361,62 @@ __global__ void gelu_split_ln128_fwd_kernel(
     int64_t M,
     float w_gain,
     float eps) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t row = static_cast<int64_t>(blockIdx.x) * 4 + warp;
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * 8 + hw;
     if (row >= M) return;
 
-    const int c0 = lane * 4;
+    const int c0 = lane * 8;
     const T* row_ptr = fc1 + row * 256;
 
     // Branch a: [0..127]
-    const Vec4<T> xa = ld_vec4_cs(row_ptr + c0);
-    Vec4<T> ao;
+    const Vec8<T> xa = ld_vec8_cs(row_ptr + c0);
+    Vec8<T> ao;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         ao.v[i] = from_f32<T>(gelu_f32(to_f32(xa.v[i])));
     }
-    st_vec4_cs(a_out + row * 128 + c0, ao);
+    st_vec8_cs(a_out + row * 128 + c0, ao);
 
     // Branch g: [128..255] -> GELU -> exact low-prec round -> FP32 LayerNorm32
-    const Vec4<T> xg = ld_vec4_cs(row_ptr + 128 + c0);
-    float gf[4];
+    const Vec8<T> xg = ld_vec8_cs(row_ptr + 128 + c0);
+    float gf[8];
     float sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         T gq = from_f32<T>(gelu_f32(to_f32(xg.v[i])));
         gf[i] = to_f32(gq);
         sum += gf[i];
     }
-    const float mean = warp_sum(sum) * (1.0f / 128.0f);
+    const float mean = halfwarp_sum(sum) * (1.0f / 128.0f);
     float var_sum = 0.0f;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         float d = gf[i] - mean;
         var_sum += d * d;
     }
-    const float rstd = rsqrtf(warp_sum(var_sum) * (1.0f / 128.0f) + eps);
+    const float rstd = rsqrtf(halfwarp_sum(var_sum) * (1.0f / 128.0f) + eps);
     if (lane == 0) {
         mean_out[row] = mean;
         rstd_out[row] = rstd;
     }
 
-    const float4 wv = *reinterpret_cast<const float4*>(w_raw + c0);
-    const float4 bv = *reinterpret_cast<const float4*>(b + c0);
-    const float wg[4] = {wv.x * w_gain, wv.y * w_gain, wv.z * w_gain, wv.w * w_gain};
-    const float bf[4] = {bv.x, bv.y, bv.z, bv.w};
+    const float4 w0 = *reinterpret_cast<const float4*>(w_raw + c0);
+    const float4 w1 = *reinterpret_cast<const float4*>(w_raw + c0 + 4);
+    const float4 b0 = *reinterpret_cast<const float4*>(b + c0);
+    const float4 b1 = *reinterpret_cast<const float4*>(b + c0 + 4);
+    const float wg[8] = {
+        w0.x * w_gain, w0.y * w_gain, w0.z * w_gain, w0.w * w_gain,
+        w1.x * w_gain, w1.y * w_gain, w1.z * w_gain, w1.w * w_gain
+    };
+    const float bf[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
 
-    Vec4<T> gnv;
+    Vec8<T> gnv;
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 8; ++i) {
         gnv.v[i] = from_f32<T>((gf[i] - mean) * rstd * wg[i] + bf[i]);
     }
-    st_vec4_cs(gn_out + row * 128 + c0, gnv);
+    st_vec8_cs(gn_out + row * 128 + c0, gnv);
 }
 
 template <typename T>
@@ -396,46 +432,50 @@ __global__ void gelu_split_ln128_bwd_stage1_kernel(
     float* __restrict__ partial_db,
     int64_t M,
     float w_gain) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int c0 = lane * 4;
+    const int hw = threadIdx.x >> 4;
+    const int lane = threadIdx.x & 15;
+    const int c0 = lane * 8;
 
-    const float4 wv = *reinterpret_cast<const float4*>(w_raw + c0);
-    const float wg[4] = {wv.x * w_gain, wv.y * w_gain, wv.z * w_gain, wv.w * w_gain};
+    const float4 w0 = *reinterpret_cast<const float4*>(w_raw + c0);
+    const float4 w1 = *reinterpret_cast<const float4*>(w_raw + c0 + 4);
+    const float wg[8] = {
+        w0.x * w_gain, w0.y * w_gain, w0.z * w_gain, w0.w * w_gain,
+        w1.x * w_gain, w1.y * w_gain, w1.z * w_gain, w1.w * w_gain
+    };
 
-    float acc_dw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc_db[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_dw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_db[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     const int64_t chunk = (M + gridDim.x - 1) / gridDim.x;
     const int64_t r_begin = static_cast<int64_t>(blockIdx.x) * chunk;
     const int64_t r_end = min(M, r_begin + chunk);
+    constexpr float SQRT1_2 = 0.70710678118654752440f;
+    constexpr float INV_SQRT_2PI = 0.39894228040143267794f;
 
-    for (int64_t row = r_begin + warp; row < r_end; row += 4) {
+    for (int64_t row = r_begin + hw; row < r_end; row += 8) {
         const T* row_in = fc1 + row * 256;
         T* row_out = dfc1 + row * 256;
 
         // Branch a backward
-        const Vec4<T> xa = *reinterpret_cast<const Vec4<T>*>(row_in + c0);
-        const Vec4<T> dav = *reinterpret_cast<const Vec4<T>*>(da + row * 128 + c0);
-        Vec4<T> dxa;
+        const Vec8<T> xa = ld_vec8_cs(row_in + c0);
+        const Vec8<T> dav = ld_vec8_cs(da + row * 128 + c0);
+        Vec8<T> dxa;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             dxa.v[i] = from_f32<T>(to_f32(dav.v[i]) * gelu_bwd_f32(to_f32(xa.v[i])));
         }
-        *reinterpret_cast<Vec4<T>*>(row_out + c0) = dxa;
+        st_vec8_cs(row_out + c0, dxa);
 
         // Branch g backward (recompute g = to_T(gelu(xg)) from fc1)
         const float mean = mean_in[row];
         const float rstd = rstd_in[row];
-        const Vec4<T> xg = *reinterpret_cast<const Vec4<T>*>(row_in + 128 + c0);
-        const Vec4<T> dgnv = *reinterpret_cast<const Vec4<T>*>(dgn + row * 128 + c0);
+        const Vec8<T> xg = ld_vec8_cs(row_in + 128 + c0);
+        const Vec8<T> dgnv = ld_vec8_cs(dgn + row * 128 + c0);
 
-        float xgf[4], cdf_g[4], u[4], p[4];
+        float xgf[8], cdf_g[8], u[8], p[8];
         float sum_p = 0.0f, sum_pu = 0.0f;
-        constexpr float SQRT1_2 = 0.70710678118654752440f;
-        constexpr float INV_SQRT_2PI = 0.39894228040143267794f;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             xgf[i] = to_f32(xg.v[i]);
             cdf_g[i] = 0.5f * (1.0f + erff(xgf[i] * SQRT1_2));
             float gf = to_f32(from_f32<T>(xgf[i] * cdf_g[i]));
@@ -447,31 +487,37 @@ __global__ void gelu_split_ln128_bwd_stage1_kernel(
             acc_dw[i] += dyf * u[i];
             acc_db[i] += dyf;
         }
-        const float c1 = warp_sum(sum_p) * (1.0f / 128.0f);
-        const float c2 = warp_sum(sum_pu) * (1.0f / 128.0f);
+        const float c1 = halfwarp_sum(sum_p) * (1.0f / 128.0f);
+        const float c2 = halfwarp_sum(sum_pu) * (1.0f / 128.0f);
 
-        Vec4<T> dxg;
+        Vec8<T> dxg;
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 8; ++i) {
             float dg = to_f32(from_f32<T>(rstd * (p[i] - c1 - u[i] * c2)));
             float gbwd = cdf_g[i] + xgf[i] * (INV_SQRT_2PI * expf(-0.5f * xgf[i] * xgf[i]));
             dxg.v[i] = from_f32<T>(dg * gbwd);
         }
-        *reinterpret_cast<Vec4<T>*>(row_out + 128 + c0) = dxg;
+        st_vec8_cs(row_out + 128 + c0, dxg);
     }
 
-    __shared__ float sm_dw[4][128];
-    __shared__ float sm_db[4][128];
+    __shared__ float sm_dw[8][128];
+    __shared__ float sm_db[8][128];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        sm_dw[warp][c0 + i] = acc_dw[i];
-        sm_db[warp][c0 + i] = acc_db[i];
+    for (int i = 0; i < 8; ++i) {
+        sm_dw[hw][c0 + i] = acc_dw[i];
+        sm_db[hw][c0 + i] = acc_db[i];
     }
     __syncthreads();
 
     const int c = threadIdx.x;
-    partial_dw[blockIdx.x * 128 + c] = sm_dw[0][c] + sm_dw[1][c] + sm_dw[2][c] + sm_dw[3][c];
-    partial_db[blockIdx.x * 128 + c] = sm_db[0][c] + sm_db[1][c] + sm_db[2][c] + sm_db[3][c];
+    float tdw = 0.0f, tdb = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        tdw += sm_dw[r][c];
+        tdb += sm_db[r][c];
+    }
+    partial_dw[blockIdx.x * 128 + c] = tdw;
+    partial_db[blockIdx.x * 128 + c] = tdb;
 }
 
 // ===========================================================================
@@ -599,12 +645,11 @@ __global__ void dw3x3_mul_nhwc_bwd_stage1_kernel(
     float acc_dw1[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     float acc_db0 = 0.0f, acc_db1 = 0.0f;
 
-    // 33,792 B union (fits 1 CTA/SM on SM75, 2 CTAs/SM on SM86/SM89/SM120, 0 spills!)
+    // 25,600 B union (3-col sliding register cache -> 3 CTAs/SM on SM86/SM89/SM120, 0 spills!)
     __shared__ __align__(16) union {
         struct {
             T gn[10][10][64];
             T dv[10][10][64];
-            T dout[8][8][64];
         } act;
         float red[8][10][64];
     } sm;
@@ -634,9 +679,6 @@ __global__ void dw3x3_mul_nhwc_bwd_stage1_kernel(
                 gv = ld_vec8_cs(gn + off);
                 const Vec8<T> dov = ld_vec8_cs(dout + off);
                 const Vec8<T> av = ld_vec8_cs(a + off);
-                if (hy >= 1 && hy <= 8 && hx >= 1 && hx <= 8) {
-                    *reinterpret_cast<Vec8<T>*>(&sm.act.dout[hy - 1][hx - 1][c8 * 8]) = dov;
-                }
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     dvv.v[k] = from_f32<T>(to_f32(dov.v[k]) * to_f32(av.v[k]));
@@ -655,14 +697,35 @@ __global__ void dw3x3_mul_nhwc_bwd_stage1_kernel(
 
         const int gy = y0 + row_y;
         if (gy < H) {
+            // 3-column sliding register cache across dy=0,1,2 cuts SMEM reads 3x!
+            float g0_c0[3], g1_c0[3], g0_c1[3], g1_c1[3];
+            float d0_c0[3], d1_c0[3], d0_c1[3], d1_c1[3];
+            #pragma unroll
+            for (int dy = 0; dy < 3; ++dy) {
+                const Vec2<T> gv0 = *reinterpret_cast<const Vec2<T>*>(&sm.act.gn[row_y + dy][0][lc]);
+                const Vec2<T> gv1 = *reinterpret_cast<const Vec2<T>*>(&sm.act.gn[row_y + dy][1][lc]);
+                const Vec2<T> dv0 = *reinterpret_cast<const Vec2<T>*>(&sm.act.dv[row_y + dy][0][lc]);
+                const Vec2<T> dv1 = *reinterpret_cast<const Vec2<T>*>(&sm.act.dv[row_y + dy][1][lc]);
+                g0_c0[dy] = to_f32(gv0.v[0]); g1_c0[dy] = to_f32(gv0.v[1]);
+                g0_c1[dy] = to_f32(gv1.v[0]); g1_c1[dy] = to_f32(gv1.v[1]);
+                d0_c0[dy] = to_f32(dv0.v[0]); d1_c0[dy] = to_f32(dv0.v[1]);
+                d0_c1[dy] = to_f32(dv1.v[0]); d1_c1[dy] = to_f32(dv1.v[1]);
+            }
             #pragma unroll
             for (int ix = 0; ix < 8; ++ix) {
+                float g0_c2[3], g1_c2[3], d0_c2[3], d1_c2[3];
+                #pragma unroll
+                for (int dy = 0; dy < 3; ++dy) {
+                    const Vec2<T> gv2 = *reinterpret_cast<const Vec2<T>*>(&sm.act.gn[row_y + dy][ix + 2][lc]);
+                    const Vec2<T> dv2 = *reinterpret_cast<const Vec2<T>*>(&sm.act.dv[row_y + dy][ix + 2][lc]);
+                    g0_c2[dy] = to_f32(gv2.v[0]); g1_c2[dy] = to_f32(gv2.v[1]);
+                    d0_c2[dy] = to_f32(dv2.v[0]); d1_c2[dy] = to_f32(dv2.v[1]);
+                }
                 const int gx = x0 + ix;
                 if (gx < W) {
                     const int64_t off = img_off + (static_cast<int64_t>(gy) * W + gx) * 128 + lc;
-                    const Vec2<T> dvc_v = *reinterpret_cast<const Vec2<T>*>(&sm.act.dv[row_y + 1][ix + 1][lc]);
-                    const float dvc0 = to_f32(dvc_v.v[0]);
-                    const float dvc1 = to_f32(dvc_v.v[1]);
+                    const float dvc0 = d0_c1[1];
+                    const float dvc1 = d1_c1[1];
                     acc_db0 += dvc0;
                     acc_db1 += dvc1;
 
@@ -670,22 +733,19 @@ __global__ void dw3x3_mul_nhwc_bwd_stage1_kernel(
                     float dg0 = 0.0f, dg1 = 0.0f;
                     #pragma unroll
                     for (int dy = 0; dy < 3; ++dy) {
-                        #pragma unroll
-                        for (int dx = 0; dx < 3; ++dx) {
-                            const int tap = dy * 3 + dx;
-                            const Vec2<T> g_v = *reinterpret_cast<const Vec2<T>*>(&sm.act.gn[row_y + dy][ix + dx][lc]);
-                            const Vec2<T> d_v = *reinterpret_cast<const Vec2<T>*>(&sm.act.dv[row_y + dy][ix + dx][lc]);
-                            const float g0 = to_f32(g_v.v[0]);
-                            const float g1 = to_f32(g_v.v[1]);
-                            v0 = fmaf(g0, wf0[tap], v0);
-                            v1 = fmaf(g1, wf1[tap], v1);
-                            dg0 = fmaf(to_f32(d_v.v[0]), wf0[8 - tap], dg0);
-                            dg1 = fmaf(to_f32(d_v.v[1]), wf1[8 - tap], dg1);
-                            acc_dw0[tap] = fmaf(dvc0, g0, acc_dw0[tap]);
-                            acc_dw1[tap] = fmaf(dvc1, g1, acc_dw1[tap]);
-                        }
+                        const int t0 = dy * 3;
+                        v0 = fmaf(g0_c0[dy], wf0[t0], fmaf(g0_c1[dy], wf0[t0 + 1], fmaf(g0_c2[dy], wf0[t0 + 2], v0)));
+                        v1 = fmaf(g1_c0[dy], wf1[t0], fmaf(g1_c1[dy], wf1[t0 + 1], fmaf(g1_c2[dy], wf1[t0 + 2], v1)));
+                        dg0 = fmaf(d0_c0[dy], wf0[8 - t0], fmaf(d0_c1[dy], wf0[7 - t0], fmaf(d0_c2[dy], wf0[6 - t0], dg0)));
+                        dg1 = fmaf(d1_c0[dy], wf1[8 - t0], fmaf(d1_c1[dy], wf1[7 - t0], fmaf(d1_c2[dy], wf1[6 - t0], dg1)));
+                        acc_dw0[t0]     = fmaf(dvc0, g0_c0[dy], acc_dw0[t0]);
+                        acc_dw0[t0 + 1] = fmaf(dvc0, g0_c1[dy], acc_dw0[t0 + 1]);
+                        acc_dw0[t0 + 2] = fmaf(dvc0, g0_c2[dy], acc_dw0[t0 + 2]);
+                        acc_dw1[t0]     = fmaf(dvc1, g1_c0[dy], acc_dw1[t0]);
+                        acc_dw1[t0 + 1] = fmaf(dvc1, g1_c1[dy], acc_dw1[t0 + 1]);
+                        acc_dw1[t0 + 2] = fmaf(dvc1, g1_c2[dy], acc_dw1[t0 + 2]);
                     }
-                    const Vec2<T> dout_v = *reinterpret_cast<const Vec2<T>*>(&sm.act.dout[row_y][ix][lc]);
+                    const Vec2<T> dout_v = ld_vec2_cs(dout + off);
                     Vec2<T> da_v, dgn_v;
                     da_v.v[0] = from_f32<T>(to_f32(dout_v.v[0]) * to_f32(from_f32<T>(v0)));
                     da_v.v[1] = from_f32<T>(to_f32(dout_v.v[1]) * to_f32(from_f32<T>(v1)));
@@ -693,6 +753,13 @@ __global__ void dw3x3_mul_nhwc_bwd_stage1_kernel(
                     dgn_v.v[1] = from_f32<T>(dg1);
                     st_vec2_cs(da + off, da_v);
                     st_vec2_cs(dgn + off, dgn_v);
+                }
+                #pragma unroll
+                for (int dy = 0; dy < 3; ++dy) {
+                    g0_c0[dy] = g0_c1[dy]; g1_c0[dy] = g1_c1[dy];
+                    g0_c1[dy] = g0_c2[dy]; g1_c1[dy] = g1_c2[dy];
+                    d0_c0[dy] = d0_c1[dy]; d1_c0[dy] = d1_c1[dy];
+                    d0_c1[dy] = d0_c2[dy]; d1_c1[dy] = d1_c2[dy];
                 }
             }
         }
@@ -996,9 +1063,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_fwd(
     const torch::Tensor& b,
     double w_gain,
     double eps) {
-    TORCH_CHECK(x.is_cuda() && x.size(-1) == 128 && x.stride(-1) == 1, "x must be CUDA with last dim 128 contiguous");
+    TORCH_CHECK(x.is_cuda() && x.size(-1) == 128, "x must be CUDA with last dim 128");
     const c10::cuda::CUDAGuard device_guard(x.device());
-    auto x_flat = x.reshape({-1, 128});
+    auto x_base = (x.stride(-1) == 1) ? x : x.contiguous();
+    auto x_flat = x_base.reshape({-1, 128});
+    if ((x_flat.stride(0) & 7) != 0) {
+        x_flat = x_flat.contiguous();
+    }
     int64_t M = x_flat.size(0);
     int64_t row_stride = x_flat.stride(0);
     auto y = torch::empty_like(x_flat, x_flat.options().memory_format(torch::MemoryFormat::Contiguous));
@@ -1006,7 +1077,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_fwd(
     auto rstd = torch::empty({M}, x.options().dtype(torch::kFloat32));
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    int grid = static_cast<int>((M + 3) / 4);
+    int grid = static_cast<int>((M + 7) / 8);
     if (x.scalar_type() == torch::kBFloat16) {
         ln128_gain_fwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_flat.data_ptr<at::BFloat16>()),
@@ -1033,9 +1104,9 @@ static inline int get_sm_count() {
 }
 
 static inline int pick_ln_ctas(int64_t M) {
-    // Balanced contiguous-chunk grid: exact SM multiple with zero straggler wave imbalance!
+    // Balanced contiguous-chunk grid: 4 CTAs/SM fills SM75/86/89 with minimal partial overhead!
     const int sm = get_sm_count();
-    int target = (sm <= 96) ? ((M <= 32768) ? (sm * 4) : (sm * 8)) : ((M <= 32768) ? 512 : 1024);
+    int target = (sm <= 96) ? (sm * 4) : ((M <= 32768) ? 512 : 1024);
     int64_t max_useful = std::max<int64_t>(1, (M + 15) / 16);
     return static_cast<int>(std::min<int64_t>(target, max_useful));
 }
@@ -1049,7 +1120,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ln128_gain_bwd(
     double w_gain) {
     const c10::cuda::CUDAGuard device_guard(x.device());
     auto dy_c = dy.contiguous().view({-1, 128});
-    auto x_flat = x.reshape({-1, 128});
+    auto x_base = (x.stride(-1) == 1) ? x : x.contiguous();
+    auto x_flat = x_base.reshape({-1, 128});
+    if ((x_flat.stride(0) & 7) != 0) {
+        x_flat = x_flat.contiguous();
+    }
     int64_t M = x_flat.size(0);
     int64_t row_stride = x_flat.stride(0);
     auto dx = torch::empty({M, 128}, dy_c.options());
@@ -1104,7 +1179,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> res_ln128
     auto rstd = torch::empty({M}, x.options().dtype(torch::kFloat32));
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    int grid = static_cast<int>((M + 3) / 4);
+    int grid = static_cast<int>((M + 7) / 8);
     if (x_c.scalar_type() == torch::kBFloat16) {
         res_ln128_gain_fwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_c.data_ptr<at::BFloat16>()),
@@ -1197,7 +1272,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> gelu_spli
     auto rstd = torch::empty({M}, fc1.options().dtype(torch::kFloat32));
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    int grid = static_cast<int>((M + 3) / 4);
+    int grid = static_cast<int>((M + 7) / 8);
     if (fc1_c.scalar_type() == torch::kBFloat16) {
         gelu_split_ln128_fwd_kernel<__nv_bfloat16><<<grid, 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(fc1_c.data_ptr<at::BFloat16>()),
@@ -1538,15 +1613,19 @@ std::tuple<torch::Tensor, torch::Tensor> qkvg_wn_bwd(
 }
 
 // ===========================================================================
-// 6. Fused cuBLASLt CUBLASLT_EPILOGUE_BGRADB Linear Backward (dw + db in 1 GEMM)
+// 6. Autotuned Linear Backward (dw + db): BGRADB vs Plain cuBLASLt vs matmul
+//    Supports direct FP32 dw/db output (eliminating 1,552 cast kernels!) and
+//    automatically selects the fastest path per (GPU, M, N, K, dtype, out_fp32).
 // ===========================================================================
 namespace {
 struct LtBgradKey {
     int dev;
     int64_t M, N, K;
-    int dtype;  // 0 = bf16, 1 = fp16
+    int dtype;    // 0 = bf16, 1 = fp16
+    int out_fp32; // 0 = 16-bit, 1 = fp32
     bool operator==(const LtBgradKey& o) const {
-        return dev == o.dev && M == o.M && N == o.N && K == o.K && dtype == o.dtype;
+        return dev == o.dev && M == o.M && N == o.N && K == o.K &&
+               dtype == o.dtype && out_fp32 == o.out_fp32;
     }
 };
 struct LtBgradKeyHash {
@@ -1554,25 +1633,28 @@ struct LtBgradKeyHash {
         return (static_cast<size_t>(k.M) * 1315423911ULL) ^
                (static_cast<size_t>(k.N) << 18) ^
                (static_cast<size_t>(k.K) << 6) ^
-               (static_cast<size_t>(k.dev) << 2) ^
-               static_cast<size_t>(k.dtype);
+               (static_cast<size_t>(k.dev) << 3) ^
+               (static_cast<size_t>(k.dtype) << 1) ^
+               static_cast<size_t>(k.out_fp32);
     }
 };
 struct LtBgradPlan {
+    // mode: 0 = cuBLASLt BGRADB, 1 = cuBLASLt plain GEMM + bias_sum_bwd, 2 = torch::matmul + bias_sum_bwd
+    int mode = 2;
     cublasLtMatmulDesc_t opDesc = nullptr;
     cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
     cublasLtMatmulAlgo_t algo;
-    bool valid = false;
 };
 static std::mutex g_lt_mu;
 static std::unordered_map<LtBgradKey, LtBgradPlan, LtBgradKeyHash> g_lt_plans;
 static std::unordered_map<int, void*> g_lt_ws;
-static constexpr size_t kLtWsBytes = 8 * 1024 * 1024;
+static constexpr size_t kLtWsBytes = 32 * 1024 * 1024;
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
     const torch::Tensor& dy,
-    const torch::Tensor& x) {
+    const torch::Tensor& x,
+    bool out_fp32) {
     const c10::cuda::CUDAGuard device_guard(dy.device());
     auto dy_c = dy.contiguous();
     auto x_c = x.contiguous();
@@ -1581,19 +1663,24 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
     const int64_t K = x_c.size(1);
     const int dev = dy_c.get_device();
     const int dt = (dy_c.scalar_type() == torch::kBFloat16) ? 0 : 1;
-    const cudaDataType_t cdt = (dt == 0) ? CUDA_R_16BF : CUDA_R_16F;
+    const cudaDataType_t idt = (dt == 0) ? CUDA_R_16BF : CUDA_R_16F;
+    const cudaDataType_t odt = out_fp32 ? CUDA_R_32F : idt;
+    const auto out_scalar = out_fp32 ? torch::kFloat32 : dy_c.scalar_type();
+
+    auto run_matmul_fb = [&]() -> std::tuple<torch::Tensor, torch::Tensor> {
+        auto dw_fb = torch::matmul(dy_c.t(), x_c);
+        if (out_fp32) dw_fb = dw_fb.to(torch::kFloat32);
+        auto db_fb = bias_sum_bwd(dy_c);
+        if (!out_fp32) db_fb = db_fb.to(dy_c.scalar_type());
+        return {dw_fb, db_fb};
+    };
 
     // Fallback cleanly if SM < 8.0 or unsupported shape/dtype
     auto* prop = at::cuda::getCurrentDeviceProperties();
     if (!prop || prop->major < 8 || (N % 8) != 0 || (K % 8) != 0 ||
         (dy_c.scalar_type() != torch::kBFloat16 && dy_c.scalar_type() != torch::kHalf)) {
-        auto dw = torch::matmul(dy_c.t(), x_c);
-        auto db = bias_sum_bwd(dy_c).to(dy_c.scalar_type());
-        return {dw, db};
+        return run_matmul_fb();
     }
-
-    auto dw = torch::empty({N, K}, dy_c.options());
-    auto db = torch::empty({N}, dy_c.options());
 
     cublasLtHandle_t handle = at::cuda::getCurrentCUDABlasLtHandle();
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -1611,60 +1698,74 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
         } else {
             ws = wit->second;
         }
-        LtBgradKey key{dev, M, N, K, dt};
+        LtBgradKey key{dev, M, N, K, dt, out_fp32 ? 1 : 0};
         auto pit = g_lt_plans.find(key);
         if (pit == g_lt_plans.end()) {
             LtBgradPlan p;
-            if (ws != nullptr &&
-                cublasLtMatmulDescCreate(&p.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) {
-                cublasOperation_t opA = CUBLAS_OP_N, opB = CUBLAS_OP_T;
-                cublasLtMatmulDescSetAttribute(p.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                cublasLtMatmulDescSetAttribute(p.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
-                cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BGRADB;
-                cublasLtMatmulDescSetAttribute(p.opDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-                cublasLtMatmulDescSetAttribute(p.opDesc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &cdt, sizeof(cdt));
-                void* dummy_b = db.data_ptr();
-                cublasLtMatmulDescSetAttribute(p.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &dummy_b, sizeof(dummy_b));
+            p.mode = 2;
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool can_time = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+                                   cap == cudaStreamCaptureStatusNone);
+            if (ws != nullptr) {
+                auto dw_tmp = torch::empty({N, K}, dy_c.options().dtype(out_scalar));
+                auto db_tmp = torch::empty({N}, dy_c.options().dtype(out_scalar));
+                auto build_lt = [&](bool use_bgrad, LtBgradPlan& cand, float& best_ms) -> bool {
+                    if (cublasLtMatmulDescCreate(&cand.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+                        return false;
+                    }
+                    cublasOperation_t opA = CUBLAS_OP_N, opB = CUBLAS_OP_T;
+                    cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+                    cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+                    if (use_bgrad) {
+                        cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BGRADB;
+                        cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+                        cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &odt, sizeof(odt));
+                        void* bptr = db_tmp.data_ptr();
+                        cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
+                    }
+                    cublasLtMatrixLayoutCreate(&cand.aDesc, idt, K, M, K);
+                    cublasLtMatrixLayoutCreate(&cand.bDesc, idt, N, M, N);
+                    cublasLtMatrixLayoutCreate(&cand.cDesc, odt, K, N, K);
 
-                cublasLtMatrixLayoutCreate(&p.aDesc, cdt, K, M, K);
-                cublasLtMatrixLayoutCreate(&p.bDesc, cdt, N, M, N);
-                cublasLtMatrixLayoutCreate(&p.cDesc, cdt, K, N, K);
-
-                cublasLtMatmulPreference_t pref = nullptr;
-                cublasLtMatmulPreferenceCreate(&pref);
-                size_t ws_lim = kLtWsBytes;
-                cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim));
-                cublasLtMatmulHeuristicResult_t res[16];
-                int returned = 0;
-                cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
-                    handle, p.opDesc, p.aDesc, p.bDesc, p.cDesc, p.cDesc, pref, 16, res, &returned);
-                cublasLtMatmulPreferenceDestroy(pref);
-                p.valid = (st == CUBLAS_STATUS_SUCCESS && returned > 0);
-                if (p.valid) {
-                    p.algo = res[0].algo;
-                    // One-time cached micro-autotune over returned heuristics (skipped if graph-capturing).
-                    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-                    if (returned > 1 && cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
-                        cap == cudaStreamCaptureStatusNone) {
+                    cublasLtMatmulPreference_t pref = nullptr;
+                    cublasLtMatmulPreferenceCreate(&pref);
+                    size_t ws_lim = kLtWsBytes;
+                    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim));
+                    cublasLtMatmulHeuristicResult_t res[16];
+                    int returned = 0;
+                    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                        handle, cand.opDesc, cand.aDesc, cand.bDesc, cand.cDesc, cand.cDesc, pref, 16, res, &returned);
+                    cublasLtMatmulPreferenceDestroy(pref);
+                    if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+                        cublasLtMatrixLayoutDestroy(cand.aDesc);
+                        cublasLtMatrixLayoutDestroy(cand.bDesc);
+                        cublasLtMatrixLayoutDestroy(cand.cDesc);
+                        cublasLtMatmulDescDestroy(cand.opDesc);
+                        cand = LtBgradPlan{};
+                        return false;
+                    }
+                    cand.algo = res[0].algo;
+                    cand.mode = use_bgrad ? 0 : 1;
+                    best_ms = 1e30f;
+                    if (can_time) {
                         const float alpha = 1.0f, beta = 0.0f;
                         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                         if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
-                            float best_ms = 1e30f;
                             for (int i = 0; i < returned; ++i) {
-                                if (cublasLtMatmul(handle, p.opDesc, &alpha, x_c.data_ptr(), p.aDesc,
-                                                   dy_c.data_ptr(), p.bDesc, &beta, dw.data_ptr(), p.cDesc,
-                                                   dw.data_ptr(), p.cDesc, &res[i].algo, ws, kLtWsBytes,
+                                if (cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                                   dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes,
                                                    stream) != CUBLAS_STATUS_SUCCESS) {
                                     continue;
                                 }
-                                cublasLtMatmul(handle, p.opDesc, &alpha, x_c.data_ptr(), p.aDesc,
-                                               dy_c.data_ptr(), p.bDesc, &beta, dw.data_ptr(), p.cDesc,
-                                               dw.data_ptr(), p.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
+                                cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                               dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                               dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
                                 cudaEventRecord(ev0, stream);
                                 for (int it = 0; it < 6; ++it) {
-                                    cublasLtMatmul(handle, p.opDesc, &alpha, x_c.data_ptr(), p.aDesc,
-                                                   dy_c.data_ptr(), p.bDesc, &beta, dw.data_ptr(), p.cDesc,
-                                                   dw.data_ptr(), p.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
+                                    cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                                   dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
                                 }
                                 cudaEventRecord(ev1, stream);
                                 cudaEventSynchronize(ev1);
@@ -1672,12 +1773,74 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                                 cudaEventElapsedTime(&ms, ev0, ev1);
                                 if (ms < best_ms) {
                                     best_ms = ms;
-                                    p.algo = res[i].algo;
+                                    cand.algo = res[i].algo;
                                 }
+                            }
+                            if (!use_bgrad && best_ms < 1e29f) {
+                                for (int w = 0; w < 2; ++w) {
+                                    cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                                   dw_tmp.data_ptr(), cand.cDesc, &cand.algo, ws, kLtWsBytes, stream);
+                                    auto b_t = bias_sum_bwd(dy_c);
+                                    if (!out_fp32) b_t = b_t.to(dy_c.scalar_type());
+                                }
+                                cudaEventRecord(ev0, stream);
+                                for (int it = 0; it < 6; ++it) {
+                                    cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                                   dw_tmp.data_ptr(), cand.cDesc, &cand.algo, ws, kLtWsBytes, stream);
+                                    auto b_t = bias_sum_bwd(dy_c);
+                                    if (!out_fp32) b_t = b_t.to(dy_c.scalar_type());
+                                }
+                                cudaEventRecord(ev1, stream);
+                                cudaEventSynchronize(ev1);
+                                cudaEventElapsedTime(&best_ms, ev0, ev1);
                             }
                             cudaEventDestroy(ev0);
                             cudaEventDestroy(ev1);
                         }
+                    }
+                    return true;
+                };
+
+                auto destroy_lt = [](LtBgradPlan& c) {
+                    if (c.aDesc) cublasLtMatrixLayoutDestroy(c.aDesc);
+                    if (c.bDesc) cublasLtMatrixLayoutDestroy(c.bDesc);
+                    if (c.cDesc) cublasLtMatrixLayoutDestroy(c.cDesc);
+                    if (c.opDesc) cublasLtMatmulDescDestroy(c.opDesc);
+                    c = LtBgradPlan{};
+                };
+
+                LtBgradPlan c_bgrad, c_plain;
+                float ms_bgrad = 1e30f, ms_plain = 1e30f, ms_mm = 1e30f;
+                const bool ok_bgrad = build_lt(true, c_bgrad, ms_bgrad);
+                if (!can_time) {
+                    if (ok_bgrad) {
+                        p = c_bgrad;
+                    }
+                } else {
+                    const bool ok_plain = build_lt(false, c_plain, ms_plain);
+                    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                    if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
+                        for (int w = 0; w < 2; ++w) { auto r = run_matmul_fb(); (void)r; }
+                        cudaEventRecord(ev0, stream);
+                        for (int it = 0; it < 6; ++it) { auto r = run_matmul_fb(); (void)r; }
+                        cudaEventRecord(ev1, stream);
+                        cudaEventSynchronize(ev1);
+                        cudaEventElapsedTime(&ms_mm, ev0, ev1);
+                        cudaEventDestroy(ev0);
+                        cudaEventDestroy(ev1);
+                    }
+                    if (ok_bgrad && ms_bgrad <= ms_plain && ms_bgrad <= ms_mm) {
+                        p = c_bgrad;
+                        if (ok_plain) destroy_lt(c_plain);
+                    } else if (ok_plain && ms_plain <= ms_mm) {
+                        p = c_plain;
+                        if (ok_bgrad) destroy_lt(c_bgrad);
+                    } else {
+                        p.mode = 2;
+                        if (ok_bgrad) destroy_lt(c_bgrad);
+                        if (ok_plain) destroy_lt(c_plain);
                     }
                 }
             }
@@ -1686,32 +1849,44 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
         plan = pit->second;
     }
 
-    if (!plan.valid || ws == nullptr) {
-        auto dw_fb = torch::matmul(dy_c.t(), x_c);
-        auto db_fb = bias_sum_bwd(dy_c).to(dy_c.scalar_type());
-        return {dw_fb, db_fb};
+    if (plan.mode == 2 || ws == nullptr) {
+        return run_matmul_fb();
     }
 
-    cublasStatus_t st;
-    {
-        std::lock_guard<std::mutex> lock(g_lt_mu);
-        void* bptr = db.data_ptr();
-        cublasLtMatmulDescSetAttribute(plan.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
-        const float alpha = 1.0f, beta = 0.0f;
-        st = cublasLtMatmul(
-            handle, plan.opDesc, &alpha,
-            x_c.data_ptr(), plan.aDesc,
-            dy_c.data_ptr(), plan.bDesc,
-            &beta,
-            dw.data_ptr(), plan.cDesc,
-            dw.data_ptr(), plan.cDesc,
-            &plan.algo, ws, kLtWsBytes, stream);
+    auto dw = torch::empty({N, K}, dy_c.options().dtype(out_scalar));
+    if (plan.mode == 0) {
+        auto db = torch::empty({N}, dy_c.options().dtype(out_scalar));
+        cublasStatus_t st;
+        {
+            std::lock_guard<std::mutex> lock(g_lt_mu);
+            void* bptr = db.data_ptr();
+            cublasLtMatmulDescSetAttribute(plan.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
+            const float alpha = 1.0f, beta = 0.0f;
+            st = cublasLtMatmul(
+                handle, plan.opDesc, &alpha,
+                x_c.data_ptr(), plan.aDesc,
+                dy_c.data_ptr(), plan.bDesc,
+                &beta,
+                dw.data_ptr(), plan.cDesc,
+                dw.data_ptr(), plan.cDesc,
+                &plan.algo, ws, kLtWsBytes, stream);
+        }
+        if (st != CUBLAS_STATUS_SUCCESS) return run_matmul_fb();
+        return {dw, db};
     }
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        auto dw_fb = torch::matmul(dy_c.t(), x_c);
-        auto db_fb = bias_sum_bwd(dy_c).to(dy_c.scalar_type());
-        return {dw_fb, db_fb};
-    }
+
+    const float alpha = 1.0f, beta = 0.0f;
+    cublasStatus_t st = cublasLtMatmul(
+        handle, plan.opDesc, &alpha,
+        x_c.data_ptr(), plan.aDesc,
+        dy_c.data_ptr(), plan.bDesc,
+        &beta,
+        dw.data_ptr(), plan.cDesc,
+        dw.data_ptr(), plan.cDesc,
+        &plan.algo, ws, kLtWsBytes, stream);
+    if (st != CUBLAS_STATUS_SUCCESS) return run_matmul_fb();
+    auto db = bias_sum_bwd(dy_c);
+    if (!out_fp32) db = db.to(dy_c.scalar_type());
     return {dw, db};
 }
 

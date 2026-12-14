@@ -104,7 +104,8 @@ class _FastLinearFn(torch.autograd.Function):
         dw = None
         db = None
         if ctx.needs_input_grad[1] and ctx.needs_input_grad[2]:
-            dw_t, db_t = fops.linear_bwd_dw_db(dy2, x2)
+            out_fp32 = (ctx.w_dtype == torch.float32 and ctx.b_dtype == torch.float32)
+            dw_t, db_t = fops.linear_bwd_dw_db(dy2, x2, out_fp32)
             dw = dw_t.to(ctx.w_dtype) if dw_t.dtype != ctx.w_dtype else dw_t
             db = db_t.to(ctx.b_dtype) if db_t.dtype != ctx.b_dtype else db_t
         else:
@@ -193,7 +194,8 @@ def _get_inv_perm(perm_idx: Tensor) -> Tensor:
     inv = _INV_PERM_CACHE.get(key)
     if inv is None or inv.shape != perm_idx.shape:
         inv = torch.argsort(perm_idx).contiguous()
-        _INV_PERM_CACHE[key] = inv
+        if not torch.compiler.is_compiling():
+            _INV_PERM_CACHE[key] = inv
     return inv
 
 
@@ -785,7 +787,7 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     g_state = x5_prime + _fast_conv2d_nhwc(model.conv_g5, x5_prime)
     s_state = _fast_phase_crossing(model.cross_g5, s_state, g_state, helpers)
 
-    body = model.conv_after(g_state.permute(0, 3, 1, 2)) + first
+    body = _fast_conv2d_nhwc(model.conv_after, g_state).permute(0, 3, 1, 2) + first
     up_0 = F.pixel_shuffle(model.tail_unpack(body), 2)
     t_0 = F.gelu(model.tail_mix(torch.cat((up_0, full), dim=1)))
     up_1 = helpers._unpack_origin11_fill(model.side_unpack(s_state).permute(0, 3, 1, 2), up_0)

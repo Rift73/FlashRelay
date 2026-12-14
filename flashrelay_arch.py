@@ -1408,6 +1408,7 @@ class FlashRelay(nn.Module):
             self._ensure_cuda_accel()
             if self._cuda_accel_ready and _CUDA_ACCEL is not None:
                 _CUDA_ACCEL.prewarm_device_tables(self.mean.device, _SEED_OFFSETS)
+                _CUDA_ACCEL._get_inv_perm(self.perm_idx)
 
     def forward(self, x: Tensor) -> Tensor:
         check = self.use_check and self.training and torch.is_grad_enabled()

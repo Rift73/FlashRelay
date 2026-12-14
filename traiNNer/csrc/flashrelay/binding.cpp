@@ -36,7 +36,7 @@ std::tuple<torch::Tensor, torch::Tensor> qkvg_wn_bwd(
     const torch::Tensor& dw_eff, const torch::Tensor& w_raw, const torch::Tensor& wn_gain, double wn_scale);
 torch::Tensor bias_sum_bwd(const torch::Tensor& dy);
 std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
-    const torch::Tensor& dy, const torch::Tensor& x);
+    const torch::Tensor& dy, const torch::Tensor& x, bool out_fp32);
 torch::Tensor signed_permute128_fwd(
     const torch::Tensor& x, const torch::Tensor& perm_idx, const torch::Tensor& perm_sgn);
 torch::Tensor signed_permute128_bwd(

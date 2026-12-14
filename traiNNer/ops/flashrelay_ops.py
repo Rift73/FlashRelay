@@ -229,7 +229,11 @@ def _res_ln128_gain_bwd(
 def _(
     dz_skip: Tensor, dy: Tensor, z_saved: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
 ) -> tuple[Tensor, Tensor, Tensor]:
-    return torch.empty_like(z_saved), torch.empty_like(w_raw), torch.empty_like(w_raw)
+    return (
+        torch.empty_like(z_saved, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+    )
 
 
 def _res_ln128_setup(ctx: Any, inputs: Any, output: Any) -> None:
@@ -296,7 +300,11 @@ def _gelu_split_ln128_bwd(
 def _(
     da: Tensor, dgn: Tensor, fc1: Tensor, mean: Tensor, rstd: Tensor, w_raw: Tensor, w_gain: float
 ) -> tuple[Tensor, Tensor, Tensor]:
-    return torch.empty_like(fc1), torch.empty_like(w_raw), torch.empty_like(w_raw)
+    return (
+        torch.empty_like(fc1, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+        torch.empty_like(w_raw, memory_format=torch.contiguous_format),
+    )
 
 
 def _gelu_split_setup(ctx: Any, inputs: Any, output: Any) -> None:
@@ -337,7 +345,7 @@ def dw3x3_mul_nhwc(gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain:
 
 @dw3x3_mul_nhwc.register_fake
 def _(gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float) -> Tensor:
-    return torch.empty_like(gn)
+    return torch.empty_like(gn, memory_format=torch.contiguous_format)
 
 
 @torch.library.custom_op("flashrelay_train::dw3x3_mul_nhwc_bwd", mutates_args=())
@@ -352,8 +360,8 @@ def _(
     dout: Tensor, gn: Tensor, a: Tensor, weight: Tensor, bias: Tensor, dw_gain: float
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     return (
-        torch.empty_like(gn),
-        torch.empty_like(a),
+        torch.empty_like(gn, memory_format=torch.contiguous_format),
+        torch.empty_like(a, memory_format=torch.contiguous_format),
         torch.empty((128, 1, 3, 3), device=weight.device, dtype=torch.float32),
         torch.empty((128,), device=bias.device, dtype=torch.float32),
     )
@@ -428,15 +436,16 @@ def _(dy: Tensor) -> Tensor:
 
 
 @torch.library.custom_op("flashrelay_train::linear_bwd_dw_db", mutates_args=())
-def linear_bwd_dw_db(dy: Tensor, x: Tensor) -> tuple[Tensor, Tensor]:
-    return _require_ext().linear_bwd_dw_db(dy, x)
+def linear_bwd_dw_db(dy: Tensor, x: Tensor, out_fp32: bool = False) -> tuple[Tensor, Tensor]:
+    return _require_ext().linear_bwd_dw_db(dy, x, out_fp32)
 
 
 @linear_bwd_dw_db.register_fake
-def _(dy: Tensor, x: Tensor) -> tuple[Tensor, Tensor]:
+def _(dy: Tensor, x: Tensor, out_fp32: bool = False) -> tuple[Tensor, Tensor]:
+    out_dt = torch.float32 if out_fp32 else dy.dtype
     return (
-        torch.empty((dy.shape[1], x.shape[1]), device=dy.device, dtype=dy.dtype),
-        torch.empty((dy.shape[1],), device=dy.device, dtype=dy.dtype),
+        torch.empty((dy.shape[1], x.shape[1]), device=dy.device, dtype=out_dt),
+        torch.empty((dy.shape[1],), device=dy.device, dtype=out_dt),
     )
 
 
@@ -452,7 +461,7 @@ def _w8_flash_fwd(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor
 def _(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor]:
     del k, v, scale
     return (
-        torch.empty_like(q),
+        torch.empty_like(q, memory_format=torch.contiguous_format),
         torch.empty((q.shape[0], 64), device=q.device, dtype=torch.float32),
     )
 
@@ -469,7 +478,11 @@ def _(
     q: Tensor, k: Tensor, v: Tensor, o: Tensor, do_t: Tensor, lse: Tensor, scale: float
 ) -> tuple[Tensor, Tensor, Tensor]:
     del o, do_t, lse, scale
-    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    return (
+        torch.empty_like(q, memory_format=torch.contiguous_format),
+        torch.empty_like(k, memory_format=torch.contiguous_format),
+        torch.empty_like(v, memory_format=torch.contiguous_format),
+    )
 
 
 def _w8_flash_setup(ctx: Any, inputs: Any, output: Any) -> None:
@@ -1050,7 +1063,7 @@ def _signed_permute128_fwd(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, pe
 @_signed_permute128_fwd.register_fake
 def _(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
     del perm_idx, inv_perm_idx, perm_sgn
-    return torch.empty_like(x)
+    return torch.empty(x.shape, device=x.device, dtype=x.dtype)
 
 
 @torch.library.custom_op("flashrelay_train::signed_permute128_bwd", mutates_args=())
@@ -1061,7 +1074,7 @@ def _signed_permute128_bwd(dy: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -
 @_signed_permute128_bwd.register_fake
 def _(dy: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
     del inv_perm_idx, perm_sgn
-    return torch.empty_like(dy)
+    return torch.empty(dy.shape, device=dy.device, dtype=dy.dtype)
 
 
 def _signed_perm_setup(ctx: Any, inputs: Any, output: Any) -> None:
@@ -1146,3 +1159,26 @@ def _fourier_rect_backward(ctx: Any, dpq: Tensor | None, dpk: Tensor | None) -> 
 
 
 fourier_factors_rect.register_autograd(_fourier_rect_backward, setup_context=_fourier_rect_setup)
+
+
+def _register_inductor_fallbacks() -> None:
+    """Register explicit Inductor fallback lowerings for all flashrelay_train custom ops.
+
+    Avoids PyTorch 2.11's eager implicit-fallback debug stringification (`operator_str`),
+    which otherwise traverses deep chained ExternKernel graphs exponentially during compile.
+    """
+    try:
+        from torch._inductor.lowering import make_fallback
+
+        ns = torch.ops.flashrelay_train
+        for name in dir(ns):
+            if name.startswith("_"):
+                continue
+            op_pkt = getattr(ns, name)
+            if hasattr(op_pkt, "default"):
+                make_fallback(op_pkt.default, warn=False)
+    except Exception:
+        pass
+
+
+_register_inductor_fallbacks()
