@@ -66,16 +66,31 @@ def main() -> None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", DEFAULT_ARCH_LIST)
 
     is_win = sys.platform == "win32"
-    extra_cflags = ["/O2"] if is_win else ["-O3"]
+    extra_cflags = ["/O2", "/Zc:preprocessor"] if is_win else ["-O3"]
     extra_cuda_cflags = ["-O3", "--use_fast_math", "-lineinfo", "--threads", "0"]
+    if args.audit:
+        extra_cuda_cflags.append("--ptxas-options=-v")
     if is_win:
-        extra_cuda_cflags.extend(["-Xcompiler", "/O2"])
+        extra_cuda_cflags.extend(["-Xcompiler", "/O2,/Zc:preprocessor"])
 
     sources = [
         str(here / "binding.cpp"),
         str(here / "norm_ffn_kernels.cu"),
         str(here / "attn_pack_kernels.cu"),
     ]
+    # Include pip-bundled nvidia/*/include dirs (e.g. cusparse.h on minimal CUDA containers).
+    # On Windows, link cublasLt.lib explicitly; on Linux, PyTorch's libtorch_cuda.so already loads
+    # libcublasLt.so.* so leaving it unresolved avoids cu12/cu13 SONAME lock-in.
+    extra_include_paths: list[str] = []
+    extra_ldflags: list[str] = ["cublasLt.lib"] if is_win else []
+    try:
+        nvidia_root = Path(torch.__file__).resolve().parent.parent / "nvidia"
+        if nvidia_root.is_dir():
+            for inc in sorted(nvidia_root.glob("*/include")):
+                if inc.is_dir():
+                    extra_include_paths.append(str(inc))
+    except Exception:
+        pass
     print(f"Building flashrelay_train_ext (TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST', 'native')})...")
     ext = load(
         name="flashrelay_train_ext",
@@ -83,6 +98,8 @@ def main() -> None:
         build_directory=str(build_dir),
         extra_cflags=extra_cflags,
         extra_cuda_cflags=extra_cuda_cflags,
+        extra_ldflags=extra_ldflags or None,
+        extra_include_paths=extra_include_paths or None,
         verbose=True,
     )
     built_path = Path(ext.__file__)

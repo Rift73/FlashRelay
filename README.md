@@ -161,7 +161,15 @@ When available, `FlashRelay` dispatches to the compiled kernels automatically du
 | `b16a1` (`use_check=True`, `3.1 GiB` default) | `113.28 ms` (`3.5 GiB`) | **`99.97 ms`** (`3.1 GiB`) | `93.81 ms` (`8.4 GiB`) | `93.55 ms` (`8.4 GiB`) |
 | `b32a1` (`use_check=True`, `6.1 GiB` default) | `233.27 ms` (`7.0 GiB`) | **`211.25 ms`** (`6.1 GiB`) | `197.07 ms` (`16.7 GiB`) | `195.87 ms` (`16.7 GiB`) |
 
-*Recommended pairing:* use `max-autotune-no-cudagraphs` + external CUDA Graph (with decoupled `_foreach` gradient accumulation for `accum > 1`) for maximum unchecked speed; use `default` + external CUDA Graph for lowest VRAM with `use_check=True` or strict `--deterministic` training; use `eager` + custom graph for instant ~3 s startup. Avoid nesting `mode="max-autotune"` inside an external CUDA Graph.
+| Scenario (`128×128 → 256×256`, BF16, RTX 3080 10 GB) | `eager` + graph | `default` + graph | Peak alloc VRAM |
+|---|---:|---:|---:|
+| `b8a4` (`use_check=False`) | **`575.0 ms`** (`55.7/s`) | — | `7.50 GiB` |
+| `b4a8` (`use_check=False`) | **`630.6 ms`** (`50.7/s`) | — | `3.90 GiB` |
+| `b16a1` (`use_check=True`) | `323.9 ms` (`49.4/s`) | **`309.3 ms`** (`51.7/s`) | `3.59 GiB` |
+| `b16a2` (`use_check=True`) | **`649.5 ms`** (`49.3/s`) | — | `3.68 GiB` |
+| `b32a1` (`use_check=True`) | `623.6 ms` (`51.3/s`) | **`596.7 ms`** (`53.6/s`) | `7.11 GiB` |
+
+*Recommended pairing:* use `max-autotune-no-cudagraphs` + external CUDA Graph (with decoupled `_foreach` gradient accumulation for `accum > 1`) for maximum unchecked speed on 16+ GB GPUs; use `default` + external CUDA Graph for lowest VRAM and highest checkpointed throughput with `use_check=True` (including 10 GB GPUs at `B=16/32`); use `eager` + custom graph for instant startup (`b8a4` / `b4a8` unchecked on 10 GB GPUs). Avoid nesting `mode="max-autotune"` inside an external CUDA Graph.
 
 ### TensorRT deployment
 

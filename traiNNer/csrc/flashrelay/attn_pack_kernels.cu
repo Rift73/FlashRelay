@@ -139,14 +139,11 @@ __global__ void pack_window_qkv_fwd_kernel(
     const int64_t out_off = tok * 32 + c8 * 8;
 
     // V always reads 32 channels (c8 = 0..3)
-    *reinterpret_cast<Vec8<T>*>(v_out + out_off) =
-        *reinterpret_cast<const Vec8<T>*>(qkvg + pix_off + 192 + gh * 32 + c8 * 8);
+    st_vec8_cs(v_out + out_off, ld_vec8_cs(qkvg + pix_off + 192 + gh * 32 + c8 * 8));
 
     if (c8 < 3) {
-        *reinterpret_cast<Vec8<T>*>(q_out + out_off) =
-            *reinterpret_cast<const Vec8<T>*>(qkvg + pix_off + gh * 24 + c8 * 8);
-        *reinterpret_cast<Vec8<T>*>(k_out + out_off) =
-            *reinterpret_cast<const Vec8<T>*>(qkvg + pix_off + 96 + gh * 24 + c8 * 8);
+        st_vec8_cs(q_out + out_off, ld_vec8_cs(qkvg + pix_off + gh * 24 + c8 * 8));
+        st_vec8_cs(k_out + out_off, ld_vec8_cs(qkvg + pix_off + 96 + gh * 24 + c8 * 8));
     } else {
         const float* pq_p = pq + (static_cast<int64_t>(lh) * L + pos) * 8;
         const float* pk_p = pk + (static_cast<int64_t>(lh) * L + pos) * 8;
@@ -156,8 +153,102 @@ __global__ void pack_window_qkv_fwd_kernel(
             qv.v[i] = from_f32<T>(pq_p[i]);
             kv.v[i] = from_f32<T>(pk_p[i]);
         }
-        *reinterpret_cast<Vec8<T>*>(q_out + out_off) = qv;
-        *reinterpret_cast<Vec8<T>*>(k_out + out_off) = kv;
+        st_vec8_cs(q_out + out_off, qv);
+        st_vec8_cs(k_out + out_off, kv);
+    }
+}
+
+// Single-pass fused unpadded bifocal pack: reads qkvg[B,H,W,448] ONCE (128-bit coalesced .cs)
+// and writes near Q/K/V, far Q/K/V, and gate in 1 kernel instead of 3!
+template <typename T>
+__global__ void bifocal_pack_std_unpadded_fwd_kernel(
+    const T* __restrict__ qkvg,     // [B, H, W, 448]
+    const float* __restrict__ pq_n, // [nn, 64, 8]
+    const float* __restrict__ pk_n, // [nn, 64, 8]
+    const float* __restrict__ pq_f, // [nf, 1024, 8]
+    const float* __restrict__ pk_f, // [nf, 1024, 8]
+    T* __restrict__ q_n, T* __restrict__ k_n, T* __restrict__ v_n,
+    T* __restrict__ q_f, T* __restrict__ k_f, T* __restrict__ v_f,
+    T* __restrict__ gate_out,
+    int B, int H, int W,
+    int n_near, int n_far,
+    int nh_n, int nw_n, int nh_f, int nw_f) {
+    // 64 threads per pixel: 0..55 copy qkvg[0..447], 56..63 emit Fourier lanes for all 4 heads (Q & K)
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t pix = idx >> 6;
+    const int slot = static_cast<int>(idx & 63);
+    const int64_t total_pix = static_cast<int64_t>(B) * H * W;
+    if (pix >= total_pix) return;
+
+    const int x = static_cast<int>(pix % W);
+    const int64_t rem = pix / W;
+    const int y = static_cast<int>(rem % H);
+    const int b = static_cast<int>(rem / H);
+
+    if (slot >= 40 && slot < 56) {
+        const int c8 = slot - 40;
+        st_vec8_cs(gate_out + pix * 128 + c8 * 8, ld_vec8_cs(qkvg + pix * 448 + slot * 8));
+        return;
+    }
+
+    if (slot >= 56) {
+        // 8 slots -> 4 heads x (Q=0, K=1) Fourier 8-lane tail (c8 == 3)
+        const int h_sub = slot - 56;
+        const int gh = h_sub >> 1;
+        const int is_k = h_sub & 1;
+        const bool is_near = (gh < n_near);
+        if (is_near) {
+            const int wy = y >> 3, ly = y & 7;
+            const int wx = x >> 3, lx = x & 7;
+            const int pos = (ly << 3) | lx;
+            const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+            const int64_t off = ((wid * n_near + gh) * 64 + pos) * 32 + 24;
+            const float* p = (is_k ? pk_n : pq_n) + (static_cast<int64_t>(gh) * 64 + pos) * 8;
+            Vec8<T> v;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v.v[i] = from_f32<T>(p[i]);
+            st_vec8_cs((is_k ? k_n : q_n) + off, v);
+        } else {
+            const int fh = gh - n_near;
+            const int wy = y >> 5, ly = y & 31;
+            const int wx = x >> 5, lx = x & 31;
+            const int pos = (ly << 5) | lx;
+            const int64_t wid = (static_cast<int64_t>(b) * nh_f + wy) * nw_f + wx;
+            const int64_t off = ((wid * n_far + fh) * 1024 + pos) * 32 + 24;
+            const float* p = (is_k ? pk_f : pq_f) + (static_cast<int64_t>(fh) * 1024 + pos) * 8;
+            Vec8<T> v;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v.v[i] = from_f32<T>(p[i]);
+            st_vec8_cs((is_k ? k_f : q_f) + off, v);
+        }
+        return;
+    }
+
+    // slot 0..39: Q(0..11), K(12..23), V(24..39)
+    const Vec8<T> val = ld_vec8_cs(qkvg + pix * 448 + slot * 8);
+    int kind, gh, sub_c8;
+    if (slot < 12) {
+        kind = 0; gh = slot / 3; sub_c8 = slot % 3;
+    } else if (slot < 24) {
+        kind = 1; gh = (slot - 12) / 3; sub_c8 = (slot - 12) % 3;
+    } else {
+        kind = 2; gh = (slot - 24) >> 2; sub_c8 = (slot - 24) & 3;
+    }
+    if (gh < n_near) {
+        const int wy = y >> 3, ly = y & 7;
+        const int wx = x >> 3, lx = x & 7;
+        const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
+        const int64_t off = ((wid * n_near + gh) * 64 + ((ly << 3) | lx)) * 32 + sub_c8 * 8;
+        T* dst = (kind == 0) ? q_n : ((kind == 1) ? k_n : v_n);
+        st_vec8_cs(dst + off, val);
+    } else {
+        const int fh = gh - n_near;
+        const int wy = y >> 5, ly = y & 31;
+        const int wx = x >> 5, lx = x & 31;
+        const int64_t wid = (static_cast<int64_t>(b) * nh_f + wy) * nw_f + wx;
+        const int64_t off = ((wid * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + sub_c8 * 8;
+        T* dst = (kind == 0) ? q_f : ((kind == 1) ? k_f : v_f);
+        st_vec8_cs(dst + off, val);
     }
 }
 
@@ -170,8 +261,7 @@ __global__ void copy_gate_from_qkvg_kernel(
     const int64_t pix = idx >> 4;   // 16 Vec8 per pixel (128 elems)
     const int c8 = static_cast<int>(idx & 15);
     if (pix >= num_pixels) return;
-    *reinterpret_cast<Vec8<T>*>(gate_out + pix * 128 + c8 * 8) =
-        *reinterpret_cast<const Vec8<T>*>(qkvg + pix * 448 + 320 + c8 * 8);
+    st_vec8_cs(gate_out + pix * 128 + c8 * 8, ld_vec8_cs(qkvg + pix * 448 + 320 + c8 * 8));
 }
 
 // ===========================================================================
@@ -210,14 +300,13 @@ __global__ void pack_w32compact_q_kernel(
         const int x = info.wx * 32 + lx - 16;
         const int gh = head_start + fh;
         const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * 448;
-        *reinterpret_cast<Vec8<T>*>(q_out + out_off) =
-            *reinterpret_cast<const Vec8<T>*>(qkvg + pix_off + gh * 24 + c8 * 8);
+        st_vec8_cs(q_out + out_off, ld_vec8_cs(qkvg + pix_off + gh * 24 + c8 * 8));
     } else {
         const float* pq_p = pq + (static_cast<int64_t>(fh) * 1024 + local_pos) * 8;
         Vec8<T> qv;
         #pragma unroll
         for (int i = 0; i < 8; ++i) qv.v[i] = from_f32<T>(pq_p[i]);
-        *reinterpret_cast<Vec8<T>*>(q_out + out_off) = qv;
+        st_vec8_cs(q_out + out_off, qv);
     }
 }
 
@@ -253,18 +342,16 @@ __global__ void pack_w32compact_kv_kernel(
     const int64_t pix_off = ((static_cast<int64_t>(b) * H + y) * W + x) * 448;
     const int64_t out_off = tok * 32 + c8 * 8;
 
-    *reinterpret_cast<Vec8<T>*>(v_out + out_off) =
-        *reinterpret_cast<const Vec8<T>*>(qkvg + pix_off + 192 + gh * 32 + c8 * 8);
+    st_vec8_cs(v_out + out_off, ld_vec8_cs(qkvg + pix_off + 192 + gh * 32 + c8 * 8));
 
     if (c8 < 3) {
-        *reinterpret_cast<Vec8<T>*>(k_out + out_off) =
-            *reinterpret_cast<const Vec8<T>*>(qkvg + pix_off + 96 + gh * 24 + c8 * 8);
+        st_vec8_cs(k_out + out_off, ld_vec8_cs(qkvg + pix_off + 96 + gh * 24 + c8 * 8));
     } else {
         const float* pk_p = pk + (static_cast<int64_t>(fh) * 1024 + ki) * 8;
         Vec8<T> kv;
         #pragma unroll
         for (int i = 0; i < 8; ++i) kv.v[i] = from_f32<T>(pk_p[i]);
-        *reinterpret_cast<Vec8<T>*>(k_out + out_off) = kv;
+        st_vec8_cs(k_out + out_off, kv);
     }
 }
 
@@ -296,8 +383,7 @@ __global__ void bifocal_pack_std_bwd_dqkvg_kernel(
     if (blk >= 40) {
         // Gate channels 320..447 (blk 40..55 -> c8 = blk - 40)
         const int c8 = blk - 40;
-        *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) =
-            *reinterpret_cast<const Vec8<T>*>(dgate + pix * 128 + c8 * 8);
+        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(dgate + pix * 128 + c8 * 8));
         return;
     }
 
@@ -365,7 +451,7 @@ __global__ void bifocal_pack_std_bwd_dqkvg_kernel(
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
-    *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) = out;
+    st_vec8_cs(dqkvg + pix * 448 + blk * 8, out);
 }
 
 template <typename T>
@@ -393,8 +479,7 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
 
     if (blk >= 40) {
         const int c8 = blk - 40;
-        *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) =
-            *reinterpret_cast<const Vec8<T>*>(dgate + pix * 128 + c8 * 8);
+        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(dgate + pix * 128 + c8 * 8));
         return;
     }
 
@@ -431,7 +516,7 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
         Vec8<T> out;
         #pragma unroll
         for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
-        *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) = out;
+        st_vec8_cs(dqkvg + pix * 448 + blk * 8, out);
         return;
     }
 
@@ -450,8 +535,7 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
         const int q_len = (bucket == 0) ? 256 : ((bucket == 1) ? 512 : 1024);
         const int64_t win_id = static_cast<int64_t>(b) * n_u + win_u;
         const int64_t off = ((win_id * n_far + fh) * q_len + qi) * 32 + sub_c8 * 8;
-        *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) =
-            *reinterpret_cast<const Vec8<T>*>(src + off);
+        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(src + off));
     } else {
         // Compact shifted W32 K or V: up to 4 reflected images across buckets (H,W >= 64 > 16)!
         const MirrorImgs my = mirror_inverse_fast(y, H, 16, 16);
@@ -479,7 +563,7 @@ __global__ void bifocal_pack_w32compact_bwd_dqkvg_kernel(
         Vec8<T> out;
         #pragma unroll
         for (int k = 0; k < 8; ++k) out.v[k] = from_f32<T>(acc[k]);
-        *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) = out;
+        st_vec8_cs(dqkvg + pix * 448 + blk * 8, out);
     }
 }
 
@@ -645,14 +729,14 @@ __global__ void bifocal_unpack_gate_std_fwd_kernel(
         const int64_t off = ((wid * n_far + fh) * 1024 + ((ly << 5) | lx)) * 32 + sub;
         ov = *reinterpret_cast<const Vec8<T>*>(o_far + off);
     }
-    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
         out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
     }
-    *reinterpret_cast<Vec8<T>*>(gated_out + pix * 128 + c8 * 8) = out;
+    st_vec8_cs(gated_out + pix * 128 + c8 * 8, out);
 }
 
 template <typename T>
@@ -703,14 +787,14 @@ __global__ void bifocal_unpack_gate_w32compact_fwd_kernel(
         const int64_t off = ((wid * n_far + fh) * q_len + qi) * 32 + sub;
         ov = *reinterpret_cast<const Vec8<T>*>(src + off);
     }
-    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
         out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
     }
-    *reinterpret_cast<Vec8<T>*>(gated_out + pix * 128 + c8 * 8) = out;
+    st_vec8_cs(gated_out + pix * 128 + c8 * 8, out);
 }
 
 // Backward: compute dgate + (for compact) do_c/do_e/do_i, plus padded do_window writer (zero memset!)
@@ -759,8 +843,8 @@ __global__ void unpack_gate_bwd_dgate_std_kernel(
         ov = *reinterpret_cast<const Vec8<T>*>(o_far + off);
     }
 
-    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + pix * 128 + c8 * 8);
-    const Vec8<T> dqv = *reinterpret_cast<const Vec8<T>*>(dgated + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
+    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * 128 + c8 * 8);
     Vec8<T> dg_out, do_out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -770,11 +854,11 @@ __global__ void unpack_gate_bwd_dgate_std_kernel(
         float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
         dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
     }
-    *reinterpret_cast<Vec8<T>*>(dgate + pix * 128 + c8 * 8) = dg_out;
+    st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
     if (gh < n_near && do_near != nullptr) {
-        *reinterpret_cast<Vec8<T>*>(do_near + off) = do_out;
+        st_vec8_cs(do_near + off, do_out);
     } else if (gh >= n_near && do_far != nullptr) {
-        *reinterpret_cast<Vec8<T>*>(do_far + off) = do_out;
+        st_vec8_cs(do_far + off, do_out);
     }
 }
 
@@ -856,8 +940,8 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
 
     const int gh = c8 >> 2;
     const int sub = (c8 & 3) * 8;
-    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + pix * 128 + c8 * 8);
-    const Vec8<T> dqv = *reinterpret_cast<const Vec8<T>*>(dgated + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
+    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * 128 + c8 * 8);
 
     if (gh < n_near) {
         const int py = y + pt_n, px = x + pl_n;
@@ -865,7 +949,7 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
         const int wx = px >> 3, lx = px & 7;
         const int64_t wid = (static_cast<int64_t>(b) * nh_n + wy) * nw_n + wx;
         const int64_t off = ((wid * n_near + gh) * 64 + ((ly << 3) | lx)) * 32 + sub;
-        const Vec8<T> ov = *reinterpret_cast<const Vec8<T>*>(o_near + off);
+        const Vec8<T> ov = ld_vec8_cs(o_near + off);
         Vec8<T> dg_out, do_out;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -875,9 +959,9 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
             float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
             dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
         }
-        *reinterpret_cast<Vec8<T>*>(dgate + pix * 128 + c8 * 8) = dg_out;
+        st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
         if (do_near != nullptr) {
-            *reinterpret_cast<Vec8<T>*>(do_near + off) = do_out;
+            st_vec8_cs(do_near + off, do_out);
         }
     } else {
         const int fh = gh - n_near;
@@ -893,7 +977,7 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
         const int q_len = (bucket == 0) ? 256 : ((bucket == 1) ? 512 : 1024);
         const int64_t wid = static_cast<int64_t>(b) * n_u + win_u;
         const int64_t off = ((wid * n_far + fh) * q_len + qi) * 32 + sub;
-        const Vec8<T> ov = *reinterpret_cast<const Vec8<T>*>(o_src + off);
+        const Vec8<T> ov = ld_vec8_cs(o_src + off);
         Vec8<T> dg_out, do_out;
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -903,8 +987,8 @@ __global__ void unpack_gate_bwd_w32compact_kernel(
             float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
             dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
         }
-        *reinterpret_cast<Vec8<T>*>(dgate + pix * 128 + c8 * 8) = dg_out;
-        *reinterpret_cast<Vec8<T>*>(do_dst + off) = do_out;
+        st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
+        st_vec8_cs(do_dst + off, do_out);
     }
 }
 
@@ -1300,6 +1384,251 @@ __global__ void iet_scores_to_masses_kernel(
 }
 
 // ===========================================================================
+// 5b. Fused Tensor Core Q @ K^T -> IET Seed Tile Masses (ZERO 134MB score DRAM!)
+// ===========================================================================
+template <typename T>
+__device__ __forceinline__ void mma_m16n8k16_f32(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1);
+
+template <>
+__device__ __forceinline__ void mma_m16n8k16_f32<__nv_bfloat16>(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+template <>
+__device__ __forceinline__ void mma_m16n8k16_f32<__half>(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+template <typename T>
+__global__ void iet_qk_to_masses_kernel(
+    const T* __restrict__ q_iet,  // [M, 256, 32]
+    const T* __restrict__ k_iet,  // [M, 1024, 32]
+    float* __restrict__ masses,   // [M, 4] FP32
+    int M,
+    float scale) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;       // 0..255 (8 warps)
+    const int warp = tid >> 5;         // 0..7
+    const int lane = tid & 31;         // 0..31
+
+    __shared__ __align__(16) T sm_k[64][40];  // 5,120 B (16B aligned rows)
+    __shared__ float sm_out[8][4];
+
+    const T* q_m = q_iet + static_cast<int64_t>(m) * (256 * 32);
+    const T* k_m = k_iet + static_cast<int64_t>(m) * (1024 * 32);
+
+    const int load_kr = tid >> 2;      // 0..63
+    const int load_c8 = tid & 3;       // 0..3
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int gid = lane >> 2;         // 0..7
+    const int t4 = lane & 3;           // 0..3
+    // Each warp owns 32 query rows: 2 passes x 16 rows (r0..r3 per lane)
+    const int r_base = warp * 32;
+    const T* qp0 = q_m + (r_base + gid) * 32;
+    const T* qp1 = q_m + (r_base + gid + 8) * 32;
+    const T* qp2 = q_m + (r_base + 16 + gid) * 32;
+    const T* qp3 = q_m + (r_base + 16 + gid + 8) * 32;
+
+    const uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(qp0 + t4 * 2);
+    const uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(qp1 + t4 * 2);
+    const uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(qp0 + 8 + t4 * 2);
+    const uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(qp1 + 8 + t4 * 2);
+    const uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(qp0 + 16 + t4 * 2);
+    const uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(qp1 + 16 + t4 * 2);
+    const uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(qp0 + 24 + t4 * 2);
+    const uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(qp1 + 24 + t4 * 2);
+
+    const uint32_t b0_lo_q = *reinterpret_cast<const uint32_t*>(qp2 + t4 * 2);
+    const uint32_t b1_lo_q = *reinterpret_cast<const uint32_t*>(qp3 + t4 * 2);
+    const uint32_t b2_lo_q = *reinterpret_cast<const uint32_t*>(qp2 + 8 + t4 * 2);
+    const uint32_t b3_lo_q = *reinterpret_cast<const uint32_t*>(qp3 + 8 + t4 * 2);
+    const uint32_t b0_hi_q = *reinterpret_cast<const uint32_t*>(qp2 + 16 + t4 * 2);
+    const uint32_t b1_hi_q = *reinterpret_cast<const uint32_t*>(qp3 + 16 + t4 * 2);
+    const uint32_t b2_hi_q = *reinterpret_cast<const uint32_t*>(qp2 + 24 + t4 * 2);
+    const uint32_t b3_hi_q = *reinterpret_cast<const uint32_t*>(qp3 + 24 + t4 * 2);
+
+    float lse[4][4];
+    #pragma unroll
+    for (int slot = 0; slot < 4; ++slot) {
+        float m0 = -1e30f, s0 = 0.0f;
+        float m1 = -1e30f, s1 = 0.0f;
+        float m2 = -1e30f, s2 = 0.0f;
+        float m3 = -1e30f, s3 = 0.0f;
+
+        for (int ch = 0; ch < 4; ++ch) {
+            const int k_off = (slot * 256 + ch * 64 + load_kr) * 32 + load_c8 * 8;
+            *reinterpret_cast<Vec8<T>*>(&sm_k[load_kr][load_c8 * 8]) = ld_vec8_cs(k_m + k_off);
+            __syncthreads();
+
+            #pragma unroll
+            for (int kb = 0; kb < 8; ++kb) {
+                const T* kp = &sm_k[kb * 8 + gid][0];
+                const uint32_t kb0_lo = *reinterpret_cast<const uint32_t*>(kp + t4 * 2);
+                const uint32_t kb1_lo = *reinterpret_cast<const uint32_t*>(kp + 8 + t4 * 2);
+                const uint32_t kb0_hi = *reinterpret_cast<const uint32_t*>(kp + 16 + t4 * 2);
+                const uint32_t kb1_hi = *reinterpret_cast<const uint32_t*>(kp + 24 + t4 * 2);
+
+                // Pass 0: rows r0, r1
+                float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+                mma_m16n8k16_f32<T>(c0, c1, c2, c3, a0_lo, a1_lo, a2_lo, a3_lo, kb0_lo, kb1_lo);
+                mma_m16n8k16_f32<T>(c0, c1, c2, c3, a0_hi, a1_hi, a2_hi, a3_hi, kb0_hi, kb1_hi);
+                c0 *= scale; c1 *= scale; c2 *= scale; c3 *= scale;
+
+                float bm0 = fmaxf(c0, c1);
+                bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, 1));
+                bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, 2));
+                float nm0 = fmaxf(m0, bm0);
+                float eo0 = (m0 > -1e20f) ? expf(m0 - nm0) : 0.0f;
+                float p0 = expf(c0 - nm0) + expf(c1 - nm0);
+                p0 += __shfl_xor_sync(0xffffffffu, p0, 1);
+                p0 += __shfl_xor_sync(0xffffffffu, p0, 2);
+                s0 = s0 * eo0 + p0; m0 = nm0;
+
+                float bm1 = fmaxf(c2, c3);
+                bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffu, bm1, 1));
+                bm1 = fmaxf(bm1, __shfl_xor_sync(0xffffffffu, bm1, 2));
+                float nm1 = fmaxf(m1, bm1);
+                float eo1 = (m1 > -1e20f) ? expf(m1 - nm1) : 0.0f;
+                float p1 = expf(c2 - nm1) + expf(c3 - nm1);
+                p1 += __shfl_xor_sync(0xffffffffu, p1, 1);
+                p1 += __shfl_xor_sync(0xffffffffu, p1, 2);
+                s1 = s1 * eo1 + p1; m1 = nm1;
+
+                // Pass 1: rows r2, r3
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                mma_m16n8k16_f32<T>(d0, d1, d2, d3, b0_lo_q, b1_lo_q, b2_lo_q, b3_lo_q, kb0_lo, kb1_lo);
+                mma_m16n8k16_f32<T>(d0, d1, d2, d3, b0_hi_q, b1_hi_q, b2_hi_q, b3_hi_q, kb0_hi, kb1_hi);
+                d0 *= scale; d1 *= scale; d2 *= scale; d3 *= scale;
+
+                float bm2 = fmaxf(d0, d1);
+                bm2 = fmaxf(bm2, __shfl_xor_sync(0xffffffffu, bm2, 1));
+                bm2 = fmaxf(bm2, __shfl_xor_sync(0xffffffffu, bm2, 2));
+                float nm2 = fmaxf(m2, bm2);
+                float eo2 = (m2 > -1e20f) ? expf(m2 - nm2) : 0.0f;
+                float p2 = expf(d0 - nm2) + expf(d1 - nm2);
+                p2 += __shfl_xor_sync(0xffffffffu, p2, 1);
+                p2 += __shfl_xor_sync(0xffffffffu, p2, 2);
+                s2 = s2 * eo2 + p2; m2 = nm2;
+
+                float bm3 = fmaxf(d2, d3);
+                bm3 = fmaxf(bm3, __shfl_xor_sync(0xffffffffu, bm3, 1));
+                bm3 = fmaxf(bm3, __shfl_xor_sync(0xffffffffu, bm3, 2));
+                float nm3 = fmaxf(m3, bm3);
+                float eo3 = (m3 > -1e20f) ? expf(m3 - nm3) : 0.0f;
+                float p3 = expf(d2 - nm3) + expf(d3 - nm3);
+                p3 += __shfl_xor_sync(0xffffffffu, p3, 1);
+                p3 += __shfl_xor_sync(0xffffffffu, p3, 2);
+                s3 = s3 * eo3 + p3; m3 = nm3;
+            }
+            __syncthreads();
+        }
+        lse[0][slot] = m0 + logf(s0);
+        lse[1][slot] = m1 + logf(s1);
+        lse[2][slot] = m2 + logf(s2);
+        lse[3][slot] = m3 + logf(s3);
+    }
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (t4 == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float l0 = lse[r][0], l1 = lse[r][1], l2 = lse[r][2], l3 = lse[r][3];
+            const float m4 = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
+            const float e0 = expf(l0 - m4), e1 = expf(l1 - m4), e2 = expf(l2 - m4), e3 = expf(l3 - m4);
+            const float inv = 1.0f / (e0 + e1 + e2 + e3);
+            acc[0] += e0 * inv; acc[1] += e1 * inv; acc[2] += e2 * inv; acc[3] += e3 * inv;
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float ws = warp_sum(acc[s]);
+        if (lane == 0) sm_out[warp][s] = ws;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += sm_out[w][tid];
+        masses[m * 4 + tid] = tot * (1.0f / 256.0f);
+    }
+#else
+    // Portable SM75 fallback: 1 warp = 32 query rows, 32 lanes compute 2 keys each per 64-key chunk
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int r = warp * 32; r < warp * 32 + 32; ++r) {
+        const T* qp = q_m + r * 32;
+        float lse_s[4];
+        for (int slot = 0; slot < 4; ++slot) {
+            float ms = -1e30f, ss = 0.0f;
+            for (int ch = 0; ch < 4; ++ch) {
+                const int k_off = (slot * 256 + ch * 64 + load_kr) * 32 + load_c8 * 8;
+                *reinterpret_cast<Vec8<T>*>(&sm_k[load_kr][load_c8 * 8]) =
+                    *reinterpret_cast<const Vec8<T>*>(k_m + k_off);
+                __syncthreads();
+                float dot0 = 0.0f, dot1 = 0.0f;
+                const T* kp0 = &sm_k[lane * 2][0];
+                const T* kp1 = &sm_k[lane * 2 + 1][0];
+                #pragma unroll
+                for (int d = 0; d < 32; ++d) {
+                    float qv = to_f32(qp[d]);
+                    dot0 = fmaf(qv, to_f32(kp0[d]), dot0);
+                    dot1 = fmaf(qv, to_f32(kp1[d]), dot1);
+                }
+                dot0 *= scale; dot1 *= scale;
+                float bm = warp_max(fmaxf(dot0, dot1));
+                float nm = fmaxf(ms, bm);
+                float eo = (ms > -1e20f) ? expf(ms - nm) : 0.0f;
+                float ps = warp_sum(expf(dot0 - nm) + expf(dot1 - nm));
+                ss = ss * eo + ps; ms = nm;
+                __syncthreads();
+            }
+            lse_s[slot] = ms + logf(ss);
+        }
+        if (lane == 0) {
+            const float m4 = fmaxf(fmaxf(lse_s[0], lse_s[1]), fmaxf(lse_s[2], lse_s[3]));
+            const float e0 = expf(lse_s[0] - m4), e1 = expf(lse_s[1] - m4);
+            const float e2 = expf(lse_s[2] - m4), e3 = expf(lse_s[3] - m4);
+            const float inv = 1.0f / (e0 + e1 + e2 + e3);
+            acc[0] += e0 * inv; acc[1] += e1 * inv; acc[2] += e2 * inv; acc[3] += e3 * inv;
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) sm_out[warp][s] = acc[s];
+    }
+    __syncthreads();
+    if (tid < 4) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += sm_out[w][tid];
+        masses[m * 4 + tid] = tot * (1.0f / 256.0f);
+    }
+#endif
+}
+
+// ===========================================================================
 // 6. Fused Stationary 2D Fourier Factors (Rect W8/W32 -> eliminates ~1,500 Eager ops!)
 // ===========================================================================
 __global__ void fourier_factors_rect_fwd_kernel(
@@ -1435,8 +1764,7 @@ __global__ void iet_pack_rot_bwd_dqkvg_kernel(
 
     if (blk >= 40) {
         const int c8 = blk - 40;
-        *reinterpret_cast<Vec8<T>*>(dqkvg + pix * 448 + blk * 8) =
-            *reinterpret_cast<const Vec8<T>*>(dgate + pix * 128 + c8 * 8);
+        st_vec8_cs(dqkvg + pix * 448 + blk * 8, ld_vec8_cs(dgate + pix * 128 + c8 * 8));
         return;
     }
 
@@ -1866,14 +2194,14 @@ __global__ void iet_unpack_gate_fwd_kernel(
         const int64_t off = (((static_cast<int64_t>(b) * n_far + fh) * nt + tq) * 256 + ((ly << 4) | lx)) * 32 + sub;
         ov = *reinterpret_cast<const Vec8<T>*>(o_iet + off);
     }
-    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
     Vec8<T> out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         float sig = to_f32(from_f32<T>(sigmoid_f32(to_f32(gv.v[k]))));
         out.v[k] = from_f32<T>(to_f32(ov.v[k]) * sig);
     }
-    *reinterpret_cast<Vec8<T>*>(gated_out + pix * 128 + c8 * 8) = out;
+    st_vec8_cs(gated_out + pix * 128 + c8 * 8, out);
 }
 
 template <typename T>
@@ -1920,8 +2248,8 @@ __global__ void iet_unpack_gate_bwd_dgate_kernel(
         off = (((static_cast<int64_t>(b) * n_far + fh) * nt + tq) * 256 + ((ly << 4) | lx)) * 32 + sub;
         ov = *reinterpret_cast<const Vec8<T>*>(o_iet + off);
     }
-    const Vec8<T> gv = *reinterpret_cast<const Vec8<T>*>(gate + pix * 128 + c8 * 8);
-    const Vec8<T> dqv = *reinterpret_cast<const Vec8<T>*>(dgated + pix * 128 + c8 * 8);
+    const Vec8<T> gv = ld_vec8_cs(gate + pix * 128 + c8 * 8);
+    const Vec8<T> dqv = ld_vec8_cs(dgated + pix * 128 + c8 * 8);
     Vec8<T> dg_out, do_out;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -1931,11 +2259,11 @@ __global__ void iet_unpack_gate_bwd_dgate_kernel(
         float dsig = to_f32(from_f32<T>(dqf * to_f32(ov.v[k])));
         dg_out.v[k] = from_f32<T>(dsig * sig * (1.0f - sig));
     }
-    *reinterpret_cast<Vec8<T>*>(dgate + pix * 128 + c8 * 8) = dg_out;
+    st_vec8_cs(dgate + pix * 128 + c8 * 8, dg_out);
     if (gh < n_near && do_near != nullptr) {
-        *reinterpret_cast<Vec8<T>*>(do_near + off) = do_out;
+        st_vec8_cs(do_near + off, do_out);
     } else if (gh >= n_near && do_iet != nullptr) {
-        *reinterpret_cast<Vec8<T>*>(do_iet + off) = do_out;
+        st_vec8_cs(do_iet + off, do_out);
     }
 }
 
@@ -1995,6 +2323,24 @@ static inline void launch_bifocal_pack_std_fwd_impl(
     int pt_n, int pb_n, int pl_n, int pr_n, int nh_n, int nw_n,
     int pt_f, int pb_f, int pl_f, int pr_f, int nh_f, int nw_f,
     cudaStream_t stream) {
+    if (n_far > 0 && pt_n == 0 && pb_n == 0 && pl_n == 0 && pr_n == 0 &&
+        pt_f == 0 && pb_f == 0 && pl_f == 0 && pr_f == 0) {
+        int64_t npix = static_cast<int64_t>(B) * H * W;
+        int64_t n = npix * 64;
+        bifocal_pack_std_unpadded_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const T*>(qkvg.data_ptr<PtrT>()),
+            pq_n.data_ptr<float>(), pk_n.data_ptr<float>(),
+            pq_f.data_ptr<float>(), pk_f.data_ptr<float>(),
+            reinterpret_cast<T*>(q_n.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(k_n.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(v_n.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(q_f.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(k_f.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(v_f.data_ptr<PtrT>()),
+            reinterpret_cast<T*>(gate_out.data_ptr<PtrT>()),
+            B, H, W, n_near, n_far, nh_n, nw_n, nh_f, nw_f);
+        return;
+    }
     {
         int64_t n = static_cast<int64_t>(B) * nh_n * nw_n * n_near * 64 * 4;
         pack_window_qkv_fwd_kernel<T><<<(n + 255) / 256, 256, 0, stream>>>(
@@ -2842,6 +3188,36 @@ torch::Tensor iet_scores_to_masses(const torch::Tensor& scores) {
     return masses;
 }
 
+torch::Tensor iet_qk_to_masses(
+    const torch::Tensor& q_iet,
+    const torch::Tensor& k_iet,
+    double scale) {
+    const c10::cuda::CUDAGuard device_guard(q_iet.device());
+    auto q_c = q_iet.contiguous();
+    auto k_c = k_iet.contiguous();
+    TORCH_CHECK(q_c.dim() == 3 && q_c.size(1) == 256 && q_c.size(2) == 32,
+                "iet_qk_to_masses requires q_iet [M, 256, 32]");
+    TORCH_CHECK(k_c.dim() == 3 && k_c.size(0) == q_c.size(0) && k_c.size(1) == 1024 && k_c.size(2) == 32,
+                "iet_qk_to_masses requires k_iet [M, 1024, 32]");
+    int M = static_cast<int>(q_c.size(0));
+    auto masses = torch::empty({M, 4}, q_c.options().dtype(torch::kFloat32));
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (q_c.scalar_type() == torch::kBFloat16) {
+        iet_qk_to_masses_kernel<__nv_bfloat16><<<M, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(q_c.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(k_c.data_ptr<at::BFloat16>()),
+            masses.data_ptr<float>(), M, static_cast<float>(scale));
+    } else if (q_c.scalar_type() == torch::kHalf) {
+        iet_qk_to_masses_kernel<__half><<<M, 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(q_c.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(k_c.data_ptr<at::Half>()),
+            masses.data_ptr<float>(), M, static_cast<float>(scale));
+    } else {
+        TORCH_CHECK(false, "iet_qk_to_masses supports bf16/fp16");
+    }
+    return masses;
+}
+
 std::tuple<torch::Tensor, torch::Tensor> fourier_factors_rect_fwd(
     const torch::Tensor& coords,
     const torch::Tensor& freq,
@@ -2896,6 +3272,424 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fourier_factors_rect_bwd
         dfreq.data_ptr<float>(), da_raw.data_ptr<float>(), db_raw.data_ptr<float>(),
         L, static_cast<float>(amp_gain), sc, static_cast<float>(amp_bound));
     return {dfreq, da_raw, db_raw};
+}
+
+// ===========================================================================
+// 7. Custom FlashAttention-Style Tensor Core W8 (64x64, D=32) Fwd & Bwd
+//    Zero atomics, zero convert_dq, zero register spills (SM80..SM120).
+// ===========================================================================
+template <typename T>
+__device__ __forceinline__ uint32_t w8_pack2_f32(float a, float b);
+
+template <>
+__device__ __forceinline__ uint32_t w8_pack2_f32<__nv_bfloat16>(float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+#else
+    Vec2<__nv_bfloat16> v;
+    v.v[0] = from_f32<__nv_bfloat16>(a);
+    v.v[1] = from_f32<__nv_bfloat16>(b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+#endif
+}
+
+template <>
+__device__ __forceinline__ uint32_t w8_pack2_f32<__half>(float a, float b) {
+    __half2 v = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <typename T>
+__device__ __forceinline__ uint32_t w8_pack2_t(T a, T b) {
+    Vec2<T> v;
+    v.v[0] = a;
+    v.v[1] = b;
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+template <typename T>
+__global__ void w8_flash_fwd_kernel(
+    const T* __restrict__ Q,   // [N, 64, 32]
+    const T* __restrict__ K,   // [N, 64, 32]
+    const T* __restrict__ V,   // [N, 64, 32]
+    T* __restrict__ O,         // [N, 64, 32]
+    float* __restrict__ LSE,   // [N, 64]
+    int N,
+    float scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int w = blockIdx.x;
+    if (w >= N) return;
+    const int tid = threadIdx.x;    // 0..127 (4 warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;      // 0..7
+    const int t4 = lane & 3;        // 0..3
+
+    __shared__ __align__(16) T sm_k[64][40];
+    __shared__ __align__(16) T sm_vt[32][72];
+
+    const int64_t base = static_cast<int64_t>(w) * (64 * 32);
+    const T* qw = Q + base;
+    const T* kw = K + base;
+    const T* vw = V + base;
+    T* ow = O + base;
+
+    // Load K (2 Vec8/thread) and V^T (2 Vec8/thread)
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 128;
+        const int r = idx >> 2;
+        const int c8 = idx & 3;
+        *reinterpret_cast<Vec8<T>*>(&sm_k[r][c8 * 8]) = *reinterpret_cast<const Vec8<T>*>(kw + r * 32 + c8 * 8);
+        const Vec8<T> vv = *reinterpret_cast<const Vec8<T>*>(vw + r * 32 + c8 * 8);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sm_vt[c8 * 8 + j][r] = vv.v[j];
+    }
+    __syncthreads();
+
+    // Load Q[16, 32] into warp registers
+    const int r0 = warp * 16 + gid;
+    const T* qp0 = qw + r0 * 32;
+    const T* qp1 = qw + (r0 + 8) * 32;
+    const uint32_t a0_lo = *reinterpret_cast<const uint32_t*>(qp0 + t4 * 2);
+    const uint32_t a1_lo = *reinterpret_cast<const uint32_t*>(qp1 + t4 * 2);
+    const uint32_t a2_lo = *reinterpret_cast<const uint32_t*>(qp0 + 8 + t4 * 2);
+    const uint32_t a3_lo = *reinterpret_cast<const uint32_t*>(qp1 + 8 + t4 * 2);
+    const uint32_t a0_hi = *reinterpret_cast<const uint32_t*>(qp0 + 16 + t4 * 2);
+    const uint32_t a1_hi = *reinterpret_cast<const uint32_t*>(qp1 + 16 + t4 * 2);
+    const uint32_t a2_hi = *reinterpret_cast<const uint32_t*>(qp0 + 24 + t4 * 2);
+    const uint32_t a3_hi = *reinterpret_cast<const uint32_t*>(qp1 + 24 + t4 * 2);
+
+    float s[8][4];
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+        const T* kp = &sm_k[nb * 8 + gid][0];
+        const uint32_t b0_lo = *reinterpret_cast<const uint32_t*>(kp + t4 * 2);
+        const uint32_t b1_lo = *reinterpret_cast<const uint32_t*>(kp + 8 + t4 * 2);
+        const uint32_t b0_hi = *reinterpret_cast<const uint32_t*>(kp + 16 + t4 * 2);
+        const uint32_t b1_hi = *reinterpret_cast<const uint32_t*>(kp + 24 + t4 * 2);
+        s[nb][0] = s[nb][1] = s[nb][2] = s[nb][3] = 0.0f;
+        mma_m16n8k16_f32<T>(s[nb][0], s[nb][1], s[nb][2], s[nb][3], a0_lo, a1_lo, a2_lo, a3_lo, b0_lo, b1_lo);
+        mma_m16n8k16_f32<T>(s[nb][0], s[nb][1], s[nb][2], s[nb][3], a0_hi, a1_hi, a2_hi, a3_hi, b0_hi, b1_hi);
+        s[nb][0] *= scale; s[nb][1] *= scale; s[nb][2] *= scale; s[nb][3] *= scale;
+    }
+
+    float m0 = -1e30f, m1 = -1e30f;
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+        m0 = fmaxf(m0, fmaxf(s[nb][0], s[nb][1]));
+        m1 = fmaxf(m1, fmaxf(s[nb][2], s[nb][3]));
+    }
+    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
+    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
+    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+
+    float l0 = 0.0f, l1 = 0.0f;
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+        s[nb][0] = expf(s[nb][0] - m0); s[nb][1] = expf(s[nb][1] - m0);
+        s[nb][2] = expf(s[nb][2] - m1); s[nb][3] = expf(s[nb][3] - m1);
+        l0 += s[nb][0] + s[nb][1];
+        l1 += s[nb][2] + s[nb][3];
+    }
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1); l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1); l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    if (t4 == 0) {
+        LSE[static_cast<int64_t>(w) * 64 + r0] = m0 + logf(l0);
+        LSE[static_cast<int64_t>(w) * 64 + r0 + 8] = m1 + logf(l1);
+    }
+    const float inv0 = 1.0f / l0, inv1 = 1.0f / l1;
+
+    uint32_t pr[4][4];
+    #pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+        const int n0 = 2 * kb, n1 = 2 * kb + 1;
+        pr[kb][0] = w8_pack2_f32<T>(s[n0][0] * inv0, s[n0][1] * inv0);
+        pr[kb][1] = w8_pack2_f32<T>(s[n0][2] * inv1, s[n0][3] * inv1);
+        pr[kb][2] = w8_pack2_f32<T>(s[n1][0] * inv0, s[n1][1] * inv0);
+        pr[kb][3] = w8_pack2_f32<T>(s[n1][2] * inv1, s[n1][3] * inv1);
+    }
+
+    #pragma unroll
+    for (int db = 0; db < 4; ++db) {
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const T* vp = &sm_vt[db * 8 + gid][kb * 16];
+            const uint32_t vb0 = *reinterpret_cast<const uint32_t*>(vp + t4 * 2);
+            const uint32_t vb1 = *reinterpret_cast<const uint32_t*>(vp + 8 + t4 * 2);
+            mma_m16n8k16_f32<T>(o0, o1, o2, o3, pr[kb][0], pr[kb][1], pr[kb][2], pr[kb][3], vb0, vb1);
+        }
+        *reinterpret_cast<uint32_t*>(ow + r0 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(o0, o1);
+        *reinterpret_cast<uint32_t*>(ow + (r0 + 8) * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(o2, o3);
+    }
+#endif
+}
+
+template <typename T>
+__global__ void w8_flash_bwd_kernel(
+    const T* __restrict__ Q,
+    const T* __restrict__ K,
+    const T* __restrict__ V,
+    const T* __restrict__ O,
+    const T* __restrict__ dO,
+    const float* __restrict__ LSE,
+    T* __restrict__ dQ,
+    T* __restrict__ dK,
+    T* __restrict__ dV,
+    int N,
+    float scale) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int w = blockIdx.x;
+    if (w >= N) return;
+    const int tid = threadIdx.x;    // 0..127 (4 warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int t4 = lane & 3;
+
+    __shared__ __align__(16) T sm_q[64][40];
+    __shared__ __align__(16) T sm_k[64][40];
+    __shared__ __align__(16) T sm_v[64][40];
+    __shared__ __align__(16) T sm_do[64][40];
+    __shared__ __align__(16) T sm_pt[64][72];
+    __shared__ __align__(16) T sm_dst[64][72];
+    __shared__ float sm_D[64];
+    __shared__ float sm_lse[64];
+
+    const int64_t base = static_cast<int64_t>(w) * (64 * 32);
+    const T* qw = Q + base; const T* kw = K + base; const T* vw = V + base;
+    const T* ow = O + base; const T* dow = dO + base;
+    T* dqw = dQ + base; T* dkw = dK + base; T* dvw = dV + base;
+
+    if (tid < 64) sm_lse[tid] = LSE[static_cast<int64_t>(w) * 64 + tid];
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int idx = tid + it * 128;
+        const int r = idx >> 2;
+        const int c8 = idx & 3;
+        const int off = r * 32 + c8 * 8;
+        *reinterpret_cast<Vec8<T>*>(&sm_q[r][c8 * 8]) = *reinterpret_cast<const Vec8<T>*>(qw + off);
+        *reinterpret_cast<Vec8<T>*>(&sm_k[r][c8 * 8]) = *reinterpret_cast<const Vec8<T>*>(kw + off);
+        *reinterpret_cast<Vec8<T>*>(&sm_v[r][c8 * 8]) = *reinterpret_cast<const Vec8<T>*>(vw + off);
+        const Vec8<T> dov = *reinterpret_cast<const Vec8<T>*>(dow + off);
+        const Vec8<T> ov  = *reinterpret_cast<const Vec8<T>*>(ow + off);
+        *reinterpret_cast<Vec8<T>*>(&sm_do[r][c8 * 8]) = dov;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) dot += to_f32(dov.v[j]) * to_f32(ov.v[j]);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+        if (c8 == 0) sm_D[r] = dot;
+    }
+    __syncthreads();
+
+    // Phase 1: each warp owns 16 query rows -> compute P, dS, write sm_pt/sm_dst, and emit dQ = dS @ K!
+    const int r0 = warp * 16 + gid;
+    const int r1 = r0 + 8;
+    const float lse0 = sm_lse[r0], lse1 = sm_lse[r1];
+    const float D0 = sm_D[r0], D1 = sm_D[r1];
+
+    const T* qp0 = &sm_q[r0][0]; const T* qp1 = &sm_q[r1][0];
+    const uint32_t q0_lo = *reinterpret_cast<const uint32_t*>(qp0 + t4 * 2);
+    const uint32_t q1_lo = *reinterpret_cast<const uint32_t*>(qp1 + t4 * 2);
+    const uint32_t q2_lo = *reinterpret_cast<const uint32_t*>(qp0 + 8 + t4 * 2);
+    const uint32_t q3_lo = *reinterpret_cast<const uint32_t*>(qp1 + 8 + t4 * 2);
+    const uint32_t q0_hi = *reinterpret_cast<const uint32_t*>(qp0 + 16 + t4 * 2);
+    const uint32_t q1_hi = *reinterpret_cast<const uint32_t*>(qp1 + 16 + t4 * 2);
+    const uint32_t q2_hi = *reinterpret_cast<const uint32_t*>(qp0 + 24 + t4 * 2);
+    const uint32_t q3_hi = *reinterpret_cast<const uint32_t*>(qp1 + 24 + t4 * 2);
+
+    const T* dop0 = &sm_do[r0][0]; const T* dop1 = &sm_do[r1][0];
+    const uint32_t do0_lo = *reinterpret_cast<const uint32_t*>(dop0 + t4 * 2);
+    const uint32_t do1_lo = *reinterpret_cast<const uint32_t*>(dop1 + t4 * 2);
+    const uint32_t do2_lo = *reinterpret_cast<const uint32_t*>(dop0 + 8 + t4 * 2);
+    const uint32_t do3_lo = *reinterpret_cast<const uint32_t*>(dop1 + 8 + t4 * 2);
+    const uint32_t do0_hi = *reinterpret_cast<const uint32_t*>(dop0 + 16 + t4 * 2);
+    const uint32_t do1_hi = *reinterpret_cast<const uint32_t*>(dop1 + 16 + t4 * 2);
+    const uint32_t do2_hi = *reinterpret_cast<const uint32_t*>(dop0 + 24 + t4 * 2);
+    const uint32_t do3_hi = *reinterpret_cast<const uint32_t*>(dop1 + 24 + t4 * 2);
+
+    uint32_t dsr[4][4];
+    #pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+        #pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int nb = kb * 2 + sub;
+            const int kc = nb * 8 + t4 * 2;
+            const T* kp = &sm_k[nb * 8 + gid][0];
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            mma_m16n8k16_f32<T>(s0, s1, s2, s3, q0_lo, q1_lo, q2_lo, q3_lo,
+                                *reinterpret_cast<const uint32_t*>(kp + t4 * 2),
+                                *reinterpret_cast<const uint32_t*>(kp + 8 + t4 * 2));
+            mma_m16n8k16_f32<T>(s0, s1, s2, s3, q0_hi, q1_hi, q2_hi, q3_hi,
+                                *reinterpret_cast<const uint32_t*>(kp + 16 + t4 * 2),
+                                *reinterpret_cast<const uint32_t*>(kp + 24 + t4 * 2));
+            const float p0 = expf(s0 * scale - lse0), p1 = expf(s1 * scale - lse0);
+            const float p2 = expf(s2 * scale - lse1), p3 = expf(s3 * scale - lse1);
+            sm_pt[kc + 0][r0] = from_f32<T>(p0); sm_pt[kc + 1][r0] = from_f32<T>(p1);
+            sm_pt[kc + 0][r1] = from_f32<T>(p2); sm_pt[kc + 1][r1] = from_f32<T>(p3);
+
+            const T* vp = &sm_v[nb * 8 + gid][0];
+            float dp0 = 0.0f, dp1 = 0.0f, dp2 = 0.0f, dp3 = 0.0f;
+            mma_m16n8k16_f32<T>(dp0, dp1, dp2, dp3, do0_lo, do1_lo, do2_lo, do3_lo,
+                                *reinterpret_cast<const uint32_t*>(vp + t4 * 2),
+                                *reinterpret_cast<const uint32_t*>(vp + 8 + t4 * 2));
+            mma_m16n8k16_f32<T>(dp0, dp1, dp2, dp3, do0_hi, do1_hi, do2_hi, do3_hi,
+                                *reinterpret_cast<const uint32_t*>(vp + 16 + t4 * 2),
+                                *reinterpret_cast<const uint32_t*>(vp + 24 + t4 * 2));
+            const float ds0 = p0 * (dp0 - D0) * scale;
+            const float ds1 = p1 * (dp1 - D0) * scale;
+            const float ds2 = p2 * (dp2 - D1) * scale;
+            const float ds3 = p3 * (dp3 - D1) * scale;
+            const T tds0 = from_f32<T>(ds0), tds1 = from_f32<T>(ds1);
+            const T tds2 = from_f32<T>(ds2), tds3 = from_f32<T>(ds3);
+            sm_dst[kc + 0][r0] = tds0; sm_dst[kc + 1][r0] = tds1;
+            sm_dst[kc + 0][r1] = tds2; sm_dst[kc + 1][r1] = tds3;
+            if (sub == 0) {
+                dsr[kb][0] = w8_pack2_t(tds0, tds1);
+                dsr[kb][1] = w8_pack2_t(tds2, tds3);
+            } else {
+                dsr[kb][2] = w8_pack2_t(tds0, tds1);
+                dsr[kb][3] = w8_pack2_t(tds2, tds3);
+            }
+        }
+    }
+
+    // dQ = dS @ K (using dsr in regs + sm_k!)
+    #pragma unroll
+    for (int db = 0; db < 4; ++db) {
+        const int d = db * 8 + gid;
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        #pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            const int k0 = kb * 16 + t4 * 2;
+            const uint32_t kb0 = w8_pack2_t(sm_k[k0][d], sm_k[k0 + 1][d]);
+            const uint32_t kb1 = w8_pack2_t(sm_k[k0 + 8][d], sm_k[k0 + 9][d]);
+            mma_m16n8k16_f32<T>(g0, g1, g2, g3, dsr[kb][0], dsr[kb][1], dsr[kb][2], dsr[kb][3], kb0, kb1);
+        }
+        *reinterpret_cast<uint32_t*>(dqw + r0 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(g0, g1);
+        *reinterpret_cast<uint32_t*>(dqw + r1 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(g2, g3);
+    }
+    __syncthreads();
+
+    // Phase 2: each warp owns 16 K/V rows (r0, r1) -> emit dV = P^T @ dO and dK = dS^T @ Q!
+    #pragma unroll
+    for (int db = 0; db < 4; ++db) {
+        const int d = db * 8 + gid;
+        float dv0 = 0.0f, dv1 = 0.0f, dv2 = 0.0f, dv3 = 0.0f;
+        float dk0 = 0.0f, dk1 = 0.0f, dk2 = 0.0f, dk3 = 0.0f;
+        #pragma unroll
+        for (int qb = 0; qb < 4; ++qb) {
+            const int q0 = qb * 16 + t4 * 2;
+            const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&sm_pt[r0][q0]);
+            const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&sm_pt[r1][q0]);
+            const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&sm_pt[r0][q0 + 8]);
+            const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&sm_pt[r1][q0 + 8]);
+            const uint32_t dob0 = w8_pack2_t(sm_do[q0][d], sm_do[q0 + 1][d]);
+            const uint32_t dob1 = w8_pack2_t(sm_do[q0 + 8][d], sm_do[q0 + 9][d]);
+            mma_m16n8k16_f32<T>(dv0, dv1, dv2, dv3, pa0, pa1, pa2, pa3, dob0, dob1);
+
+            const uint32_t dsa0 = *reinterpret_cast<const uint32_t*>(&sm_dst[r0][q0]);
+            const uint32_t dsa1 = *reinterpret_cast<const uint32_t*>(&sm_dst[r1][q0]);
+            const uint32_t dsa2 = *reinterpret_cast<const uint32_t*>(&sm_dst[r0][q0 + 8]);
+            const uint32_t dsa3 = *reinterpret_cast<const uint32_t*>(&sm_dst[r1][q0 + 8]);
+            const uint32_t qb0 = w8_pack2_t(sm_q[q0][d], sm_q[q0 + 1][d]);
+            const uint32_t qb1 = w8_pack2_t(sm_q[q0 + 8][d], sm_q[q0 + 9][d]);
+            mma_m16n8k16_f32<T>(dk0, dk1, dk2, dk3, dsa0, dsa1, dsa2, dsa3, qb0, qb1);
+        }
+        *reinterpret_cast<uint32_t*>(dvw + r0 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(dv0, dv1);
+        *reinterpret_cast<uint32_t*>(dvw + r1 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(dv2, dv3);
+        *reinterpret_cast<uint32_t*>(dkw + r0 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(dk0, dk1);
+        *reinterpret_cast<uint32_t*>(dkw + r1 * 32 + db * 8 + t4 * 2) = w8_pack2_f32<T>(dk2, dk3);
+    }
+#endif
+}
+
+std::tuple<torch::Tensor, torch::Tensor> w8_flash_fwd(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    double scale) {
+    const c10::cuda::CUDAGuard device_guard(q.device());
+    auto* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop && prop->major >= 8, "w8_flash_fwd requires SM80+");
+    auto qc = q.contiguous(), kc = k.contiguous(), vc = v.contiguous();
+    TORCH_CHECK(qc.dim() == 3 && qc.size(1) == 64 && qc.size(2) == 32, "w8_flash_fwd requires [N, 64, 32]");
+    int N = static_cast<int>(qc.size(0));
+    auto o = torch::empty_like(qc);
+    auto lse = torch::empty({N, 64}, qc.options().dtype(torch::kFloat32));
+    if (N == 0) return {o, lse};
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (qc.scalar_type() == torch::kBFloat16) {
+        w8_flash_fwd_kernel<__nv_bfloat16><<<N, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(kc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(vc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(o.data_ptr<at::BFloat16>()),
+            lse.data_ptr<float>(), N, static_cast<float>(scale));
+    } else if (qc.scalar_type() == torch::kHalf) {
+        w8_flash_fwd_kernel<__half><<<N, 128, 0, stream>>>(
+            reinterpret_cast<const __half*>(qc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(kc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(vc.data_ptr<at::Half>()),
+            reinterpret_cast<__half*>(o.data_ptr<at::Half>()),
+            lse.data_ptr<float>(), N, static_cast<float>(scale));
+    } else {
+        TORCH_CHECK(false, "w8_flash_fwd supports bf16/fp16");
+    }
+    return {o, lse};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> w8_flash_bwd(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& o,
+    const torch::Tensor& do_t,
+    const torch::Tensor& lse,
+    double scale) {
+    const c10::cuda::CUDAGuard device_guard(q.device());
+    auto* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop && prop->major >= 8, "w8_flash_bwd requires SM80+");
+    auto qc = q.contiguous(), kc = k.contiguous(), vc = v.contiguous();
+    auto oc = o.contiguous(), doc = do_t.contiguous(), lsec = lse.contiguous();
+    int N = static_cast<int>(qc.size(0));
+    auto dq = torch::empty_like(qc);
+    auto dk = torch::empty_like(kc);
+    auto dv = torch::empty_like(vc);
+    if (N == 0) return {dq, dk, dv};
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (qc.scalar_type() == torch::kBFloat16) {
+        w8_flash_bwd_kernel<__nv_bfloat16><<<N, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(kc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(vc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(oc.data_ptr<at::BFloat16>()),
+            reinterpret_cast<const __nv_bfloat16*>(doc.data_ptr<at::BFloat16>()),
+            lsec.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16*>(dq.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(dk.data_ptr<at::BFloat16>()),
+            reinterpret_cast<__nv_bfloat16*>(dv.data_ptr<at::BFloat16>()),
+            N, static_cast<float>(scale));
+    } else if (qc.scalar_type() == torch::kHalf) {
+        w8_flash_bwd_kernel<__half><<<N, 128, 0, stream>>>(
+            reinterpret_cast<const __half*>(qc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(kc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(vc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(oc.data_ptr<at::Half>()),
+            reinterpret_cast<const __half*>(doc.data_ptr<at::Half>()),
+            lsec.data_ptr<float>(),
+            reinterpret_cast<__half*>(dq.data_ptr<at::Half>()),
+            reinterpret_cast<__half*>(dk.data_ptr<at::Half>()),
+            reinterpret_cast<__half*>(dv.data_ptr<at::Half>()),
+            N, static_cast<float>(scale));
+    } else {
+        TORCH_CHECK(false, "w8_flash_bwd supports bf16/fp16");
+    }
+    return {dq, dk, dv};
 }
 
 }  // namespace fr_train

@@ -91,15 +91,27 @@ def ensure_loaded(*, allow_jit: bool = True) -> bool:
         from torch.utils.cpp_extension import load
 
         is_win = sys.platform == "win32"
-        extra_cflags = ["/O2"] if is_win else ["-O3"]
+        extra_cflags = ["/O2", "/Zc:preprocessor"] if is_win else ["-O3"]
         extra_cuda_cflags = ["-O3", "--use_fast_math", "-lineinfo", "--threads", "0"]
         if is_win:
-            extra_cuda_cflags.extend(["-Xcompiler", "/O2"])
+            extra_cuda_cflags.extend(["-Xcompiler", "/O2,/Zc:preprocessor"])
+        extra_include_paths: list[str] = []
+        extra_ldflags: list[str] = ["cublasLt.lib"] if is_win else []
+        try:
+            nvidia_root = Path(torch.__file__).resolve().parent.parent / "nvidia"
+            if nvidia_root.is_dir():
+                for inc in sorted(nvidia_root.glob("*/include")):
+                    if inc.is_dir():
+                        extra_include_paths.append(str(inc))
+        except Exception:
+            pass
         _C = load(
             name="flashrelay_train_ext",
             sources=[str(s) for s in sources],
             extra_cflags=extra_cflags,
             extra_cuda_cflags=extra_cuda_cflags,
+            extra_ldflags=extra_ldflags or None,
+            extra_include_paths=extra_include_paths or None,
             verbose=False,
         )
         return True
@@ -405,8 +417,81 @@ def _qkvg_wn_backward(ctx: Any, dw_eff: Tensor | None) -> tuple[Any, ...]:
 qkvg_wn.register_autograd(_qkvg_wn_backward, setup_context=_qkvg_wn_setup)
 
 
+@torch.library.custom_op("flashrelay_train::bias_sum_bwd", mutates_args=())
 def bias_sum_bwd(dy: Tensor) -> Tensor:
     return _require_ext().bias_sum_bwd(dy)
+
+
+@bias_sum_bwd.register_fake
+def _(dy: Tensor) -> Tensor:
+    return torch.empty((dy.shape[-1],), device=dy.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("flashrelay_train::linear_bwd_dw_db", mutates_args=())
+def linear_bwd_dw_db(dy: Tensor, x: Tensor) -> tuple[Tensor, Tensor]:
+    return _require_ext().linear_bwd_dw_db(dy, x)
+
+
+@linear_bwd_dw_db.register_fake
+def _(dy: Tensor, x: Tensor) -> tuple[Tensor, Tensor]:
+    return (
+        torch.empty((dy.shape[1], x.shape[1]), device=dy.device, dtype=dy.dtype),
+        torch.empty((dy.shape[1],), device=dy.device, dtype=dy.dtype),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5b. Custom FlashAttention-Style Tensor Core W8 (64x64, D=32) SDPA
+# ---------------------------------------------------------------------------
+@torch.library.custom_op("flashrelay_train::w8_flash_fwd", mutates_args=())
+def _w8_flash_fwd(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor]:
+    return _require_ext().w8_flash_fwd(q, k, v, scale)
+
+
+@_w8_flash_fwd.register_fake
+def _(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor]:
+    del k, v, scale
+    return (
+        torch.empty_like(q),
+        torch.empty((q.shape[0], 64), device=q.device, dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("flashrelay_train::w8_flash_bwd", mutates_args=())
+def _w8_flash_bwd(
+    q: Tensor, k: Tensor, v: Tensor, o: Tensor, do_t: Tensor, lse: Tensor, scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _require_ext().w8_flash_bwd(q, k, v, o, do_t, lse, scale)
+
+
+@_w8_flash_bwd.register_fake
+def _(
+    q: Tensor, k: Tensor, v: Tensor, o: Tensor, do_t: Tensor, lse: Tensor, scale: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    del o, do_t, lse, scale
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+
+def _w8_flash_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    q, k, v, scale = inputs
+    o, lse = output
+    ctx.save_for_backward(q, k, v, o, lse)
+    ctx.scale = scale
+
+
+def _w8_flash_backward(ctx: Any, do_t: Tensor | None, _dlse: Any) -> tuple[Any, ...]:
+    q, k, v, o, lse = ctx.saved_tensors
+    if do_t is None:
+        return None, None, None, None
+    dq, dk, dv = _w8_flash_bwd(q, k, v, o, do_t, lse, ctx.scale)
+    return dq, dk, dv, None
+
+
+_w8_flash_fwd.register_autograd(_w8_flash_backward, setup_context=_w8_flash_setup)
+
+
+def w8_flash_attn(q: Tensor, k: Tensor, v: Tensor, scale: float) -> Tensor:
+    return _w8_flash_fwd(q, k, v, scale)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -944,6 +1029,59 @@ def iet_scores_to_masses(scores: Tensor) -> Tensor:
 @iet_scores_to_masses.register_fake
 def _(scores: Tensor) -> Tensor:
     return torch.empty((scores.shape[0], 4), device=scores.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("flashrelay_train::iet_qk_to_masses", mutates_args=())
+def iet_qk_to_masses(q_iet: Tensor, k_iet: Tensor, scale: float) -> Tensor:
+    return _require_ext().iet_qk_to_masses(q_iet, k_iet, scale)
+
+
+@iet_qk_to_masses.register_fake
+def _(q_iet: Tensor, k_iet: Tensor, scale: float) -> Tensor:
+    return torch.empty((q_iet.shape[0], 4), device=q_iet.device, dtype=torch.float32)
+
+
+@torch.library.custom_op("flashrelay_train::signed_permute128_fwd", mutates_args=())
+def _signed_permute128_fwd(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    del inv_perm_idx
+    return _require_ext().signed_permute128_fwd(x, perm_idx, perm_sgn)
+
+
+@_signed_permute128_fwd.register_fake
+def _(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    del perm_idx, inv_perm_idx, perm_sgn
+    return torch.empty_like(x)
+
+
+@torch.library.custom_op("flashrelay_train::signed_permute128_bwd", mutates_args=())
+def _signed_permute128_bwd(dy: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    return _require_ext().signed_permute128_bwd(dy, inv_perm_idx, perm_sgn)
+
+
+@_signed_permute128_bwd.register_fake
+def _(dy: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    del inv_perm_idx, perm_sgn
+    return torch.empty_like(dy)
+
+
+def _signed_perm_setup(ctx: Any, inputs: Any, output: Any) -> None:
+    _x, _perm_idx, inv_perm_idx, perm_sgn = inputs
+    del output
+    ctx.save_for_backward(inv_perm_idx, perm_sgn)
+
+
+def _signed_perm_backward(ctx: Any, dy: Tensor | None) -> tuple[Any, ...]:
+    inv_perm_idx, perm_sgn = ctx.saved_tensors
+    if dy is None:
+        return None, None, None, None
+    return _signed_permute128_bwd(dy, inv_perm_idx, perm_sgn), None, None, None
+
+
+_signed_permute128_fwd.register_autograd(_signed_perm_backward, setup_context=_signed_perm_setup)
+
+
+def signed_permute128(x: Tensor, perm_idx: Tensor, inv_perm_idx: Tensor, perm_sgn: Tensor) -> Tensor:
+    return _signed_permute128_fwd(x, perm_idx, inv_perm_idx, perm_sgn)
 
 
 @torch.library.custom_op("flashrelay_train::fourier_factors_rect_fwd", mutates_args=())

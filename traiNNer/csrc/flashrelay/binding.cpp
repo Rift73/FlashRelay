@@ -35,6 +35,19 @@ torch::Tensor qkvg_wn_fwd(
 std::tuple<torch::Tensor, torch::Tensor> qkvg_wn_bwd(
     const torch::Tensor& dw_eff, const torch::Tensor& w_raw, const torch::Tensor& wn_gain, double wn_scale);
 torch::Tensor bias_sum_bwd(const torch::Tensor& dy);
+std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
+    const torch::Tensor& dy, const torch::Tensor& x);
+torch::Tensor signed_permute128_fwd(
+    const torch::Tensor& x, const torch::Tensor& perm_idx, const torch::Tensor& perm_sgn);
+torch::Tensor signed_permute128_bwd(
+    const torch::Tensor& dy, const torch::Tensor& inv_perm_idx, const torch::Tensor& perm_sgn);
+torch::Tensor iet_qk_to_masses(
+    const torch::Tensor& q_iet, const torch::Tensor& k_iet, double scale);
+std::tuple<torch::Tensor, torch::Tensor> w8_flash_fwd(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, double scale);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> w8_flash_bwd(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& o, const torch::Tensor& do_t, const torch::Tensor& lse, double scale);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 bifocal_pack_std_fwd(
@@ -127,6 +140,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qkvg_wn_fwd", &fr_train::qkvg_wn_fwd);
     m.def("qkvg_wn_bwd", &fr_train::qkvg_wn_bwd);
     m.def("bias_sum_bwd", &fr_train::bias_sum_bwd);
+    m.def("linear_bwd_dw_db", &fr_train::linear_bwd_dw_db);
+    m.def("signed_permute128_fwd", &fr_train::signed_permute128_fwd);
+    m.def("signed_permute128_bwd", &fr_train::signed_permute128_bwd);
+    m.def("iet_qk_to_masses", &fr_train::iet_qk_to_masses);
+    m.def("w8_flash_fwd", &fr_train::w8_flash_fwd);
+    m.def("w8_flash_bwd", &fr_train::w8_flash_bwd);
     m.def("bifocal_pack_std_fwd", &fr_train::bifocal_pack_std_fwd);
     m.def("bifocal_pack_std_bwd", &fr_train::bifocal_pack_std_bwd);
     m.def("bifocal_pack_w32compact_fwd", &fr_train::bifocal_pack_w32compact_fwd);
