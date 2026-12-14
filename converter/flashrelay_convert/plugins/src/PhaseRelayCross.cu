@@ -382,8 +382,9 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         int eo = dual_ ? 2 : 1;
         if (!io || ni != 3 || no != eo || p < 0 || p >= 3 + eo) return false;
-        auto const req = (hwc8_ && p != 2) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
+        bool const is_act = (p != 2);
+        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
         int const cd = hwc8_ ? 1 : 3;

@@ -23,3 +23,18 @@ __device__ __forceinline__ int rd_mirror_idx_pad(int v, int side, int pad_lo, in
     return v;
 }
 #endif
+
+int rd_trt_version() noexcept;
+
+inline bool rd_use_hwc_format() noexcept {
+    return rd_trt_version() >= 110000;
+}
+
+// Use TensorFormat::kHWC on TensorRT 11+ (matches Myelin native NHWC with zero MoveResh)
+// and TensorFormat::kHWC8 on TensorRT 10.x (identical memory layout for multiple-of-8 channels).
+template <typename DescT>
+inline bool rd_match_nhwc_fmt(int32_t p, DescT const* io, int32_t, bool hwc_mode) noexcept {
+    using TF = decltype(io[0].desc.format);
+    auto const req = hwc_mode ? (rd_use_hwc_format() ? TF::kHWC : TF::kHWC8) : TF::kLINEAR;
+    return io[p].desc.format == req;
+}

@@ -531,7 +531,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != NI || no != 1 || p < 0 || p > NI) return false;
         bool const is_act = (p == 0 || p == 7 || (DO_SUB && p == 8) || p == NI);
-        if (io[p].desc.format != ((hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR)) return false;
+        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return (p >= 1 && p <= 4) ? (io[p].desc.type == DataType::kFLOAT) : (io[p].desc.type == DataType::kHALF);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {

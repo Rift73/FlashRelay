@@ -61,13 +61,14 @@ def reference_output(
     state_key: str | None,
     slow_gains_folded: bool,
     wn_folded: bool,
+    arch_version: int = 1,
 ) -> np.ndarray:
     """Compute the PyTorch FP32 reference output for `x` on CPU."""
     import torch
 
     torch.set_num_threads(os.cpu_count() or 1)
     with torch.device("cpu"):
-        model = arch.flashrelay(scale=scale)
+        model = arch.flashrelay(scale=scale, arch_version=arch_version)
     model.eval().requires_grad_(False)
     if slow_gains_folded:
         model.fold_for_export()

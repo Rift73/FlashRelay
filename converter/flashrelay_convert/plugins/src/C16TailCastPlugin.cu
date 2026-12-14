@@ -102,7 +102,7 @@ public:
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 2 || no != 1 || p < 0 || p > 2) return false;
-        if (p == 1) return io[p].desc.format == (hwc8_ ? TensorFormat::kHWC8 : TensorFormat::kLINEAR) && io[p].desc.type == DataType::kHALF;
+        if (p == 1) return rd_match_nhwc_fmt(p, io, 1, hwc8_ != 0) && io[p].desc.type == DataType::kHALF;
         return io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kFLOAT;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,

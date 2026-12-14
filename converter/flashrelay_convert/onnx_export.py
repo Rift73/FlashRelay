@@ -88,28 +88,45 @@ class _CelV2ProjAddOp(torch.autograd.Function):
 
 class _C10CrossNormOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gn, off, wph, bph, s) -> tuple[Tensor, Tensor]:
+    def forward(ctx, x, gn, off, wph, bph, s, v2_rms: int = 0) -> tuple[Tensor, Tensor]:
         return torch.empty_like(s), torch.empty_like(s)
 
     @staticmethod
-    def symbolic(g, x, gn, off, wph, bph, s):
-        bo, go = g.op("C10CrossNorm_TRT", x, gn, off, wph, bph, s, outputs=2)
+    def symbolic(g, x, gn, off, wph, bph, s, v2_rms=0):
+        if int(v2_rms):
+            bo, go = g.op("C10CrossNorm_TRT", x, gn, off, wph, bph, s, v2_rms_i=1, outputs=2)
+        else:
+            bo, go = g.op("C10CrossNorm_TRT", x, gn, off, wph, bph, s, outputs=2)
         bo.setType(s.type())
         go.setType(s.type())
         return bo, go
 
 
+class _C31RMSCondOp(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor) -> Tensor:
+        return torch.empty_like(x)
+
+    @staticmethod
+    def symbolic(g, x):
+        return g.op("C31RMSCond_TRT", x).setType(x.type())
+
+
 class _C10NormGemmOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, lw: Tensor, lb: Tensor, w: Tensor, b: Tensor, n_out: int, do_gelu: int) -> Tensor:
+    def forward(
+        ctx, x: Tensor, lw: Tensor, lb: Tensor, w: Tensor, b: Tensor, n_out: int, do_gelu: int, qk_norm: int = 0
+    ) -> Tensor:
         return torch.empty(x.shape[0], x.shape[1], x.shape[2], n_out, device=x.device, dtype=x.dtype)
 
     @staticmethod
-    def symbolic(g, x, lw, lb, w, b, n_out, do_gelu):
+    def symbolic(g, x, lw, lb, w, b, n_out, do_gelu, qk_norm=0):
         sz = _sizes4(x)
-        return g.op("C10NormGemm_TRT", x, lw, lb, w, b, n_out_i=n_out, do_gelu_i=do_gelu).setType(
-            x.type().with_sizes([sz[0], sz[1], sz[2], n_out])
-        )
+        if int(qk_norm):
+            node = g.op("C10NormGemm_TRT", x, lw, lb, w, b, n_out_i=n_out, do_gelu_i=do_gelu, qk_norm_i=1)
+        else:
+            node = g.op("C10NormGemm_TRT", x, lw, lb, w, b, n_out_i=n_out, do_gelu_i=do_gelu)
+        return node.setType(x.type().with_sizes([sz[0], sz[1], sz[2], n_out]))
 
 
 class _C10ProjFuseOp(torch.autograd.Function):
@@ -229,19 +246,19 @@ class _RelayDualPhaseGateCatOp(torch.autograd.Function):
 class _RelayRefineTailInOp(torch.autograd.Function):
     @staticmethod
     def forward(ctx, body_up: Tensor, side_up: Tensor, full: Tensor) -> Tensor:
-        return torch.empty(2, full.shape[1], full.shape[2], 48, device=full.device, dtype=full.dtype)
+        return torch.empty(2, full.shape[1], full.shape[2], 48, device=full.device, dtype=body_up.dtype)
 
     @staticmethod
     def symbolic(g, body_up, side_up, full):
         sz = _sizes4(full)
         return g.op("RelayRefineTailIn_TRT", body_up, side_up, full).setType(
-            full.type().with_sizes([2, sz[1], sz[2], 48])
+            body_up.type().with_sizes([2, sz[1], sz[2], 48])
         )
 
 
 class _RelayRefineTailOutSourceOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, raw_t: Tensor, full: Tensor, sp0: Tensor, sp1: Tensor, g_state: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    def forward(ctx, raw_t: Tensor, full: Tensor, sp0: Tensor, sp1: Tensor, g_state: Tensor, tail_scale: float = 1.0) -> tuple[Tensor, Tensor, Tensor]:
         return (
             torch.empty(1, full.shape[1], full.shape[2], 32, device=full.device, dtype=full.dtype),
             torch.empty(1, full.shape[1], full.shape[2], 16, device=full.device, dtype=full.dtype),
@@ -249,9 +266,13 @@ class _RelayRefineTailOutSourceOp(torch.autograd.Function):
         )
 
     @staticmethod
-    def symbolic(g, raw_t, full, sp0, sp1, g_state):
+    def symbolic(g, raw_t, full, sp0, sp1, g_state, tail_scale=1.0):
         sz = _sizes4(full)
-        t, p, s = g.op("RelayRefineTailOutSource_TRT", raw_t, full, sp0, sp1, g_state, outputs=3)
+        ts = float(tail_scale)
+        if ts != 1.0:
+            t, p, s = g.op("RelayRefineTailOutSource_TRT", raw_t, full, sp0, sp1, g_state, tail_scale_f=ts, outputs=3)
+        else:
+            t, p, s = g.op("RelayRefineTailOutSource_TRT", raw_t, full, sp0, sp1, g_state, outputs=3)
         t.setType(full.type().with_sizes([1, sz[1], sz[2], 32]))
         p.setType(full.type().with_sizes([1, sz[1], sz[2], 16]))
         s.setType(g_state.type())
@@ -286,7 +307,7 @@ class _BandRelayBicubicAddNHWCOp(torch.autograd.Function):
 
 class _C24IETv2SeedOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, near_shift):
+    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, near_shift, half_qk):
         nt = ((qkvg.shape[1] + 15) // 16) * ((qkvg.shape[2] + 15) // 16)
         out = torch.empty(qkvg.shape[0], qkvg.shape[1], qkvg.shape[2], 128, device=qkvg.device, dtype=qkvg.dtype)
         s_ids = torch.empty(2, nt, 4, device=qkvg.device, dtype=torch.int32)
@@ -294,13 +315,13 @@ class _C24IETv2SeedOp(torch.autograd.Function):
         return out, s_ids, s_mass
 
     @staticmethod
-    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, near_shift):
+    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, near_shift, half_qk):
         sz = _sizes4(qkvg)
         nt_dim = _tile_count_dim(sz[1], sz[2])
         out, s_ids, s_mass = g.op(
             "C24IETv2Bifocal_TRT",
             qkvg, pqn, pkn, pq_loc, pk_loc, freq,
-            near_shift_i=near_shift, mode_i=0, emit_ids_i=1, outputs=3,
+            near_shift_i=near_shift, mode_i=0, emit_ids_i=1, half_qk_i=half_qk, outputs=3,
         )
         out.setType(qkvg.type().with_sizes([sz[0], sz[1], sz[2], 128]))
         s_ids.setType(qkvg.type().with_dtype(torch.int32).with_sizes([2, nt_dim, 4]))
@@ -310,20 +331,20 @@ class _C24IETv2SeedOp(torch.autograd.Function):
 
 class _C24IETv2ExploreEmitOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift):
+    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift, half_qk):
         nt = ((qkvg.shape[1] + 15) // 16) * ((qkvg.shape[2] + 15) // 16)
         out = torch.empty(qkvg.shape[0], qkvg.shape[1], qkvg.shape[2], 128, device=qkvg.device, dtype=qkvg.dtype)
         e_ids = torch.empty(2, nt, 4, device=qkvg.device, dtype=torch.int32)
         return out, e_ids
 
     @staticmethod
-    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift):
+    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift, half_qk):
         sz = _sizes4(qkvg)
         nt_dim = _tile_count_dim(sz[1], sz[2])
         out, e_ids = g.op(
             "C24IETv2Bifocal_TRT",
             qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass,
-            near_shift_i=near_shift, mode_i=1, emit_ids_i=1, outputs=2,
+            near_shift_i=near_shift, mode_i=1, emit_ids_i=1, half_qk_i=half_qk, outputs=2,
         )
         out.setType(qkvg.type().with_sizes([sz[0], sz[1], sz[2], 128]))
         e_ids.setType(qkvg.type().with_dtype(torch.int32).with_sizes([2, nt_dim, 4]))
@@ -332,31 +353,31 @@ class _C24IETv2ExploreEmitOp(torch.autograd.Function):
 
 class _C24IETv2ExploreOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift):
+    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift, half_qk):
         return torch.empty(qkvg.shape[0], qkvg.shape[1], qkvg.shape[2], 128, device=qkvg.device, dtype=qkvg.dtype)
 
     @staticmethod
-    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift):
+    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass, near_shift, half_qk):
         sz = _sizes4(qkvg)
         return g.op(
             "C24IETv2Bifocal_TRT",
             qkvg, pqn, pkn, pq_loc, pk_loc, freq, seed_ids, seed_mass,
-            near_shift_i=near_shift, mode_i=1, emit_ids_i=0,
+            near_shift_i=near_shift, mode_i=1, emit_ids_i=0, half_qk_i=half_qk,
         ).setType(qkvg.type().with_sizes([sz[0], sz[1], sz[2], 128]))
 
 
 class _C24IETv2ReuseOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, reuse_ids, near_shift):
+    def forward(ctx, qkvg, pqn, pkn, pq_loc, pk_loc, freq, reuse_ids, near_shift, half_qk):
         return torch.empty(qkvg.shape[0], qkvg.shape[1], qkvg.shape[2], 128, device=qkvg.device, dtype=qkvg.dtype)
 
     @staticmethod
-    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, reuse_ids, near_shift):
+    def symbolic(g, qkvg, pqn, pkn, pq_loc, pk_loc, freq, reuse_ids, near_shift, half_qk):
         sz = _sizes4(qkvg)
         return g.op(
             "C24IETv2Bifocal_TRT",
             qkvg, pqn, pkn, pq_loc, pk_loc, freq, reuse_ids,
-            near_shift_i=near_shift, mode_i=2, emit_ids_i=0,
+            near_shift_i=near_shift, mode_i=2, emit_ids_i=0, half_qk_i=half_qk,
         ).setType(qkvg.type().with_sizes([sz[0], sz[1], sz[2], 128]))
 
 
@@ -379,22 +400,44 @@ def _qk_half_fits(
     w_k: Tensor, b_k: Tensor, g_k: Tensor, off_k: Tensor,
     pq: Tensor, pk: Tensor, n_heads: int, limit: float = 16000.0,
 ) -> int:
-    def _row_max(w, b, g, off):
+    """Rigorous spectral worst-case upper bound on scaled FP16 Q@K^T logits (incl. both k=16 MMA halves)."""
+    c_in = float(w_q.shape[1])
+    sqrt_c = math.sqrt(c_in)
+    log2e_inv_sqrt24 = 1.4426950408889634 / math.sqrt(24.0)
+
+    def _prep(w: Tensor, b: Tensor, g: Tensor, off: Tensor) -> tuple[Tensor, Tensor]:
         wd, bd, gd, od = w.double(), b.double(), g.double(), off.double()
-        wg = wd * gd
-        wg = wg - wg.mean(1, keepdim=True)
-        rad = math.sqrt(float(w.shape[1])) * wg.norm(dim=1)
-        ctr = (wd @ od + bd).abs()
-        return (ctr + rad).view(n_heads, 24)
-    qm = _row_max(w_q, b_q, g_q, off_q)
-    km = _row_max(w_k, b_k, g_k, off_k)
-    content_bound = (qm * km).sum(dim=1).max().item()
-    pos_bound = (pq.double().abs().max(dim=1).values * pk.double().abs().max(dim=1).values).sum(dim=1).max().item()
-    return 1 if (content_bound + pos_bound) < limit else 0
+        m = wd * gd
+        m = m - m.mean(dim=1, keepdim=True)
+        ctr = wd @ od + bd
+        return m.view(n_heads, 24, -1), ctr.view(n_heads, 24)
+
+    mq, cq = _prep(w_q, b_q, g_q, off_q)
+    mk, ck = _prep(w_k, b_k, g_k, off_k)
+    pqd, pkd = pq.double(), pk.double()
+
+    worst = 0.0
+    for h in range(n_heads):
+        pos_b = float((pqd[h].abs().max(dim=0).values * pkd[h].abs().max(dim=0).values).sum().item())
+        for sl in (slice(0, 24), slice(0, 16), slice(16, 24)):
+            mqs, mks = mq[h, sl], mk[h, sl]
+            cqs, cks = cq[h, sl], ck[h, sl]
+            smax = float(torch.linalg.svdvals(mqs.t() @ mks)[0].item())
+            val = (
+                c_in * smax
+                + sqrt_c * float((mqs.t() @ cks).norm().item())
+                + sqrt_c * float((mks.t() @ cqs).norm().item())
+                + float((cqs @ cks).abs().item())
+            )
+            if sl.stop == 24:
+                val += pos_b
+            worst = max(worst, val * log2e_inv_sqrt24)
+    return 1 if worst < limit else 0
 
 
 def _cross_c10(cr: PhaseCrossing, s: Tensor, x_primary: Tensor) -> Tensor:
-    b_s, gelu_b = _C10CrossNormOp.apply(x_primary, cr.norm_x.weight, cr.norm_x.bias, cr.exp_w_ph, cr.exp_b_ph, s)
+    v2_rms = 1 if getattr(cr, "rms_cond", False) else 0
+    b_s, gelu_b = _C10CrossNormOp.apply(x_primary, cr.norm_x.weight, cr.norm_x.bias, cr.exp_w_ph, cr.exp_b_ph, s, v2_rms)
     return (b_s.permute(0, 3, 1, 2) + cr.conv_s(gelu_b.permute(0, 3, 1, 2))).permute(0, 2, 3, 1)
 
 
@@ -414,7 +457,8 @@ def _run_chain_c11(blks: list[nn.Module], x: Tensor, capture_after: set[int] | N
             if capture_after is not None and i in capture_after:
                 captured[i] = x
             continue
-        qkvg = _C10NormGemmOp.apply(x, mod.norm1.weight, mod.norm1.bias, mod.qkvg.weight, mod.qkvg.bias, 448, 0)
+        qn = 1 if getattr(mod, "qk_norm", False) else 0
+        qkvg = _C10NormGemmOp.apply(x, mod.norm1.weight, mod.norm1.bias, mod.qkvg.weight, mod.qkvg.bias, 448, 0, qn)
         o = _run_bifocal_c11(mod, qkvg)
         h, z = _C10ProjFuseOp.apply(o, mod.proj.weight, mod.proj.bias, x, mod.norm2.weight, mod.norm2.bias, mod.ffn.fc1.weight, mod.ffn.fc1.bias, 256, 1)
         x = _C10SpatialFFNFc2AddOp.apply(h, mod.ffn.exp_ln_w, mod.ffn.exp_ln_b, mod.ffn.exp_dw_w, mod.ffn.exp_dw_b, mod.ffn.exp_fc2_wt, mod.ffn.fc2.bias, z)
@@ -425,24 +469,28 @@ def _run_chain_c11(blks: list[nn.Module], x: Tensor, capture_after: set[int] | N
 
 def _group_fwd_c11(group: FlashRelayGroup, x: Tensor) -> Tensor:
     raw = list(group.blocks)
+    rms_cond = bool(getattr(group, "rms_cond", False))
     if group.mid_conv is not None:
         m = group.mid_idx
         pre = [b for b in raw[:m] if isinstance(b, BifocalBlock)]
         post = [b for b in raw[m:] if isinstance(b, BifocalBlock)]
         h, _ = _run_chain_c11(pre, x) if pre else (x, {})
         hn = h.permute(0, 3, 1, 2)
-        h = (hn + group.mid_conv(hn)).permute(0, 2, 3, 1)
+        hc = _C31RMSCondOp.apply(h).permute(0, 3, 1, 2) if rms_cond else hn
+        h = (hn + group.mid_conv(hc)).permute(0, 2, 3, 1)
         h, _ = _run_chain_c11(post, h) if post else (h, {})
     else:
         active = [b for b in raw if isinstance(b, BifocalBlock)]
         h, _ = _run_chain_c11(active, x) if active else (x, {})
     hn = h.permute(0, 3, 1, 2)
-    return (hn + group.conv(hn)).permute(0, 2, 3, 1)
+    hc = _C31RMSCondOp.apply(h).permute(0, 3, 1, 2) if rms_cond else hn
+    return (hn + group.conv(hc)).permute(0, 2, 3, 1)
 
 
 def _run_two_priv_sub_c11(blk1: BifocalBlock, blk2: BifocalBlock, src: Tensor) -> Tensor:
     x1, _ = _run_chain_c11([blk1], src)
-    qkvg2 = _C10NormGemmOp.apply(x1, blk2.norm1.weight, blk2.norm1.bias, blk2.qkvg.weight, blk2.qkvg.bias, 448, 0)
+    qn2 = 1 if getattr(blk2, "qk_norm", False) else 0
+    qkvg2 = _C10NormGemmOp.apply(x1, blk2.norm1.weight, blk2.norm1.bias, blk2.qkvg.weight, blk2.qkvg.bias, 448, 0, qn2)
     a2 = _run_bifocal_c11(blk2, qkvg2)
     h2, z2 = _C10ProjFuseOp.apply(a2, blk2.proj.weight, blk2.proj.bias, x1, blk2.norm2.weight, blk2.norm2.bias, blk2.ffn.fc1.weight, blk2.ffn.fc1.bias, 256, 1)
     return _C10SpatialFFNFc2SubOp.apply(h2, blk2.ffn.exp_ln_w, blk2.ffn.exp_ln_b, blk2.ffn.exp_dw_w, blk2.ffn.exp_dw_b, blk2.ffn.exp_fc2_wt, blk2.ffn.fc2.bias, z2, src)
@@ -462,13 +510,15 @@ def _run_block_c24(
     blk: BifocalBlock, x: Tensor, role: str, emit_ids: bool,
     seed_state: tuple[Tensor, Tensor] | None, reuse_ids: Tensor | None,
 ) -> tuple[Tensor, tuple[Tensor, Tensor] | None, Tensor | None]:
-    qkvg = _C10NormGemmOp.apply(x, blk.norm1.weight, blk.norm1.bias, blk.qkvg.weight, blk.qkvg.bias, 448, 0)
+    qn = 1 if getattr(blk, "qk_norm", False) else 0
+    qkvg = _C10NormGemmOp.apply(x, blk.norm1.weight, blk.norm1.bias, blk.qkvg.weight, blk.qkvg.bias, 448, 0, qn)
     ns = 4 if blk.near_shift else 0
+    hq = int(getattr(blk, "exp_half_qk", 1))
     out_seed = seed_state
     out_reuse = reuse_ids
     if role == "seed":
         o, s_ids, s_mass = _C24IETv2SeedOp.apply(
-            qkvg, blk.exp_pqn, blk.exp_pkn, blk.exp_iet_pq_loc, blk.exp_iet_pk_loc, blk.exp_iet_freq, ns,
+            qkvg, blk.exp_pqn, blk.exp_pkn, blk.exp_iet_pq_loc, blk.exp_iet_pk_loc, blk.exp_iet_freq, ns, hq,
         )
         out_seed = (s_ids, s_mass)
         out_reuse = s_ids
@@ -477,19 +527,19 @@ def _run_block_c24(
         if emit_ids:
             o, e_ids = _C24IETv2ExploreEmitOp.apply(
                 qkvg, blk.exp_pqn, blk.exp_pkn, blk.exp_iet_pq_loc, blk.exp_iet_pk_loc, blk.exp_iet_freq,
-                seed_state[0], seed_state[1], ns,
+                seed_state[0], seed_state[1], ns, hq,
             )
             out_reuse = e_ids
         else:
             o = _C24IETv2ExploreOp.apply(
                 qkvg, blk.exp_pqn, blk.exp_pkn, blk.exp_iet_pq_loc, blk.exp_iet_pk_loc, blk.exp_iet_freq,
-                seed_state[0], seed_state[1], ns,
+                seed_state[0], seed_state[1], ns, hq,
             )
     elif role == "reuse":
         assert reuse_ids is not None
         o = _C24IETv2ReuseOp.apply(
             qkvg, blk.exp_pqn, blk.exp_pkn, blk.exp_iet_pq_loc, blk.exp_iet_pk_loc, blk.exp_iet_freq,
-            reuse_ids, ns,
+            reuse_ids, ns, hq,
         )
     else:
         o = _run_bifocal_c11(blk, qkvg)
@@ -507,6 +557,7 @@ def _run_block_c24(
 
 def _group_fwd_c24(group: FlashRelayGroup, x: Tensor) -> Tensor:
     roles = group.iet_roles
+    rms_cond = bool(getattr(group, "rms_cond", False))
     n_blks = len(group.blocks)
     seed_state: tuple[Tensor, Tensor] | None = None
     reuse_ids: Tensor | None = None
@@ -518,9 +569,11 @@ def _group_fwd_c24(group: FlashRelayGroup, x: Tensor) -> Tensor:
             h, seed_state, reuse_ids = _run_block_c24(blk, h, role, emit_ids, seed_state, reuse_ids)
         if group.mid_conv is not None and i + 1 == group.mid_idx:
             hn = h.permute(0, 3, 1, 2)
-            h = (hn + group.mid_conv(hn)).permute(0, 2, 3, 1)
+            hc = _C31RMSCondOp.apply(h).permute(0, 3, 1, 2) if rms_cond else hn
+            h = (hn + group.mid_conv(hc)).permute(0, 2, 3, 1)
     hn = h.permute(0, 3, 1, 2)
-    return (hn + group.conv(hn)).permute(0, 2, 3, 1)
+    hc = _C31RMSCondOp.apply(h).permute(0, 3, 1, 2) if rms_cond else hn
+    return (hn + group.conv(hc)).permute(0, 2, 3, 1)
 
 
 def _run_g5_chain_c24(
@@ -582,8 +635,10 @@ def _flashrelay_trt_fwd(self: FlashRelay, x: Tensor) -> Tensor:
             state = _CelV2ProjAddOp.apply(s_state, self.rev_proj_g4.weight, self.rev_proj_g4.bias, state, 1)
             state = _run_atd_c22(self.atd_g4, state)
 
+    is_v2 = int(getattr(self, "arch_version", 1)) >= 2
     sn = state.permute(0, 3, 1, 2)
-    y_state = (sn + self.mid_conv_g5(sn)).permute(0, 2, 3, 1)
+    sc = _C31RMSCondOp.apply(state).permute(0, 3, 1, 2) if is_v2 else sn
+    y_state = (sn + self.mid_conv_g5(sc)).permute(0, 2, 3, 1)
     dy = self.chart_d(y_state)
     z0 = _PhaseRelayChartInSingleOp.apply(dy, full_nhwc, self.chart_e.weight)
 
@@ -595,22 +650,32 @@ def _flashrelay_trt_fwd(self: FlashRelay, x: Tensor) -> Tensor:
     )
 
     xn5 = x5_prime.permute(0, 3, 1, 2)
-    g_state = (xn5 + self.conv_g5(xn5)).permute(0, 2, 3, 1)
+    xc5 = _C31RMSCondOp.apply(x5_prime).permute(0, 3, 1, 2) if is_v2 else xn5
+    g_state = (xn5 + self.conv_g5(xc5)).permute(0, 2, 3, 1)
     s_state = _cross_c10(self.cross_g5, s_state, g_state)
 
     assert x_g2 is not None and s_g2 is not None
-    body = self.conv_after(g_state.permute(0, 3, 1, 2)) + first
-    body_up_nhwc = self.tail_unpack(body).permute(0, 2, 3, 1)
+    fp32_tail = bool(getattr(self, "exp_fp32_tail", False))
+    tail_scale = float(getattr(self, "exp_tail_scale", 1.0))
+    g_in = _C31RMSCondOp.apply(g_state) if is_v2 else g_state
+    s_in = _C31RMSCondOp.apply(s_state) if is_v2 else s_state
+    if fp32_tail:
+        body = self.conv_after(g_in.float().permute(0, 3, 1, 2)) + first.float()
+        side_up_nhwc = self.side_unpack(s_in.float())
+    else:
+        body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
+        side_up_nhwc = self.side_unpack(s_in)
+    body_in = _C31RMSCondOp.apply(body.permute(0, 2, 3, 1)).permute(0, 3, 1, 2) if is_v2 else body
+    body_up_nhwc = self.tail_unpack(body_in).permute(0, 2, 3, 1)
     ph = self.phase_head
     sp0_nhwc = ph.side_tap(x_g2.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-    side_up_nhwc = self.side_unpack(s_state)
 
     cat01_nhwc = _RelayRefineTailInOp.apply(body_up_nhwc, side_up_nhwc, full_nhwc)
     raw_t01_nhwc = self.tail_mix(cat01_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
     sp1_nhwc = ph.side_tap(s_g2.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
     t_act_nhwc, p_bar_nhwc, src_b = _RelayRefineTailOutSourceOp.apply(
-        raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state,
+        raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state, tail_scale,
     )
     ds = _run_two_priv_sub_c11(self.priv_block, self.priv_block_2, src_b)
     dv_pu = F.linear(ds, self.exp_v_perm)
@@ -632,6 +697,92 @@ def _attach_iet_tables(blk: BifocalBlock) -> None:
     blk.register_buffer("exp_iet_freq", freq, persistent=False)
 
 
+def _condition_tail_range(model: FlashRelay) -> dict[str, Any]:
+    """Calibrate the folded FP32 tail bridge and apply exact (A=1, U=T) FP16 prescaling or FP32 fallback."""
+    peaks = {"body": 0.0, "up": 0.0, "tm": 0.0, "tact": 0.0}
+    handles = []
+
+    def _rec_body(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
+        peaks["body"] = max(peaks["body"], float(out.detach().float().abs().max().item()))
+
+    def _rec_up(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
+        peaks["up"] = max(peaks["up"], float(out.detach().float().abs().max().item()))
+
+    def _rec_tm(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
+        t = out.detach().float()
+        peaks["tm"] = max(peaks["tm"], float(t.abs().max().item()))
+        peaks["tact"] = max(peaks["tact"], float(F.gelu(t).abs().max().item()))
+
+    handles.append(model.conv_after.register_forward_hook(_rec_body))
+    handles.append(model.tail_unpack.register_forward_hook(_rec_up))
+    handles.append(model.side_unpack.register_forward_hook(_rec_up))
+    handles.append(model.tail_mix.register_forward_hook(_rec_tm))
+
+    try:
+        # Three small 64x64 calibration patches covering smooth gradients, flat 0/1 DC, and sharp 4px stripes.
+        yy, xx = torch.meshgrid(
+            torch.linspace(0.0, 1.0, 64, dtype=torch.float32),
+            torch.linspace(0.0, 1.0, 64, dtype=torch.float32),
+            indexing="ij",
+        )
+        p0 = torch.stack(
+            (
+                0.5 + 0.35 * torch.sin(6.0 * yy) * torch.cos(5.0 * xx),
+                0.45 + 0.35 * torch.cos(8.0 * xx + 3.0 * yy),
+                0.5 + 0.30 * (xx - yy),
+            ),
+            dim=0,
+        ).clamp(0.0, 1.0)
+        p1 = torch.where(xx < 0.5, torch.zeros_like(xx), torch.ones_like(xx)).unsqueeze(0).repeat(3, 1, 1)
+        iy = torch.arange(64).view(64, 1)
+        ix = torch.arange(64).view(1, 64)
+        p2 = (((ix // 4 + iy // 4) & 1).float()).unsqueeze(0).repeat(3, 1, 1)
+        probe = torch.stack((p0, p1, p2), dim=0)
+        with torch.inference_mode():
+            model.eval()
+            model(probe)
+    finally:
+        for h in handles:
+            h.remove()
+
+    # Keep >= 4x headroom under FP16 max (65504) for both unpack and pre-GELU tail_mix activations.
+    safe_lim = 12000.0
+    if peaks["body"] <= 16000.0 and peaks["up"] <= 16000.0 and peaks["tm"] <= 16000.0:
+        model.exp_fp32_tail = False
+        model.exp_tail_scale = 1.0
+        return {"fp32_tail": False, "tail_precision": "fp16", "tail_scale": 1.0, "peaks": peaks}
+
+    if peaks["body"] <= 32000.0 and peaks["tact"] <= 32000.0:
+        peak_ut = max(peaks["up"], peaks["tm"])
+        scale_ut: float | None = None
+        for cand in (2.0, 4.0, 8.0, 16.0, 32.0, 64.0):
+            if peak_ut / cand <= safe_lim:
+                scale_ut = cand
+                break
+        if scale_ut is not None:
+            with torch.no_grad():
+                inv_s = 1.0 / scale_ut
+                # Exact algebraic prescale with A=1, U=T=scale_ut:
+                # tail_unpack & side_unpack /= U; tail_mix[:, :32] *= (U/T)=1 (unchanged!);
+                # tail_mix[:, 32:] /= T; tail_mix.bias /= T; TailOutSource restores * T before exact_gelu.
+                model.tail_unpack.weight.data.mul_(inv_s)
+                if model.tail_unpack.bias is not None:
+                    model.tail_unpack.bias.data.mul_(inv_s)
+                model.side_unpack.weight.data.mul_(inv_s)
+                if model.side_unpack.bias is not None:
+                    model.side_unpack.bias.data.mul_(inv_s)
+                model.tail_mix.weight.data[:, 32:].mul_(inv_s)
+                if model.tail_mix.bias is not None:
+                    model.tail_mix.bias.data.mul_(inv_s)
+            model.exp_fp32_tail = False
+            model.exp_tail_scale = scale_ut
+            return {"fp32_tail": False, "tail_precision": "fp16_prescaled", "tail_scale": scale_ut, "peaks": peaks}
+
+    model.exp_fp32_tail = True
+    model.exp_tail_scale = 1.0
+    return {"fp32_tail": True, "tail_precision": "fp32", "tail_scale": 1.0, "peaks": peaks}
+
+
 def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[str, int]:
     """Fold gains and weight norms, materialize plugin buffers, and bind the TRT graph."""
     model.prepare_for_export()
@@ -650,27 +801,33 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
                 pqf, pkf = m.far_pos.factors_rect(32, 32)
                 m.register_buffer("exp_pqf", pqf.half().contiguous().detach(), persistent=False)
                 m.register_buffer("exp_pkf", pkf.half().contiguous().detach(), persistent=False)
-                hq = int(bool(
-                    _qk_half_fits(
-                        m.qkvg.weight[: 24 * m.n_near], m.qkvg.bias[: 24 * m.n_near], m.norm1.weight, m.norm1.bias,
-                        m.qkvg.weight[96 : 96 + 24 * m.n_near], m.qkvg.bias[96 : 96 + 24 * m.n_near], m.norm1.weight, m.norm1.bias,
-                        pqn, pkn, n_heads=m.n_near,
-                    )
-                    and _qk_half_fits(
-                        m.qkvg.weight[24 * m.n_near : 96], m.qkvg.bias[24 * m.n_near : 96], m.norm1.weight, m.norm1.bias,
-                        m.qkvg.weight[96 + 24 * m.n_near : 192], m.qkvg.bias[96 + 24 * m.n_near : 192], m.norm1.weight, m.norm1.bias,
-                        pqf, pkf, n_heads=m.n_far,
-                    )
-                )) if allow_half_qk else 0
+                if getattr(m, "qk_norm", False):
+                    hq = 1 if allow_half_qk else 0
+                else:
+                    hq = int(bool(
+                        _qk_half_fits(
+                            m.qkvg.weight[: 24 * m.n_near], m.qkvg.bias[: 24 * m.n_near], m.norm1.weight, m.norm1.bias,
+                            m.qkvg.weight[96 : 96 + 24 * m.n_near], m.qkvg.bias[96 : 96 + 24 * m.n_near], m.norm1.weight, m.norm1.bias,
+                            pqn, pkn, n_heads=m.n_near,
+                        )
+                        and _qk_half_fits(
+                            m.qkvg.weight[24 * m.n_near : 96], m.qkvg.bias[24 * m.n_near : 96], m.norm1.weight, m.norm1.bias,
+                            m.qkvg.weight[96 + 24 * m.n_near : 192], m.qkvg.bias[96 + 24 * m.n_near : 192], m.norm1.weight, m.norm1.bias,
+                            pqf, pkf, n_heads=m.n_far,
+                        )
+                    )) if allow_half_qk else 0
             else:
                 m.register_buffer("exp_pqf", torch.zeros((1, 1, 8), dtype=torch.float16, device=pqn.device), persistent=False)
                 m.register_buffer("exp_pkf", torch.zeros((1, 1, 8), dtype=torch.float16, device=pqn.device), persistent=False)
-                hq = int(bool(
-                    _qk_half_fits(
-                        m.qkvg.weight[:96], m.qkvg.bias[:96], m.norm1.weight, m.norm1.bias,
-                        m.qkvg.weight[96:192], m.qkvg.bias[96:192], m.norm1.weight, m.norm1.bias, pqn, pkn, n_heads=4,
-                    )
-                )) if allow_half_qk else 0
+                if getattr(m, "qk_norm", False):
+                    hq = 1 if allow_half_qk else 0
+                else:
+                    hq = int(bool(
+                        _qk_half_fits(
+                            m.qkvg.weight[:96], m.qkvg.bias[:96], m.norm1.weight, m.norm1.bias,
+                            m.qkvg.weight[96:192], m.qkvg.bias[96:192], m.norm1.weight, m.norm1.bias, pqn, pkn, n_heads=4,
+                        )
+                    )) if allow_half_qk else 0
             m.exp_half_qk = hq
             hq_cnt += hq
             m.register_buffer("exp_proj_wt", m.proj.weight.t().half().contiguous().detach(), persistent=False)
@@ -904,6 +1061,17 @@ def _s15_get_int_attr(node: onnx.NodeProto, name: str, default: int = 0) -> int:
     return default
 
 
+def _s15_qkn_perm448() -> np.ndarray:
+    """Offline 448-col permutation for fused v2 Q/K norm: 8x[24 Q/K + 8 Gate] + 128 V + 64 Gate."""
+    idx: list[int] = []
+    for h in range(8):
+        idx.extend(range(h * 24, (h + 1) * 24))
+        idx.extend(range(320 + h * 8, 320 + (h + 1) * 8))
+    idx.extend(range(192, 320))
+    idx.extend(range(384, 448))
+    return np.asarray(idx, dtype=np.int64)
+
+
 def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool = True) -> dict[str, int]:
     g = model.graph
     tensors = {p.name: p for p in g.initializer}
@@ -930,6 +1098,7 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
 
     elig_ng_ids: set[int] = set()
     elig_cons_ids: set[int] = set()
+    elig_qkn: dict[int, bool] = {}
     for n in g.node:
         if n.op_type != "C10NormGemm_TRT":
             continue
@@ -940,50 +1109,63 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
             continue
         cnode = cs[0]
         if cnode.op_type == "C11Bifocal_TRT":
-            if _s15_get_int_attr(cnode, "half_qk", 1) == 1 and _s15_get_int_attr(cnode, "far_ws", 32) == 32:
+            if _s15_get_int_attr(cnode, "far_ws", 32) == 32:
                 elig_ng_ids.add(id(n))
                 elig_cons_ids.add(id(cnode))
+                elig_qkn[id(n)] = bool(_s15_get_int_attr(n, "qk_norm", 0))
         elif cnode.op_type == "C24IETv2Bifocal_TRT":
             elig_ng_ids.add(id(n))
             elig_cons_ids.add(id(cnode))
+            elig_qkn[id(n)] = bool(_s15_get_int_attr(n, "qk_norm", 0))
 
-    v_bias_targets: dict[str, list[onnx.NodeProto]] = {}
-    if use_k1v:
-        for n in g.node:
-            if id(n) in elig_ng_ids:
-                v_bias_targets.setdefault(resolve(n.input[4]), []).append(n)
+    p128 = _s15_perm32_idx(128)
+    p_qkn = _s15_qkn_perm448()
+    v_bias_targets: dict[tuple[str, bool], list[onnx.NodeProto]] = {}
+    for n in g.node:
+        if id(n) in elig_ng_ids:
+            qkn = elig_qkn.get(id(n), False)
+            if use_k1v or qkn:
+                v_bias_targets.setdefault((resolve(n.input[4]), qkn), []).append(n)
 
     permuted_biases = cloned_biases = 0
-    p128 = _s15_perm32_idx(128)
-    if use_k1v:
-        for rb, ng_nodes in v_bias_targets.items():
-            all_cons = consumers.get(rb, [])
-            b_arr = nh.to_array(tensors[rb]).copy()
-            assert b_arr.shape == (448,) and b_arr.dtype == np.float16
+    orig_biases: dict[str, np.ndarray] = {}
+    for (rb, qkn), ng_nodes in v_bias_targets.items():
+        all_cons = consumers.get(rb, [])
+        if rb not in orig_biases:
+            orig_biases[rb] = nh.to_array(tensors[rb]).copy()
+        b_arr = orig_biases[rb]
+        assert b_arr.shape == (448,) and b_arr.dtype == np.float16
+        if qkn:
+            b_perm = b_arr[p_qkn].copy()
+            if use_k1v:
+                b_perm[256:384] = b_perm[256:384][p128]
+        else:
             b_perm = b_arr.copy()
-            b_perm[192:320] = b_arr[192:320][p128]
-            if len(all_cons) == len(ng_nodes):
-                tensors[rb].CopyFrom(nh.from_array(b_perm, name=tensors[rb].name))
-                permuted_biases += 1
-            else:
-                clone_name = f"{rb}__s15_k1v_bias"
-                g.initializer.append(nh.from_array(b_perm, name=clone_name))
-                for ng in ng_nodes:
-                    ng.input[4] = clone_name
-                cloned_biases += 1
+            if use_k1v:
+                b_perm[192:320] = b_arr[192:320][p128]
+        if len(all_cons) == len(ng_nodes):
+            tensors[rb].CopyFrom(nh.from_array(b_perm, name=tensors[rb].name))
+            permuted_biases += 1
+        else:
+            clone_name = f"{rb}__s15_k1v_q{int(qkn)}_bias"
+            g.initializer.append(nh.from_array(b_perm, name=clone_name))
+            for ng in ng_nodes:
+                ng.input[4] = clone_name
+            cloned_biases += 1
 
     packed_w = k2_rewrites = k1v_rewrites = 0
-    packed_cache: dict[tuple[str, int, bool], str] = {}
+    packed_cache: dict[tuple[str, int, bool, bool], str] = {}
     orig_arrays: dict[str, np.ndarray] = {}
     for n in g.node:
         if n.op_type in _S15_SITES:
             is_elig = id(n) in elig_ng_ids
             k1v_flag = bool(is_elig and use_k1v)
+            qkn_flag = bool(is_elig and elig_qkn.get(id(n), False))
             for slot, axis in _S15_SITES[n.op_type]:
                 name = resolve(n.input[slot])
                 if name not in tensors:
                     raise RuntimeError(f"Expected constant weight tensor {name!r} for {n.op_type}.")
-                cache_key = (name, axis, k1v_flag)
+                cache_key = (name, axis, k1v_flag, qkn_flag)
                 if cache_key in packed_cache:
                     n.input[slot] = packed_cache[cache_key]
                     continue
@@ -992,7 +1174,15 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
                 w = orig_arrays[name]
                 if w.ndim != 2 or w.shape[1 - axis] != 128 or w.dtype != np.float16 or w.shape[axis] % 32 != 0:
                     raise RuntimeError(f"Unexpected weight shape/dtype for {name!r}: {w.shape} {w.dtype}")
-                if k1v_flag:
+                if qkn_flag:
+                    if axis != 0 or w.shape[0] != 448:
+                        raise RuntimeError(f"Unexpected QK-norm weight shape for {name!r}: {w.shape}")
+                    w_qkn = w[p_qkn]
+                    w_out = _s15_pack32(w_qkn, axis)
+                    if k1v_flag:
+                        w_out[256:384] = w_qkn[256:384]
+                    w_out = w_out.copy(order="C")
+                elif k1v_flag:
                     if axis != 0 or w.shape[0] != 448:
                         raise RuntimeError(f"Unexpected K1-V weight shape for {name!r}: {w.shape}")
                     w_out = _s15_pack32(w, axis)
@@ -1006,7 +1196,7 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
                     p.CopyFrom(nh.from_array(w_out, name=p.name))
                     packed_cache[cache_key] = n.input[slot]
                 else:
-                    clone_name = f"{name}__s15_a{axis}_k{int(k1v_flag)}"
+                    clone_name = f"{name}__s15_a{axis}_k{int(k1v_flag)}_q{int(qkn_flag)}"
                     g.initializer.append(nh.from_array(w_out, name=clone_name))
                     n.input[slot] = clone_name
                     packed_cache[cache_key] = clone_name
@@ -1039,13 +1229,20 @@ _HWC8_PLUGIN_OPS = frozenset(
         "C15Stem80_TRT",
         "C31NormGemmK2_TRT",
         "C10NormGemmP32_TRT",
+        "C11Bifocal_TRT",
+        "C31BifocalK2_TRT",
+        "C31BifocalV_TRT",
         "C31BifocalK2V_TRT",
+        "C24IETv2Bifocal_TRT",
+        "C31IETv2K2_TRT",
+        "C31IETv2V_TRT",
         "C31IETv2K2V_TRT",
         "C31SuperFFNAdd_TRT",
         "C31SuperFFNSub_TRT",
         "C10SpatialFFNFc2AddP32_TRT",
         "C10SpatialFFNFc2SubP32_TRT",
         "C10CrossNorm_TRT",
+        "C31RMSCond_TRT",
         "CelV2ProjAdd_TRT",
         "C22AgentATD_TRT",
         "PhaseRelayChartIn_TRT",
@@ -1248,19 +1445,27 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
             near_shift = _s15_get_int_attr(bi, "near_shift", 0)
             mode = _s15_get_int_attr(bi, "mode", 0)
             emit_ids = _s15_get_int_attr(bi, "emit_ids", 1)
-            hwc8 = _s15_get_int_attr(bi, "hwc8", 1)
+            hwc8 = _s15_get_int_attr(bi, "hwc8", 0)
+            half_qk = _s15_get_int_attr(bi, "half_qk", 1)
+            qk_norm = _s15_get_int_attr(n, "qk_norm", 0)
             inps = list(n.input[:5]) + list(bi.input[1:])
-            nodes[bi_idx] = oh.make_node(
-                "C31SuperIETBlock_TRT",
-                inps,
-                list(bi.output),
-                name=f"{n.name}__superiet",
+            iet_attrs: dict[str, int] = dict(
                 near_shift=near_shift,
                 mode=mode,
                 emit_ids=emit_ids,
                 pack_qk=1,
                 v_perm=1,
                 hwc8=hwc8,
+                half_qk=half_qk,
+            )
+            if qk_norm:
+                iet_attrs["qk_norm"] = 1
+            nodes[bi_idx] = oh.make_node(
+                "C31SuperIETBlock_TRT",
+                inps,
+                list(bi.output),
+                name=f"{n.name}__superiet",
+                **iet_attrs,
             )
             skip.add(idx)
             sb_iet += 1
@@ -1285,7 +1490,8 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
         near_shift = _s15_get_int_attr(bi, "near_shift", 0)
         far_shift = _s15_get_int_attr(bi, "far_shift", 0)
         half_qk = _s15_get_int_attr(bi, "half_qk", 1)
-        hwc8 = _s15_get_int_attr(bi, "hwc8", 1)
+        hwc8 = _s15_get_int_attr(bi, "hwc8", 0)
+        qk_norm = _s15_get_int_attr(n, "qk_norm", 0)
 
         inps = list(n.input[:5]) + list(bi.input[1:])
         inps += [ff.input[1], ff.input[2]] + list(ff.input[4:14])
@@ -1293,11 +1499,7 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
             inps.append(ff.input[14])
 
         op = "C31SuperBlockSub_TRT" if is_sub else "C31SuperBlockAdd_TRT"
-        nodes[ff_idx] = oh.make_node(
-            op,
-            inps,
-            list(ff.output),
-            name=f"{n.name}__superblock",
+        sb_attrs: dict[str, int] = dict(
             n_near=n_near,
             near_shift=near_shift,
             far_shift=far_shift,
@@ -1306,6 +1508,15 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
             v_perm=1,
             hwc8=hwc8,
             rev=0,
+        )
+        if qk_norm:
+            sb_attrs["qk_norm"] = 1
+        nodes[ff_idx] = oh.make_node(
+            op,
+            inps,
+            list(ff.output),
+            name=f"{n.name}__superblock",
+            **sb_attrs,
         )
         skip.add(idx)
         skip.add(bi_idx)
@@ -1334,6 +1545,51 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
     return {"superblock_add": sb_add, "superblock_sub": sb_sub, "superblock_iet": sb_iet, "pingpong_rev": rev_count}
 
 
+_RMS_FUSE_PRODUCERS = frozenset(
+    {
+        "C31SuperBlockAdd_TRT",
+        "C31SuperFFNAdd_TRT",
+        "RelayDualCatDiffGemm_TRT",
+        "C22AgentATD_TRT",
+    }
+)
+
+
+def _fuse_rms_cond_graph(model: onnx.ModelProto) -> dict[str, int]:
+    """Fuse eligible producer -> C31RMSCond_TRT edges into dual-output `out_rms=1` producers."""
+    g = model.graph
+    nodes = list(g.node)
+    prod_of: dict[str, int] = {}
+    for idx, n in enumerate(nodes):
+        if len(n.output) == 1:
+            prod_of[n.output[0]] = idx
+
+    drop: set[int] = set()
+    fused_counts: dict[str, int] = {}
+    for idx, n in enumerate(nodes):
+        if n.op_type != "C31RMSCond_TRT" or len(n.input) != 1 or len(n.output) != 1:
+            continue
+        pidx = prod_of.get(n.input[0])
+        if pidx is None:
+            continue
+        pnode = nodes[pidx]
+        if pnode.op_type not in _RMS_FUSE_PRODUCERS or len(pnode.output) != 1:
+            continue
+        if _s15_get_int_attr(pnode, "hwc8", 0) != _s15_get_int_attr(n, "hwc8", 0):
+            continue
+        _set_int_attr(pnode, "out_rms", 1)
+        pnode.output.append(n.output[0])
+        drop.add(idx)
+        fused_counts[pnode.op_type] = fused_counts.get(pnode.op_type, 0) + 1
+
+    if drop:
+        kept = [n for idx, n in enumerate(nodes) if idx not in drop]
+        del g.node[:]
+        g.node.extend(kept)
+        del g.value_info[:]
+    return {"rms_fused": len(drop), "rms_fused_by_op": fused_counts}
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1350,6 +1606,7 @@ def export_onnx(
     state_key: str | None,
     slow_gains_folded: bool,
     wn_folded: bool,
+    arch_version: int = 1,
 ) -> tuple[bytes, dict[str, Any]]:
     """Export `checkpoint` to TensorRT-only ONNX bytes and manifest.
 
@@ -1362,7 +1619,7 @@ def export_onnx(
 
     state, _ = read_state(checkpoint, state_key)
     with torch.device("cpu"):
-        model: FlashRelay = arch.flashrelay(scale=scale)
+        model: FlashRelay = arch.flashrelay(scale=scale, arch_version=arch_version)
     model.eval().requires_grad_(False)
     if slow_gains_folded:
         model.fold_for_export()
@@ -1375,15 +1632,23 @@ def export_onnx(
         detail = "\n  ".join(lines[:8]) if lines else "state dict mismatch"
         raise UserError(f"Checkpoint weights do not match FlashRelay:\n  {detail}") from error
 
-    # Fold and derive all sensitive FP32 plugin tables (Fourier, ATD, Haar, LN, DW) BEFORE casting weights to FP16.
+    # Fold once on CPU FP32, then calibrate the tail bridge range (A=1, U=T algebraic prescaling
+    # or FP32 fallback) BEFORE installing the TRT graph and casting weights to FP16.
     model.prepare_for_export()
+    tail_meta = _condition_tail_range(model)
     graph_stats = install_trt_export(model, allow_half_qk=True)
+    graph_stats["tail_precision"] = tail_meta["tail_precision"]
+    graph_stats["tail_scale"] = tail_meta["tail_scale"]
+    fp32_tail_prefixes = ("conv_after.", "tail_unpack.", "side_unpack.", "tail_mix.") if tail_meta["fp32_tail"] else ()
     with torch.no_grad():
-        for param in model.parameters():
+        for pname, param in model.named_parameters():
             if param.is_floating_point():
-                param.data = param.data.to(dtype=torch.float16)
+                if pname.startswith(fp32_tail_prefixes):
+                    param.data = param.data.to(dtype=torch.float32)
+                else:
+                    param.data = param.data.to(dtype=torch.float16)
                 if not torch.isfinite(param.data).all().item():
-                    raise UserError("Model parameter overflowed to non-finite values after FP16 conversion.")
+                    raise UserError(f"Model parameter {pname!r} overflowed to non-finite values after export conversion.")
         model.mean = model.mean.to(dtype=torch.float16)
         for bname, buf in model.named_buffers():
             if buf.is_floating_point() and not torch.isfinite(buf).all().item():
@@ -1420,14 +1685,16 @@ def export_onnx(
     _rewrite_stem80_tailcast(proto)
     pack_stats = _pack_s15_graph(proto, use_k2=True, use_k1v=True)
     superffn_stats = _fuse_superffn_graph(proto)
-    hwc8_stats = _rewrite_hwc8_graph(proto)
     superblock_stats = _fuse_superblock_graph(proto)
+    rms_stats = _fuse_rms_cond_graph(proto)
     pack_stats.update(superffn_stats)
-    pack_stats.update(hwc8_stats)
+    pack_stats["activation_layout"] = "nhwc_linear"
     pack_stats.update(superblock_stats)
+    pack_stats.update(rms_stats)
 
     spec: dict[str, Any] = {
         "model": "flashrelay",
+        "arch_version": int(arch_version),
         "scale": scale,
         "dynamic": size is None,
         "alignment": ALIGNMENT,

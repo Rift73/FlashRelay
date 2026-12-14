@@ -2,6 +2,39 @@
 #include <NvInferRuntime.h>
 #include <NvInferRuntimePlugin.h>
 #include <cstdint>
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+int rd_trt_version() noexcept {
+    static int const cached = []() noexcept -> int {
+        using VerFn = int32_t (*)();
+#if defined(_WIN32)
+        char const* const names[] = {"nvinfer_12.dll", "nvinfer_11.dll", "nvinfer_10.dll", "nvinfer.dll"};
+        for (char const* name : names) {
+            HMODULE h = GetModuleHandleA(name);
+            if (!h) continue;
+            auto fn = reinterpret_cast<VerFn>(GetProcAddress(h, "getInferLibVersion"));
+            if (fn) return static_cast<int>(fn());
+        }
+#else
+        char const* const names[] = {"libnvinfer.so.12", "libnvinfer.so.11", "libnvinfer.so.10", "libnvinfer.so"};
+        for (char const* name : names) {
+            void* h = dlopen(name, RTLD_NOLOAD | RTLD_LAZY);
+            if (!h) continue;
+            auto fn = reinterpret_cast<VerFn>(dlsym(h, "getInferLibVersion"));
+            dlclose(h);
+            if (fn) return static_cast<int>(fn());
+        }
+        auto fn = reinterpret_cast<VerFn>(dlsym(RTLD_DEFAULT, "getInferLibVersion"));
+        if (fn) return static_cast<int>(fn());
+#endif
+        return 110000;
+    }();
+    return cached;
+}
 
 // Unified TensorRT IPluginV3One creator registry for RelayDual Stage 1.5 + K5 pure-CUDA fleet.
 // Exports a single `getCreators` and `setLoggerFinder` symbol for both Windows (.dll) and Linux (.so).
@@ -21,6 +54,7 @@ nvinfer1::IPluginCreatorInterface* const* rd_get_creators_fusegemm(int32_t& nb) 
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_spatialffn(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superffn(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superblock(int32_t& nb) noexcept;
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_rmscond(int32_t& nb) noexcept;
 
 namespace {
 
@@ -59,6 +93,7 @@ struct CreatorRegistry {
         append_group(creators, idx, rd_get_creators_spatialffn);
         append_group(creators, idx, rd_get_creators_superffn);
         append_group(creators, idx, rd_get_creators_superblock);
+        append_group(creators, idx, rd_get_creators_rmscond);
         count = idx;
     }
 };

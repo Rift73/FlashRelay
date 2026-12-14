@@ -19,6 +19,10 @@
 #include <cstring>
 #include <new>
 
+namespace c31_rms_cond {
+int launch_rms_cond_fp16(__half const* X, __half* Y, int M, cudaStream_t stream) noexcept;
+}  // namespace c31_rms_cond
+
 namespace relaydual_catdiff_gemm {
 __device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
@@ -126,7 +130,7 @@ __device__ __forceinline__ uint4 mix_d1_h8_fp32_rn(uint4 h2, uint4 u, uint4 z0, 
     return r;
 }
 
-template<int N_EXTRA, int SUB_MODE>
+template<int N_EXTRA, int SUB_MODE, bool OUT_RMS = false>
 __global__ __launch_bounds__(256, 2)
 void catdiff_gemm_bm128_bn128_bk32_kernel(
     __half const* __restrict__ y_state,
@@ -139,7 +143,8 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
     __half const* __restrict__ du2,
     __half* __restrict__ out,
     int M,
-    float delta_a) {
+    float delta_a,
+    __half* __restrict__ out_rms = nullptr) {
     constexpr int BM = 128, BN = 128, BK = 32;
     constexpr int N_TERMS = 2 + N_EXTRA;
     constexpr int K_SLICES = N_TERMS * 4; // 4 slices of BK=32 per 128-ch term
@@ -277,27 +282,54 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
     #pragma unroll
     for (int it = 0; it < 8; ++it) {
         int const u4 = tid + it * 256, r = u4 >> 4, c8 = u4 & 15, gr = m0 + r;
-        reinterpret_cast<uint4*>(sm.epi[r])[c8] = (gr < M) ? ld_u4_cs(y_state + static_cast<size_t>(gr) * 128 + c8 * 8) : make_uint4(0u, 0u, 0u, 0u);
+        reinterpret_cast<uint4*>(sm.epi[r])[c8 ^ (r & 7)] = (gr < M) ? ld_u4_cs(y_state + static_cast<size_t>(gr) * 128 + c8 * 8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
     int const r_in_16 = lane >> 2, c_in_8 = (lane & 3) << 1;
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
         int const lr0 = wm * 32 + mi * 16 + r_in_16, lr1 = lr0 + 8;
+        int const sw0 = (lr0 & 7) << 3, sw1 = (lr1 & 7) << 3;
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
             int const c0 = wn * 64 + ni * 8 + c_in_8;
-            float2 const fy0 = __half22float2(*reinterpret_cast<__half2 const*>(&sm.epi[lr0][c0]));
-            float2 const fy1 = __half22float2(*reinterpret_cast<__half2 const*>(&sm.epi[lr1][c0]));
-            *reinterpret_cast<__half2*>(&sm.epi[lr0][c0]) = __floats2half2_rn(fy0.x + acc[mi][ni][0], fy0.y + acc[mi][ni][1]);
-            *reinterpret_cast<__half2*>(&sm.epi[lr1][c0]) = __floats2half2_rn(fy1.x + acc[mi][ni][2], fy1.y + acc[mi][ni][3]);
+            int const p0 = c0 ^ sw0, p1 = c0 ^ sw1;
+            float2 const fy0 = __half22float2(*reinterpret_cast<__half2 const*>(&sm.epi[lr0][p0]));
+            float2 const fy1 = __half22float2(*reinterpret_cast<__half2 const*>(&sm.epi[lr1][p1]));
+            *reinterpret_cast<__half2*>(&sm.epi[lr0][p0]) = __floats2half2_rn(fy0.x + acc[mi][ni][0], fy0.y + acc[mi][ni][1]);
+            *reinterpret_cast<__half2*>(&sm.epi[lr1][p1]) = __floats2half2_rn(fy1.x + acc[mi][ni][2], fy1.y + acc[mi][ni][3]);
         }
     }
     __syncthreads();
-    #pragma unroll
+    #pragma unroll (OUT_RMS ? 1 : 8)
     for (int it = 0; it < 8; ++it) {
         int const u4 = tid + it * 256, r = u4 >> 4, c8 = u4 & 15, gr = m0 + r;
-        if (gr < M) st_u4_cs(out + static_cast<size_t>(gr) * 128 + c8 * 8, reinterpret_cast<uint4 const*>(sm.epi[r])[c8]);
+        if (gr >= M) continue;
+        uint4 const q = reinterpret_cast<uint4 const*>(sm.epi[r])[c8 ^ (r & 7)];
+        size_t const goff = static_cast<size_t>(gr) * 128 + c8 * 8;
+        st_u4_cs(out + goff, q);
+        if constexpr (OUT_RMS) {
+            __half2 const* h2p = reinterpret_cast<__half2 const*>(&q);
+            float2 const v0 = __half22float2(h2p[0]);
+            float2 const v1 = __half22float2(h2p[1]);
+            float2 const v2 = __half22float2(h2p[2]);
+            float2 const v3 = __half22float2(h2p[3]);
+            float sq = fmaf(v0.x, v0.x, v0.y * v0.y) + fmaf(v1.x, v1.x, v1.y * v1.y)
+                     + fmaf(v2.x, v2.x, v2.y * v2.y) + fmaf(v3.x, v3.x, v3.y * v3.y);
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 16);
+            float const inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, 1.0f));
+            __half2 const r0 = __floats2half2_rn(v0.x * inv, v0.y * inv);
+            __half2 const r1 = __floats2half2_rn(v1.x * inv, v1.y * inv);
+            __half2 const r2 = __floats2half2_rn(v2.x * inv, v2.y * inv);
+            __half2 const r3 = __floats2half2_rn(v3.x * inv, v3.y * inv);
+            uint4 const rq = make_uint4(
+                *reinterpret_cast<unsigned const*>(&r0),
+                *reinterpret_cast<unsigned const*>(&r1),
+                *reinterpret_cast<unsigned const*>(&r2),
+                *reinterpret_cast<unsigned const*>(&r3));
+            st_u4_cs(out_rms + goff, rq);
+        }
     }
 }
 
@@ -306,36 +338,52 @@ class CatDiffGemmPlugin final : public IPluginV3, public IPluginV3OneCore, publi
     float alpha_u_;
     int sub_mode_;
     int hwc8_;
-    PluginField f_[4];
+    int out_rms_;
+    PluginField f_[5];
     PluginFieldCollection fc_;
+    int nb_out() const noexcept { return out_rms_ ? 2 : 1; }
     void init_fields() {
         f_[0] = {"n_extra", &n_extra_, PluginFieldType::kINT32, 1};
         f_[1] = {"alpha_u", &alpha_u_, PluginFieldType::kFLOAT32, 1};
         f_[2] = {"sub_mode", &sub_mode_, PluginFieldType::kINT32, 1};
         f_[3] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
-        fc_ = {4, f_};
+        f_[4] = {"out_rms", &out_rms_, PluginFieldType::kINT32, 1};
+        fc_ = {5, f_};
     }
 public:
-    CatDiffGemmPlugin(int ne, float au, int sm, int hwc8 = 0) : n_extra_(ne), alpha_u_(au), sub_mode_(sm), hwc8_(hwc8) { init_fields(); }
+    CatDiffGemmPlugin(int ne, float au, int sm, int hwc8 = 0, int orms = 0)
+        : n_extra_(ne), alpha_u_(au), sub_mode_(sm), hwc8_(hwc8), out_rms_(orms) { init_fields(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) CatDiffGemmPlugin(n_extra_, alpha_u_, sub_mode_, hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) CatDiffGemmPlugin(n_extra_, alpha_u_, sub_mode_, hwc8_, out_rms_); }
     char const* getPluginName() const noexcept override { return "RelayDualCatDiffGemm_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
-    int32_t getNbOutputs() const noexcept override { return 1; }
-    int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
-    bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override {
-        auto const req = (hwc8_ && pos != 5) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        return io[pos].desc.format == req && io[pos].desc.type == DataType::kHALF;
+    int32_t getNbOutputs() const noexcept override { return nb_out(); }
+    int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        return (no == nb_out()) ? 0 : 1;
     }
-    int32_t getOutputDataTypes(DataType* dt, int32_t, DataType const*, int32_t) const noexcept override { dt[0] = DataType::kHALF; return 0; }
-    int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t, IExprBuilder&) noexcept override {
-        out[0] = in[0]; return 0;
+    bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        if (!io || no != nb_out() || pos < 0 || pos >= ni + no) return false;
+        bool const is_act = (pos != 5);
+        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        return io[pos].desc.type == DataType::kHALF;
+    }
+    int32_t getOutputDataTypes(DataType* dt, int32_t no, DataType const*, int32_t) const noexcept override {
+        if (!dt || no != nb_out()) return 1;
+        dt[0] = DataType::kHALF;
+        if (no == 2) dt[1] = DataType::kHALF;
+        return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
+        if (!in || !out || no != nb_out()) return 1;
+        out[0] = in[0];
+        if (no == 2) out[1] = in[0];
+        return 0;
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
@@ -351,25 +399,32 @@ public:
         auto const* u  = static_cast<__half const*>(in[4]);
         auto const* w  = static_cast<__half const*>(in[5]);
         auto* o = static_cast<__half*>(out[0]);
+        auto* o_rms = out_rms_ ? static_cast<__half*>(out[1]) : nullptr;
+        if (n_extra_ == 1 && sub_mode_ == 1 && o_rms != nullptr) {
+            auto const* du1 = static_cast<__half const*>(in[6]);
+            catdiff_gemm_bm128_bn128_bk32_kernel<1, 1, true><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a, o_rms);
+            return cudaGetLastError() == cudaSuccess ? 0 : 1;
+        }
         if (n_extra_ == 0) {
-            catdiff_gemm_bm128_bn128_bk32_kernel<0, 0><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, nullptr, nullptr, o, M, delta_a);
+            catdiff_gemm_bm128_bn128_bk32_kernel<0, 0, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, nullptr, nullptr, o, M, delta_a);
         } else if (n_extra_ == 1) {
             auto const* du1 = static_cast<__half const*>(in[6]);
-            if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<1, 1><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a);
-            else                catdiff_gemm_bm128_bn128_bk32_kernel<1, 0><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a);
+            if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<1, 1, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a);
+            else                catdiff_gemm_bm128_bn128_bk32_kernel<1, 0, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a);
         } else {
             auto const* du1 = static_cast<__half const*>(in[6]);
             auto const* du2 = static_cast<__half const*>(in[7]);
-            if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<2, 1><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
-            else                catdiff_gemm_bm128_bn128_bk32_kernel<2, 0><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
+            if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<2, 1, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
+            else                catdiff_gemm_bm128_bn128_bk32_kernel<2, 0, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
         }
+        if (o_rms != nullptr) return c31_rms_cond::launch_rms_cond_fp16(o, o_rms, M, stream);
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
 class Creator final : public IPluginCreatorV3One {
-    PluginField f_[4];
+    PluginField f_[5];
     PluginFieldCollection fc_;
 public:
     Creator() {
@@ -377,10 +432,11 @@ public:
         f_[1] = {"alpha_u", nullptr, PluginFieldType::kFLOAT32, 1};
         f_[2] = {"sub_mode", nullptr, PluginFieldType::kINT32, 1};
         f_[3] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
-        fc_ = {4, f_};
+        f_[4] = {"out_rms", nullptr, PluginFieldType::kINT32, 1};
+        fc_ = {5, f_};
     }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int ne = 0; float au = 1.0f; int sm = 0; int h = 0;
+        int ne = 0; float au = 1.0f; int sm = 0; int h = 0; int orms = 0;
         if (fc) {
             for (int i = 0; i < fc->nbFields; ++i) {
                 if (!fc->fields[i].data || fc->fields[i].length != 1) continue;
@@ -388,9 +444,10 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "alpha_u")) au = *static_cast<float const*>(fc->fields[i].data);
                 else if (!std::strcmp(fc->fields[i].name, "sub_mode")) sm = *static_cast<int const*>(fc->fields[i].data);
                 else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "out_rms")) orms = *static_cast<int const*>(fc->fields[i].data);
             }
         }
-        return new (std::nothrow) CatDiffGemmPlugin(ne, au, sm, h);
+        return new (std::nothrow) CatDiffGemmPlugin(ne, au, sm, h, orms);
     }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     char const* getPluginName() const noexcept override { return "RelayDualCatDiffGemm_TRT"; }

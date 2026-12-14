@@ -118,6 +118,7 @@ def sidecar_contents(
     return {
         "tool": f"flashrelay-convert {__version__}",
         "model": "flashrelay",
+        "arch_version": int(spec.get("arch_version", 1)),
         "scale": spec["scale"],
         "plugins": "embedded (requires IRuntime::setEngineHostCodeAllowed(true) / runtime.engine_host_code_allowed = True)",
         "input": {
@@ -151,6 +152,7 @@ def self_check(
     state_key: str | None,
     slow_gains_folded: bool,
     wn_folded: bool,
+    arch_version: int = 1,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -212,6 +214,7 @@ def self_check(
         state_key=state_key,
         slow_gains_folded=slow_gains_folded,
         wn_folded=wn_folded,
+        arch_version=arch_version,
     )
     diff_l2 = reference.relative_l2(output, expected)
     db = reference.psnr_db(output, expected)
@@ -354,6 +357,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     state_key_used: str | None = None
     slow_gains_folded = False
     wn_folded = False
+    arch_version = 1
 
     if from_onnx:
         onnx_bytes = args.input.read_bytes()
@@ -390,7 +394,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         except ValueError as error:
             parser.error(str(error))
         state, state_key_used = read_state(args.input, args.state_key)
-        scale, slow_gains_folded, wn_folded = detect(state)
+        scale, slow_gains_folded, wn_folded, arch_version = detect(state)
         base_name = args.input.stem
         key_note = f", key {state_key_used!r}" if state_key_used else ""
         if slow_gains_folded and wn_folded:
@@ -401,7 +405,8 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             fold_note = ", weight-norms folded"
         else:
             fold_note = ""
-        print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note}{fold_note})")
+        legacy_note = ", legacy v1" if arch_version == 1 else ""
+        print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note}{fold_note}{legacy_note})")
 
     if args.test is not None:
         pixels, _ = read_image(args.test)
@@ -455,6 +460,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             state_key=args.state_key,
             slow_gains_folded=slow_gains_folded,
             wn_folded=wn_folded,
+            arch_version=arch_version,
         )
         if write_onnx:
             onnx_path.write_bytes(onnx_bytes)
@@ -491,6 +497,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
                 state_key_used,
                 slow_gains_folded,
                 wn_folded,
+                arch_version=arch_version,
             )
             if not check_record["passed"]:
                 staged_path.replace(failed_path)

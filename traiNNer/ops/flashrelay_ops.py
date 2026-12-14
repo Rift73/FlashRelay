@@ -100,9 +100,14 @@ def ensure_loaded(*, allow_jit: bool = True) -> bool:
         try:
             nvidia_root = Path(torch.__file__).resolve().parent.parent / "nvidia"
             if nvidia_root.is_dir():
-                for inc in sorted(nvidia_root.glob("*/include")):
-                    if inc.is_dir():
-                        extra_include_paths.append(str(inc))
+                cu_maj = (torch.version.cuda or "").split(".")[0]
+                unified = nvidia_root / f"cu{cu_maj}" / "include" if cu_maj else None
+                if unified is not None and unified.is_dir():
+                    extra_include_paths.append(str(unified))
+                else:
+                    for inc in sorted(nvidia_root.glob("*/include")):
+                        if inc.is_dir():
+                            extra_include_paths.append(str(inc))
         except Exception:
             pass
         _C = load(

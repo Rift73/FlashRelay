@@ -2,8 +2,12 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
+#include <cstdio>
 #include <mutex>
 #include <unordered_map>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #include "common.cuh"
 
 namespace fr_train {
@@ -1649,6 +1653,74 @@ static std::mutex g_lt_mu;
 static std::unordered_map<LtBgradKey, LtBgradPlan, LtBgradKeyHash> g_lt_plans;
 static std::unordered_map<int, void*> g_lt_ws;
 static constexpr size_t kLtWsBytes = 32 * 1024 * 1024;
+
+struct LtApi {
+    decltype(&cublasLtMatmulDescCreate) desc_create = nullptr;
+    decltype(&cublasLtMatmulDescDestroy) desc_destroy = nullptr;
+    decltype(&cublasLtMatmulDescSetAttribute) desc_set_attr = nullptr;
+    decltype(&cublasLtMatrixLayoutCreate) layout_create = nullptr;
+    decltype(&cublasLtMatrixLayoutDestroy) layout_destroy = nullptr;
+    decltype(&cublasLtMatmulPreferenceCreate) pref_create = nullptr;
+    decltype(&cublasLtMatmulPreferenceDestroy) pref_destroy = nullptr;
+    decltype(&cublasLtMatmulPreferenceSetAttribute) pref_set_attr = nullptr;
+    decltype(&cublasLtMatmulAlgoGetHeuristic) algo_heuristic = nullptr;
+    decltype(&cublasLtMatmul) matmul = nullptr;
+    bool ok = false;
+};
+
+static const LtApi& get_lt_api() {
+    static const LtApi api = []() {
+        LtApi a{};
+#if defined(_WIN32)
+        a.desc_create = &cublasLtMatmulDescCreate;
+        a.desc_destroy = &cublasLtMatmulDescDestroy;
+        a.desc_set_attr = &cublasLtMatmulDescSetAttribute;
+        a.layout_create = &cublasLtMatrixLayoutCreate;
+        a.layout_destroy = &cublasLtMatrixLayoutDestroy;
+        a.pref_create = &cublasLtMatmulPreferenceCreate;
+        a.pref_destroy = &cublasLtMatmulPreferenceDestroy;
+        a.pref_set_attr = &cublasLtMatmulPreferenceSetAttribute;
+        a.algo_heuristic = &cublasLtMatmulAlgoGetHeuristic;
+        a.matmul = &cublasLtMatmul;
+        a.ok = true;
+#else
+        int rt_ver = 0;
+        cudaRuntimeGetVersion(&rt_ver);
+        const int cu_maj = rt_ver / 1000;
+        char soname[64];
+        std::snprintf(soname, sizeof(soname), "libcublasLt.so.%d", cu_maj);
+        // Bind strictly to the libcublasLt matching PyTorch's CUDA runtime major version
+        // (avoids ABI crash if another package e.g. TensorFlow preloaded libcublasLt.so.12).
+        void* h = dlopen(soname, RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) {
+            h = dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (h) {
+            using GetVerFn = size_t (*)();
+            auto get_ver = reinterpret_cast<GetVerFn>(dlsym(h, "cublasLtGetVersion"));
+            const int lt_maj = get_ver ? static_cast<int>(get_ver() / 10000) : cu_maj;
+            if (lt_maj == cu_maj) {
+                a.desc_create = reinterpret_cast<decltype(a.desc_create)>(dlsym(h, "cublasLtMatmulDescCreate"));
+                a.desc_destroy = reinterpret_cast<decltype(a.desc_destroy)>(dlsym(h, "cublasLtMatmulDescDestroy"));
+                a.desc_set_attr = reinterpret_cast<decltype(a.desc_set_attr)>(dlsym(h, "cublasLtMatmulDescSetAttribute"));
+                a.layout_create = reinterpret_cast<decltype(a.layout_create)>(dlsym(h, "cublasLtMatrixLayoutCreate"));
+                a.layout_destroy = reinterpret_cast<decltype(a.layout_destroy)>(dlsym(h, "cublasLtMatrixLayoutDestroy"));
+                a.pref_create = reinterpret_cast<decltype(a.pref_create)>(dlsym(h, "cublasLtMatmulPreferenceCreate"));
+                a.pref_destroy = reinterpret_cast<decltype(a.pref_destroy)>(dlsym(h, "cublasLtMatmulPreferenceDestroy"));
+                a.pref_set_attr = reinterpret_cast<decltype(a.pref_set_attr)>(dlsym(h, "cublasLtMatmulPreferenceSetAttribute"));
+                a.algo_heuristic = reinterpret_cast<decltype(a.algo_heuristic)>(dlsym(h, "cublasLtMatmulAlgoGetHeuristic"));
+                a.matmul = reinterpret_cast<decltype(a.matmul)>(dlsym(h, "cublasLtMatmul"));
+                a.ok = a.desc_create && a.desc_destroy && a.desc_set_attr &&
+                       a.layout_create && a.layout_destroy &&
+                       a.pref_create && a.pref_destroy && a.pref_set_attr &&
+                       a.algo_heuristic && a.matmul;
+            }
+        }
+#endif
+        return a;
+    }();
+    return api;
+}
 }  // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
@@ -1675,9 +1747,10 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
         return {dw_fb, db_fb};
     };
 
-    // Fallback cleanly if SM < 8.0 or unsupported shape/dtype
+    // Fallback cleanly if SM < 8.0, cuBLASLt runtime unavailable, or unsupported shape/dtype
+    const auto& lt = get_lt_api();
     auto* prop = at::cuda::getCurrentDeviceProperties();
-    if (!prop || prop->major < 8 || (N % 8) != 0 || (K % 8) != 0 ||
+    if (!lt.ok || !prop || prop->major < 8 || (N % 8) != 0 || (K % 8) != 0 ||
         (dy_c.scalar_type() != torch::kBFloat16 && dy_c.scalar_type() != torch::kHalf)) {
         return run_matmul_fb();
     }
@@ -1710,37 +1783,37 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                 auto dw_tmp = torch::empty({N, K}, dy_c.options().dtype(out_scalar));
                 auto db_tmp = torch::empty({N}, dy_c.options().dtype(out_scalar));
                 auto build_lt = [&](bool use_bgrad, LtBgradPlan& cand, float& best_ms) -> bool {
-                    if (cublasLtMatmulDescCreate(&cand.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+                    if (lt.desc_create(&cand.opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
                         return false;
                     }
                     cublasOperation_t opA = CUBLAS_OP_N, opB = CUBLAS_OP_T;
-                    cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
-                    cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+                    lt.desc_set_attr(cand.opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+                    lt.desc_set_attr(cand.opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
                     if (use_bgrad) {
                         cublasLtEpilogue_t epi = CUBLASLT_EPILOGUE_BGRADB;
-                        cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
-                        cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &odt, sizeof(odt));
+                        lt.desc_set_attr(cand.opDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof(epi));
+                        lt.desc_set_attr(cand.opDesc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &odt, sizeof(odt));
                         void* bptr = db_tmp.data_ptr();
-                        cublasLtMatmulDescSetAttribute(cand.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
+                        lt.desc_set_attr(cand.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
                     }
-                    cublasLtMatrixLayoutCreate(&cand.aDesc, idt, K, M, K);
-                    cublasLtMatrixLayoutCreate(&cand.bDesc, idt, N, M, N);
-                    cublasLtMatrixLayoutCreate(&cand.cDesc, odt, K, N, K);
+                    lt.layout_create(&cand.aDesc, idt, K, M, K);
+                    lt.layout_create(&cand.bDesc, idt, N, M, N);
+                    lt.layout_create(&cand.cDesc, odt, K, N, K);
 
                     cublasLtMatmulPreference_t pref = nullptr;
-                    cublasLtMatmulPreferenceCreate(&pref);
+                    lt.pref_create(&pref);
                     size_t ws_lim = kLtWsBytes;
-                    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim));
+                    lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim));
                     cublasLtMatmulHeuristicResult_t res[16];
                     int returned = 0;
-                    cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                    cublasStatus_t st = lt.algo_heuristic(
                         handle, cand.opDesc, cand.aDesc, cand.bDesc, cand.cDesc, cand.cDesc, pref, 16, res, &returned);
-                    cublasLtMatmulPreferenceDestroy(pref);
+                    lt.pref_destroy(pref);
                     if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) {
-                        cublasLtMatrixLayoutDestroy(cand.aDesc);
-                        cublasLtMatrixLayoutDestroy(cand.bDesc);
-                        cublasLtMatrixLayoutDestroy(cand.cDesc);
-                        cublasLtMatmulDescDestroy(cand.opDesc);
+                        lt.layout_destroy(cand.aDesc);
+                        lt.layout_destroy(cand.bDesc);
+                        lt.layout_destroy(cand.cDesc);
+                        lt.desc_destroy(cand.opDesc);
                         cand = LtBgradPlan{};
                         return false;
                     }
@@ -1752,20 +1825,20 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
                         if (cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
                             for (int i = 0; i < returned; ++i) {
-                                if (cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
-                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
-                                                   dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes,
-                                                   stream) != CUBLAS_STATUS_SUCCESS) {
+                                if (lt.matmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                              dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                              dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes,
+                                              stream) != CUBLAS_STATUS_SUCCESS) {
                                     continue;
                                 }
-                                cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
-                                               dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
-                                               dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
+                                lt.matmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                          dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                          dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
                                 cudaEventRecord(ev0, stream);
                                 for (int it = 0; it < 6; ++it) {
-                                    cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
-                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
-                                                   dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
+                                    lt.matmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                              dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                              dw_tmp.data_ptr(), cand.cDesc, &res[i].algo, ws, kLtWsBytes, stream);
                                 }
                                 cudaEventRecord(ev1, stream);
                                 cudaEventSynchronize(ev1);
@@ -1778,17 +1851,17 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                             }
                             if (!use_bgrad && best_ms < 1e29f) {
                                 for (int w = 0; w < 2; ++w) {
-                                    cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
-                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
-                                                   dw_tmp.data_ptr(), cand.cDesc, &cand.algo, ws, kLtWsBytes, stream);
+                                    lt.matmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                              dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                              dw_tmp.data_ptr(), cand.cDesc, &cand.algo, ws, kLtWsBytes, stream);
                                     auto b_t = bias_sum_bwd(dy_c);
                                     if (!out_fp32) b_t = b_t.to(dy_c.scalar_type());
                                 }
                                 cudaEventRecord(ev0, stream);
                                 for (int it = 0; it < 6; ++it) {
-                                    cublasLtMatmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
-                                                   dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
-                                                   dw_tmp.data_ptr(), cand.cDesc, &cand.algo, ws, kLtWsBytes, stream);
+                                    lt.matmul(handle, cand.opDesc, &alpha, x_c.data_ptr(), cand.aDesc,
+                                              dy_c.data_ptr(), cand.bDesc, &beta, dw_tmp.data_ptr(), cand.cDesc,
+                                              dw_tmp.data_ptr(), cand.cDesc, &cand.algo, ws, kLtWsBytes, stream);
                                     auto b_t = bias_sum_bwd(dy_c);
                                     if (!out_fp32) b_t = b_t.to(dy_c.scalar_type());
                                 }
@@ -1803,11 +1876,11 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                     return true;
                 };
 
-                auto destroy_lt = [](LtBgradPlan& c) {
-                    if (c.aDesc) cublasLtMatrixLayoutDestroy(c.aDesc);
-                    if (c.bDesc) cublasLtMatrixLayoutDestroy(c.bDesc);
-                    if (c.cDesc) cublasLtMatrixLayoutDestroy(c.cDesc);
-                    if (c.opDesc) cublasLtMatmulDescDestroy(c.opDesc);
+                auto destroy_lt = [&](LtBgradPlan& c) {
+                    if (c.aDesc) lt.layout_destroy(c.aDesc);
+                    if (c.bDesc) lt.layout_destroy(c.bDesc);
+                    if (c.cDesc) lt.layout_destroy(c.cDesc);
+                    if (c.opDesc) lt.desc_destroy(c.opDesc);
                     c = LtBgradPlan{};
                 };
 
@@ -1860,9 +1933,9 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
         {
             std::lock_guard<std::mutex> lock(g_lt_mu);
             void* bptr = db.data_ptr();
-            cublasLtMatmulDescSetAttribute(plan.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
+            lt.desc_set_attr(plan.opDesc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bptr, sizeof(bptr));
             const float alpha = 1.0f, beta = 0.0f;
-            st = cublasLtMatmul(
+            st = lt.matmul(
                 handle, plan.opDesc, &alpha,
                 x_c.data_ptr(), plan.aDesc,
                 dy_c.data_ptr(), plan.bDesc,
@@ -1876,7 +1949,7 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
     }
 
     const float alpha = 1.0f, beta = 0.0f;
-    cublasStatus_t st = cublasLtMatmul(
+    cublasStatus_t st = lt.matmul(
         handle, plan.opDesc, &alpha,
         x_c.data_ptr(), plan.aDesc,
         dy_c.data_ptr(), plan.bDesc,

@@ -8,7 +8,7 @@ from typing import Any
 import zipfile
 
 from . import UserError
-from .vendor.flashrelay_arch import normalize_state_dict
+from .vendor.flashrelay_arch import detect_checkpoint_schema, normalize_state_dict
 
 STATE_KEYS = ("params_ema", "params", "state_dict", "model")
 
@@ -62,26 +62,20 @@ def read_state(path: Path, state_key: str | None) -> tuple[dict[str, Any], str |
     return state, state_key
 
 
-def detect(state: dict[str, Any]) -> tuple[int, bool, bool]:
-    """Verify a FlashRelay state dict and return `(scale, slow_gains_folded, wn_folded)`."""
-    import torch
-
+def detect(state: dict[str, Any]) -> tuple[int, bool, bool, int]:
+    """Verify a FlashRelay state dict and return `(scale, slow_gains_folded, wn_folded, arch_version)`."""
     required = ("stem_full.weight", "stem_pack.weight", "atd_g4.gate", "g5_blocks.12.proj.weight")
     if not all(k in state for k in required):
         raise UserError("The file's weights do not match the FlashRelay architecture.")
     if "atd_g2.gate" in state or "groups.3.blocks.6.proj.weight" in state or "g5_blocks.13.proj.weight" in state:
         raise UserError("The file's weights do not match the released FlashRelay architecture.")
-    wn_folded = not any(k.endswith(".wn_gain") for k in state)
-
-    # SlowGain x4 stores all 146 LayerNorm weights at ~0.25 (1/4) while training,
-    # whereas fold_for_export() / prepare_for_export() scales them to ~1.0.
-    ln_weights = [
-        v.detach().float().abs().median().item()
+    ln_present = any(
+        (k.endswith(".norm1.weight") or k.endswith(".norm2.weight")) and v.is_floating_point()
         for k, v in state.items()
-        if (k.endswith(".norm1.weight") or k.endswith(".norm2.weight")) and v.is_floating_point()
-    ]
-    if not ln_weights:
+    )
+    if not ln_present:
         raise UserError("The file is missing FlashRelay LayerNorm weights.")
-    ln_med = float(torch.tensor(ln_weights).median().item())
-    slow_gains_folded = ln_med >= 0.55
-    return 2, slow_gains_folded, wn_folded
+    arch_version, slow_gains_folded, wn_folded = detect_checkpoint_schema(state)
+    if arch_version not in (1, 2):
+        raise UserError(f"Unsupported FlashRelay checkpoint arch_version={arch_version}.")
+    return 2, slow_gains_folded, wn_folded, arch_version

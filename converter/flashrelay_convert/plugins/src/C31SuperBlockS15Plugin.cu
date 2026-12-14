@@ -25,7 +25,7 @@ int init_norm_gemm_k2_s15() noexcept;
 int launch_norm_gemm_k2_s15(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
-    int pack_qk, cudaStream_t stream) noexcept;
+    int pack_qk, cudaStream_t stream, int qk_norm = 0) noexcept;
 int launch_norm_gemm_near_any_s15(
     int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
@@ -55,6 +55,12 @@ void launch_w32_band_s15(
 }  // namespace c16_fg_host
 
 namespace c10_bifocal {
+void launch_near_fp32qk_band_s15(
+    int n_near, int shift, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
+    cudaStream_t stream);
 void launch_near4_band_s15(
     int shift, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
@@ -62,6 +68,10 @@ void launch_near4_band_s15(
     int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
 }  // namespace c10_bifocal
+
+namespace c31_rms_cond {
+int launch_rms_cond_fp16(__half const* X, __half* Y, int M, cudaStream_t stream) noexcept;
+}  // namespace c31_rms_cond
 
 namespace c31_super_ffn {
 int init_super_ffn_s15() noexcept;
@@ -77,7 +87,8 @@ int launch_super_ffn_band_s15(
     __half const* fc2_W, __half const* fc2_B,
     __half* Y_out, __half* ws_scratch,
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
-    cudaStream_t stream) noexcept;
+    cudaStream_t stream,
+    __half* Y_rms_out = nullptr) noexcept;
 }  // namespace c31_super_ffn
 
 namespace c31_super_block {
@@ -416,9 +427,9 @@ class C31SuperBlockPlugin final : public IPluginV3,
                                   public IPluginV3OneCore,
                                   public IPluginV3OneBuild,
                                   public IPluginV3OneRuntime {
-    int32_t n_near_{2}, near_shift_{0}, far_shift_{0}, half_qk_{1}, pack_qk_{1}, v_perm_{1}, hwc8_{1}, rev_{0};
-    PluginField f_[8];
-    PluginFieldCollection fc_{8, f_};
+    int32_t n_near_{2}, near_shift_{0}, far_shift_{0}, half_qk_{1}, pack_qk_{1}, v_perm_{1}, hwc8_{1}, rev_{0}, qk_norm_{0}, out_rms_{0};
+    PluginField f_[10];
+    PluginFieldCollection fc_{10, f_};
 
     int l2_bytes_{64 * 1024 * 1024};
     int sm_major_{0};
@@ -439,15 +450,18 @@ class C31SuperBlockPlugin final : public IPluginV3,
         f_[5] = {"v_perm",     &v_perm_,     PluginFieldType::kINT32, 1};
         f_[6] = {"hwc8",       &hwc8_,       PluginFieldType::kINT32, 1};
         f_[7] = {"rev",        &rev_,        PluginFieldType::kINT32, 1};
+        f_[8] = {"qk_norm",    &qk_norm_,    PluginFieldType::kINT32, 1};
+        f_[9] = {"out_rms",    &out_rms_,    PluginFieldType::kINT32, 1};
     }
 
     int off_ffn() const noexcept { return (n_near_ < 4) ? 9 : 7; }
     int nb_in() const noexcept { return off_ffn() + 12 + (DO_SUB ? 1 : 0); }
+    int nb_out() const noexcept { return (!DO_SUB && out_rms_) ? 2 : 1; }
 
 public:
     C31SuperBlockPlugin(int32_t nn = 2, int32_t ns = 0, int32_t fs = 0,
-                        int32_t hq = 1, int32_t pq = 1, int32_t vp = 1, int32_t h8 = 1, int32_t rv = 0)
-        : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), pack_qk_(pq), v_perm_(vp), hwc8_(h8), rev_(rv) {
+                        int32_t hq = 1, int32_t pq = 1, int32_t vp = 1, int32_t h8 = 1, int32_t rv = 0, int32_t qn = 0, int32_t orms = 0)
+        : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), pack_qk_(pq), v_perm_(vp), hwc8_(h8), rev_(rv), qk_norm_(qn), out_rms_(DO_SUB ? 0 : orms) {
         init_f();
     }
     ~C31SuperBlockPlugin() override {
@@ -465,7 +479,7 @@ public:
     }
     IPluginV3* clone() noexcept override {
         return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(
-            n_near_, near_shift_, far_shift_, half_qk_, pack_qk_, v_perm_, hwc8_, rev_);
+            n_near_, near_shift_, far_shift_, half_qk_, pack_qk_, v_perm_, hwc8_, rev_, qk_norm_, out_rms_);
     }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override {
@@ -473,32 +487,34 @@ public:
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
-    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t getNbOutputs() const noexcept override { return nb_out(); }
 
     int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
-        if (!out || no != 1 || ni != nb_in()) return 1;
+        if (!out || no != nb_out() || ni != nb_in()) return 1;
         out[0] = DataType::kHALF;
+        if (no == 2) out[1] = DataType::kHALF;
         return 0;
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns,
                             DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
-        if (!in || !out || ni != nb_in() || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
+        if (!in || !out || ni != nb_in() || no != nb_out() || ns != 0 || in[0].nbDims != 4) return 1;
         out[0] = in[0];
+        if (no == 2) out[1] = in[0];
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         int const req_ni = nb_in();
-        if (!io || ni != req_ni || no != 1 || p < 0 || p > req_ni) return false;
+        int const req_no = nb_out();
+        if (!io || ni != req_ni || no != req_no || p < 0 || p >= req_ni + req_no) return false;
         int const of = off_ffn();
-        bool const is_act = (p == 0) || (DO_SUB && p == req_ni - 1) || (p == req_ni);
-        auto const req_fmt = (hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        if (io[p].desc.format != req_fmt) return false;
+        bool const is_act = (p == 0) || (DO_SUB && p == req_ni - 1) || (p >= req_ni);
+        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         bool const is_fp32 = (p >= of + 6 && p <= of + 9);
         return io[p].desc.type == (is_fp32 ? DataType::kFLOAT : DataType::kHALF);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        if (!in || ni != nb_in() || no != 1) return 1;
+        if (!in || ni != nb_in() || no != nb_out()) return 1;
         int const cd = hwc8_ ? 1 : 3;
         return (in[0].desc.dims.nbDims == 4 && in[0].desc.dims.d[0] == 1 && in[0].desc.dims.d[cd] == 128) ? 0 : 1;
     }
@@ -513,8 +529,8 @@ public:
         // Safe upper bound across any dynamic (H, W) <= (maxH, maxW), including 1-band transitions
         size_t const full_qkvg = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 448u * sizeof(__half));
         size_t const full_o    = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 128u * sizeof(__half));
-        size_t const cap_shared = std::max(p_max.ws_shared, std::min(full_qkvg, align256(static_cast<size_t>(l2))));
-        size_t const cap_o      = std::max(p_max.ws_o,      std::min(full_o,    align256((static_cast<size_t>(l2) * 35u) / 100u)));
+        size_t const cap_shared = std::max(p_max.ws_shared, std::min(full_qkvg + 512u, align256((static_cast<size_t>(l2) * 105u) / 100u) + 512u));
+        size_t const cap_o      = std::max(p_max.ws_o,      std::min(full_o + 512u,    align256((static_cast<size_t>(l2) * 60u) / 100u) + 512u));
         return std::max(p_max.ws_total, cap_shared + cap_o);
     }
     int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn,
@@ -597,6 +613,7 @@ public:
         auto* fc2_B  = static_cast<__half const*>(in[of + 11]);
         auto* sub_in = DO_SUB ? static_cast<__half const*>(in[of + 12]) : nullptr;
         auto* Y_out  = static_cast<__half*>(out[0]);
+        auto* Y_rms  = (!DO_SUB && out_rms_) ? static_cast<__half*>(out[1]) : nullptr;
 
         auto* ws_raw = static_cast<char*>(workspace);
         auto* ws_shared = reinterpret_cast<__half*>(ws_raw);
@@ -615,7 +632,7 @@ public:
             int const eff_pack = (pack_qk_ && ((M_band & 7) == 0)) ? 1 : 0;
 
             bool const use_ng_near = (B == 1) && (plan_.o_ring_mask < 0) && (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) &&
-                                     (n_near_ == 1 || n_near_ == 2 || n_near_ == 4) && eff_pack && v_perm_ && half_qk_;
+                                     (n_near_ == 1 || n_near_ == 2 || n_near_ == 4) && eff_pack && v_perm_ && half_qk_ && !qk_norm_;
             if (use_ng_near) {
                 if (c31_ng_host::launch_norm_gemm_near_any_s15(
                         n_near_, nsh, X, ng_lw, ng_lb, ng_W, ng_B, pq_n, pk_n, ws_shared, ws_o, H, W, stream) != 0) {
@@ -630,7 +647,7 @@ public:
             } else {
             if (c31_ng_host::launch_norm_gemm_k2_s15(
                     X + static_cast<size_t>(bs.p0) * W * 128u,
-                    ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream) != 0) {
+                    ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream, qk_norm_) != 0) {
                 return 1;
             }
 
@@ -645,10 +662,17 @@ public:
                         nf, fsh_flag, half_qk_, eff_pack, v_perm_,
                         ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
                         H, W, bs.p0, M_band, plan_.o_ring_mask, aux_stream_);
-                    c16_nc_host::launch_near_band_s15(
-                        n_near_, nsh, eff_pack, v_perm_,
-                        ws_shared, pq_n, pk_n, ws_o, H, W,
-                        bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    if (half_qk_) {
+                        c16_nc_host::launch_near_band_s15(
+                            n_near_, nsh, eff_pack, v_perm_,
+                            ws_shared, pq_n, pk_n, ws_o, H, W,
+                            bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    } else {
+                        c10_bifocal::launch_near_fp32qk_band_s15(
+                            n_near_, nsh, eff_pack, v_perm_,
+                            ws_shared, pq_n, pk_n, ws_o, H, W,
+                            bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    }
                     if (cudaEventRecord(ev_done_, aux_stream_) != cudaSuccess) return 1;
                     if (cudaStreamWaitEvent(stream, ev_done_, 0) != cudaSuccess) return 1;
                 } else if (do_far) {
@@ -657,10 +681,17 @@ public:
                         ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
                         H, W, bs.p0, M_band, plan_.o_ring_mask, stream);
                 } else if (do_near) {
-                    c16_nc_host::launch_near_band_s15(
-                        n_near_, nsh, eff_pack, v_perm_,
-                        ws_shared, pq_n, pk_n, ws_o, H, W,
-                        bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    if (half_qk_) {
+                        c16_nc_host::launch_near_band_s15(
+                            n_near_, nsh, eff_pack, v_perm_,
+                            ws_shared, pq_n, pk_n, ws_o, H, W,
+                            bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    } else {
+                        c10_bifocal::launch_near_fp32qk_band_s15(
+                            n_near_, nsh, eff_pack, v_perm_,
+                            ws_shared, pq_n, pk_n, ws_o, H, W,
+                            bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    }
                 }
             } else if (nwin_band > 0) {
                 c10_bifocal::launch_near4_band_s15(
@@ -671,15 +702,21 @@ public:
             }
 
             if (bs.ffn_r1 > bs.ffn_r0) {
+                bool const can_fuse_rms = (Y_rms != nullptr) && (B == 1) && (plan_.o_ring_mask < 0)
+                                       && (bs.ffn_r0 == 0) && (bs.ffn_r1 == H) && (bs.proj_r0 == 0) && (bs.proj_r1 == H);
                 if (c31_super_ffn::launch_super_ffn_band_s15(
                         DO_SUB, ws_o, plan_.o_ring_mask, X, sub_in,
                         p_W1, p_B1, ln1_w, ln1_b, fc1_W, fc1_B,
                         ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,
                         Y_out, ws_shared, H, W,
-                        bs.ffn_r0, bs.ffn_r1, bs.proj_r0, bs.proj_r1, stream) != 0) {
+                        bs.ffn_r0, bs.ffn_r1, bs.proj_r0, bs.proj_r1, stream,
+                        can_fuse_rms ? Y_rms : nullptr) != 0) {
                     return 1;
                 }
             }
+        }
+        if (Y_rms != nullptr && !(B == 1 && plan_.o_ring_mask < 0)) {
+            return c31_rms_cond::launch_rms_cond_fp16(Y_out, Y_rms, H * W, stream);
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
@@ -689,8 +726,8 @@ public:
 
 template <bool DO_SUB>
 class C31SuperBlockCreator final : public IPluginCreatorV3One {
-    PluginField f_[8];
-    PluginFieldCollection fc_{8, f_};
+    PluginField f_[10];
+    PluginFieldCollection fc_{10, f_};
 public:
     C31SuperBlockCreator() {
         f_[0] = {"n_near",     nullptr, PluginFieldType::kINT32, 1};
@@ -701,6 +738,8 @@ public:
         f_[5] = {"v_perm",     nullptr, PluginFieldType::kINT32, 1};
         f_[6] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
         f_[7] = {"rev",        nullptr, PluginFieldType::kINT32, 1};
+        f_[8] = {"qk_norm",    nullptr, PluginFieldType::kINT32, 1};
+        f_[9] = {"out_rms",    nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
         return DO_SUB ? "C31SuperBlockSub_TRT" : "C31SuperBlockAdd_TRT";
@@ -709,7 +748,7 @@ public:
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t nn = 2, ns = 0, fs = 0, hq = 1, pq = 1, vp = 1, h8 = 1, rv = 0;
+        int32_t nn = 2, ns = 0, fs = 0, hq = 1, pq = 1, vp = 1, h8 = 1, rv = 0, qn = 0, orms = 0;
         if (fc) {
             for (int32_t i = 0; i < fc->nbFields; ++i) {
                 int32_t const v = *static_cast<int32_t const*>(fc->fields[i].data);
@@ -721,9 +760,11 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "v_perm")) vp = v;
                 else if (!std::strcmp(fc->fields[i].name, "hwc8")) h8 = v;
                 else if (!std::strcmp(fc->fields[i].name, "rev")) rv = v;
+                else if (!std::strcmp(fc->fields[i].name, "qk_norm")) qn = v;
+                else if (!std::strcmp(fc->fields[i].name, "out_rms")) orms = v;
             }
         }
-        return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(nn, ns, fs, hq, pq, vp, h8, rv);
+        return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(nn, ns, fs, hq, pq, vp, h8, rv, qn, orms);
     }
 };
 

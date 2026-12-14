@@ -175,12 +175,13 @@ def _fast_conv2d_nhwc(conv: nn.Conv2d, x_nhwc: Tensor) -> Tensor:
     if (
         x_nhwc.is_cuda
         and x_nhwc.dtype in (torch.bfloat16, torch.float16)
-        and type(conv) is nn.Conv2d
         and conv.groups == 1
         and not hasattr(conv, "w_gain")
         and not hasattr(conv, "dw_gain")
+        and (type(conv) is nn.Conv2d or hasattr(conv, "effective_weight"))
     ):
-        w = conv.weight.to(dtype=x_nhwc.dtype, memory_format=torch.channels_last)
+        w_src = conv.effective_weight() if hasattr(conv, "effective_weight") else conv.weight
+        w = w_src.to(dtype=x_nhwc.dtype, memory_format=torch.channels_last)
         b = conv.bias.to(dtype=x_nhwc.dtype) if conv.bias is not None else None
         return F.conv2d(
             x_nhwc.permute(0, 3, 1, 2), w, b, conv.stride, conv.padding, conv.dilation, conv.groups
@@ -298,6 +299,15 @@ def _fast_fourier_local_and_axis(
         return pq_loc, pk_loc, phy.cos(), phy.sin(), phx.cos(), phx.sin()
 
 
+def _ln_weight_and_gain(mod: nn.LayerNorm) -> tuple[Tensor, float]:
+    if hasattr(mod, "effective_weight"):
+        w = mod.effective_weight()
+        assert w is not None
+        return w, 1.0
+    assert mod.weight is not None
+    return mod.weight, float(getattr(mod, "w_gain", 1.0))
+
+
 def _fast_ln128(mod: nn.LayerNorm, x: Tensor) -> Tensor:
     if (
         x.is_cuda
@@ -306,34 +316,45 @@ def _fast_ln128(mod: nn.LayerNorm, x: Tensor) -> Tensor:
         and mod.weight is not None
         and mod.bias is not None
     ):
-        return fops.ln128_gain(x, mod.weight, mod.bias, float(getattr(mod, "w_gain", 1.0)), float(mod.eps))
+        w, w_gain = _ln_weight_and_gain(mod)
+        return fops.ln128_gain(x, w, mod.bias, w_gain, float(mod.eps))
     return mod(x)
 
 
 def _fast_ffn(ffn: Any, x: Tensor) -> Tensor:
     if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and ffn.ffn_dim == 128:
         fc1_out = _fast_linear(x, ffn.fc1.weight, ffn.fc1.bias)
-        w_gain = float(getattr(ffn.norm_g, "w_gain", 1.0))
-        a, gn = fops.gelu_split_ln128(fc1_out, ffn.norm_g.weight, ffn.norm_g.bias, w_gain, float(ffn.norm_g.eps))
+        w_g, w_gain = _ln_weight_and_gain(ffn.norm_g)
+        a, gn = fops.gelu_split_ln128(fc1_out, w_g, ffn.norm_g.bias, w_gain, float(ffn.norm_g.eps))
         dw_gain = float(getattr(ffn.dw, "dw_gain", 1.0))
         ag = fops.dw3x3_mul_nhwc(gn, a, ffn.dw.weight, ffn.dw.bias, dw_gain)
         return _fast_linear(ag, ffn.fc2.weight, ffn.fc2.bias)
     return ffn(x)
 
 
-def _fast_project_qkvg(blk: Any, y: Tensor) -> Tensor:
+def _fast_project_qkvg(blk: Any, y: Tensor, helpers: Any) -> Tensor:
     if blk.wn_gain is None:
-        return _fast_linear(y, blk.qkvg.weight, blk.qkvg.bias)
-    wn_scale = float(getattr(blk, "wn_scale", 1.0))
-    code = 0 if y.dtype == torch.bfloat16 else 1
-    w_eff = fops.qkvg_wn(blk.qkvg.weight, blk.wn_gain, wn_scale, code)
-    return _fast_linear(y, w_eff, blk.qkvg.bias)
+        qkvg = _fast_linear(y, blk.qkvg.weight, blk.qkvg.bias)
+    elif getattr(blk, "bounded_wn", False):
+        g_eff = blk.effective_wn_gain()
+        assert g_eff is not None
+        code = 0 if y.dtype == torch.bfloat16 else 1
+        w_eff = fops.qkvg_wn(blk.qkvg.weight, g_eff, 1.0, code)
+        qkvg = _fast_linear(y, w_eff, blk.qkvg.bias)
+    else:
+        wn_scale = float(getattr(blk, "wn_scale", 1.0))
+        code = 0 if y.dtype == torch.bfloat16 else 1
+        w_eff = fops.qkvg_wn(blk.qkvg.weight, blk.wn_gain, wn_scale, code)
+        qkvg = _fast_linear(y, w_eff, blk.qkvg.bias)
+    if getattr(blk, "qk_norm", False):
+        qkvg = helpers._qk_bound_norm(qkvg)
+    return qkvg
 
 
-def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float) -> tuple[Tensor, Tensor]:
+def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, helpers: Any) -> tuple[Tensor, Tensor]:
     """Run BifocalBlock given precomputed y = norm1(x); returns (z, ffn_out) for inter-block res_ln fusion."""
     _, h, w, _ = x.shape
-    qkvg = _fast_project_qkvg(blk, y)
+    qkvg = _fast_project_qkvg(blk, y, helpers)
 
     pq_n, pk_n = _fast_factors_rect(blk.near_pos, 8, 8, amp_bound)
     if blk.n_far == 0:
@@ -365,14 +386,14 @@ def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float) -
             o_gated = fops.bifocal_unpack_gate_std(o_n, o_f, gate, blk.n_near, blk.near_shift, fsh)
 
     proj_out = _fast_linear(o_gated, blk.proj.weight, blk.proj.bias)
-    w_gain2 = float(getattr(blk.norm2, "w_gain", 1.0))
-    z, y2 = fops.res_ln128_gain(x, proj_out, blk.norm2.weight, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
+    w2, w_gain2 = _ln_weight_and_gain(blk.norm2)
+    z, y2 = fops.res_ln128_gain(x, proj_out, w2, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
     return z, _fast_ffn(blk.ffn, y2)
 
 
-def _fast_bifocal_block(blk: Any, x: Tensor, amp_bound: float) -> Tensor:
+def _fast_bifocal_block(blk: Any, x: Tensor, amp_bound: float, helpers: Any) -> Tensor:
     y = _fast_ln128(blk.norm1, x)
-    z, ffn_out = _fast_bifocal_block_body(blk, x, y, amp_bound)
+    z, ffn_out = _fast_bifocal_block_body(blk, x, y, amp_bound, helpers)
     return z + ffn_out
 
 
@@ -427,12 +448,12 @@ def _fast_compute_tile_masses(q_full: Tensor, k_full: Tensor, scale: float, chun
     return masses
 
 
-def _fast_iet_block_inner(blk: Any, x: Tensor, tile_ids: Tensor, amp_bound: float) -> Tensor:
+def _fast_iet_block_inner(blk: Any, x: Tensor, tile_ids: Tensor, amp_bound: float, helpers: Any) -> Tensor:
     _, h, w, _ = x.shape
     th = (h + (16 - h % 16) % 16) // 16
     tw = (w + (16 - w % 16) % 16) // 16
     y = _fast_ln128(blk.norm1, x)
-    qkvg = _fast_project_qkvg(blk, y)
+    qkvg = _fast_project_qkvg(blk, y, helpers)
     pq_n, pk_n = _fast_factors_rect(blk.near_pos, 8, 8, amp_bound)
     pq_loc, pk_loc, cy, sy, cx, sx = _fast_fourier_local_and_axis(blk.far_pos, th, tw, amp_bound)
     q_n, k_n, v_n, q_iet, k_iet, v_iet, gate = fops.iet_pack_rot(
@@ -442,8 +463,8 @@ def _fast_iet_block_inner(blk: Any, x: Tensor, tile_ids: Tensor, amp_bound: floa
     o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk.scale)
     o_gated = fops.iet_unpack_gate(o_n, o_i, gate, blk.n_near, blk.near_shift)
     proj_out = _fast_linear(o_gated, blk.proj.weight, blk.proj.bias)
-    w_gain2 = float(getattr(blk.norm2, "w_gain", 1.0))
-    z, y2 = fops.res_ln128_gain(x, proj_out, blk.norm2.weight, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
+    w2, w_gain2 = _ln_weight_and_gain(blk.norm2)
+    z, y2 = fops.res_ln128_gain(x, proj_out, w2, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
     return z + _fast_ffn(blk.ffn, y2)
 
 
@@ -463,7 +484,7 @@ def _fast_iet_block_body(
     nt = th * tw
     amp_bound = float(helpers._AMP_BOUND)
 
-    qkvg = _fast_project_qkvg(blk, y)
+    qkvg = _fast_project_qkvg(blk, y, helpers)
     if role == "reuse":
         assert reuse_ids is not None
         tile_ids = reuse_ids
@@ -494,8 +515,8 @@ def _fast_iet_block_body(
 
     o_gated = fops.iet_unpack_gate(o_n, o_i, gate, blk.n_near, blk.near_shift)
     proj_out = _fast_linear(o_gated, blk.proj.weight, blk.proj.bias)
-    w_gain2 = float(getattr(blk.norm2, "w_gain", 1.0))
-    z, y2 = fops.res_ln128_gain(x, proj_out, blk.norm2.weight, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
+    w2, w_gain2 = _ln_weight_and_gain(blk.norm2)
+    z, y2 = fops.res_ln128_gain(x, proj_out, w2, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
     return z, _fast_ffn(blk.ffn, y2), out_seed_state, tile_ids
 
 
@@ -519,7 +540,9 @@ def _fast_iet_block(
             assert reuse_ids is not None
             tile_ids = reuse_ids
             out_seed_state = seed_state
-            out = _run_selective_ckpt(partial(_fast_iet_block_inner, blk, amp_bound=amp_bound), x, tile_ids)
+            out = _run_selective_ckpt(
+                partial(_fast_iet_block_inner, blk, amp_bound=amp_bound, helpers=helpers), x, tile_ids
+            )
             return out, out_seed_state, tile_ids
         if not torch.compiler.is_compiling():
             # Eager zero-duplicate selective checkpointing: compute routing & masses ONCE inside
@@ -529,7 +552,7 @@ def _fast_iet_block(
 
             def _ckpt_route_fn(inp: Tensor) -> Tensor:
                 y = _fast_ln128(blk.norm1, inp)
-                qkvg = _fast_project_qkvg(blk, y)
+                qkvg = _fast_project_qkvg(blk, y, helpers)
                 if box[0] is None:
                     with torch.no_grad():
                         dq, dk, _, _ = _fast_pool_descriptors_from_qkvg(qkvg, blk.n_near, blk.n_far, helpers)
@@ -556,8 +579,8 @@ def _fast_iet_block(
                         box[1] = (t_ids, masses)
                 o_gated = fops.iet_unpack_gate(o_n, o_i, gate, blk.n_near, blk.near_shift)
                 proj_out = _fast_linear(o_gated, blk.proj.weight, blk.proj.bias)
-                w_gain2 = float(getattr(blk.norm2, "w_gain", 1.0))
-                z, y2 = fops.res_ln128_gain(inp, proj_out, blk.norm2.weight, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
+                w2, w_gain2 = _ln_weight_and_gain(blk.norm2)
+                z, y2 = fops.res_ln128_gain(inp, proj_out, w2, blk.norm2.bias, w_gain2, float(blk.norm2.eps))
                 return z + _fast_ffn(blk.ffn, y2)
 
             out = _run_selective_ckpt(_ckpt_route_fn, x)
@@ -566,7 +589,7 @@ def _fast_iet_block(
 
         with torch.no_grad():
             y_ng = _fast_ln128(blk.norm1, x)
-            qkvg_ng = _fast_project_qkvg(blk, y_ng)
+            qkvg_ng = _fast_project_qkvg(blk, y_ng, helpers)
             dq, dk, _, _ = _fast_pool_descriptors_from_qkvg(qkvg_ng, blk.n_near, blk.n_far, helpers)
             if role == "seed":
                 tile_ids = _fast_route_seed_tiles(dq, dk, th, tw, helpers)
@@ -583,7 +606,9 @@ def _fast_iet_block(
                 assert seed_state is not None
                 tile_ids = helpers._route_explore_tiles(dq, dk, seed_state[0], seed_state[1], tw)
                 out_seed_state = seed_state
-        out = _run_selective_ckpt(partial(_fast_iet_block_inner, blk, amp_bound=amp_bound), x, tile_ids)
+        out = _run_selective_ckpt(
+            partial(_fast_iet_block_inner, blk, amp_bound=amp_bound, helpers=helpers), x, tile_ids
+        )
         return out, out_seed_state, tile_ids
 
     y = _fast_ln128(blk.norm1, x)
@@ -596,7 +621,10 @@ def _fast_phase_crossing(cross: Any, s: Tensor, x_primary: Tensor, helpers: Any)
     j_lr = F.pixel_shuffle(j_nchw, 2)
     j_11 = helpers._pack_origin11_nchw(j_lr).permute(0, 2, 3, 1)
     b_s = s + j_11
-    return b_s + _fast_conv2d_nhwc(cross.conv_s, F.gelu(b_s))
+    g_s = F.gelu(b_s)
+    if getattr(cross, "rms_cond", False):
+        g_s = helpers._rms_cond_nhwc(g_s)
+    return b_s + _fast_conv2d_nhwc(cross.conv_s, g_s)
 
 
 def _fast_atd_forward(atd: Any, x: Tensor, helpers: Any) -> Tensor:
@@ -643,6 +671,7 @@ def _fast_atd_forward(atd: Any, x: Tensor, helpers: Any) -> Tensor:
 
 def _run_group(group: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     amp_bound = float(helpers._AMP_BOUND)
+    rms_cond = bool(getattr(group, "rms_cond", False))
     seed_state: tuple[Tensor, Tensor] | None = None
     reuse_ids: Tensor | None = None
     if check:
@@ -653,10 +682,12 @@ def _run_group(group: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
                 if role in ("seed", "explore"):
                     reuse_ids = cur_ids
             else:
-                x = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound), x)
+                x = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound, helpers=helpers), x)
             if group.mid_conv is not None and i + 1 == group.mid_idx:
-                x = x + _fast_conv2d_nhwc(group.mid_conv, x)
-        return x + _fast_conv2d_nhwc(group.conv, x)
+                xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+                x = x + _fast_conv2d_nhwc(group.mid_conv, xc)
+        xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+        return x + _fast_conv2d_nhwc(group.conv, xc)
 
     # Unchecked: chain (z, ffn_out) directly into the next block's res_ln128_gain (eliminates BF16 adds + VRAM!)
     prev_z: Tensor | None = None
@@ -664,8 +695,8 @@ def _run_group(group: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     for i, blk in enumerate(group.blocks):
         if prev_z is not None:
             assert prev_d is not None
-            w_gain1 = float(getattr(blk.norm1, "w_gain", 1.0))
-            x, y = fops.res_ln128_gain(prev_z, prev_d, blk.norm1.weight, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
+            w1, w_gain1 = _ln_weight_and_gain(blk.norm1)
+            x, y = fops.res_ln128_gain(prev_z, prev_d, w1, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
             prev_z = prev_d = None
         else:
             y = _fast_ln128(blk.norm1, x)
@@ -675,15 +706,17 @@ def _run_group(group: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
             if role in ("seed", "explore"):
                 reuse_ids = cur_ids
         else:
-            prev_z, prev_d = _fast_bifocal_block_body(blk, x, y, amp_bound)
+            prev_z, prev_d = _fast_bifocal_block_body(blk, x, y, amp_bound, helpers)
         if group.mid_conv is not None and i + 1 == group.mid_idx:
             x = prev_z + prev_d
             prev_z = prev_d = None
-            x = x + _fast_conv2d_nhwc(group.mid_conv, x)
+            xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+            x = x + _fast_conv2d_nhwc(group.mid_conv, xc)
     if prev_z is not None:
         assert prev_d is not None
         x = prev_z + prev_d
-    return x + _fast_conv2d_nhwc(group.conv, x)
+    xc = helpers._rms_cond_nhwc(x) if rms_cond else x
+    return x + _fast_conv2d_nhwc(group.conv, xc)
 
 
 def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
@@ -727,7 +760,9 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
             state = state + model.rev_proj_g4(s_00_4)
             state = _fast_atd_forward(model.atd_g4, state, helpers)
 
-    y_state = state + _fast_conv2d_nhwc(model.mid_conv_g5, state)
+    is_v2 = int(getattr(model, "arch_version", 1)) >= 2
+    st_in = helpers._rms_cond_nhwc(state) if is_v2 else state
+    y_state = state + _fast_conv2d_nhwc(model.mid_conv_g5, st_in)
     dy_lr = F.pixel_shuffle(model.chart_d(y_state).permute(0, 3, 1, 2), 2)
     ef_lr = model.chart_e(full.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
     z0 = F.pixel_unshuffle(dy_lr + ef_lr, 2).permute(0, 2, 3, 1).contiguous()
@@ -745,7 +780,7 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
                 if role in ("seed", "explore"):
                     reuse_ids = cur_ids
             else:
-                cur = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound), cur)
+                cur = _run_selective_ckpt(partial(_fast_bifocal_block, blk, amp_bound=amp_bound, helpers=helpers), cur)
             if idx == 3:
                 h1 = cur
             elif idx == 7:
@@ -759,8 +794,8 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
         for idx, blk in enumerate(model.g5_blocks):
             if prev_z is not None:
                 assert prev_d is not None
-                w_gain1 = float(getattr(blk.norm1, "w_gain", 1.0))
-                cur, y = fops.res_ln128_gain(prev_z, prev_d, blk.norm1.weight, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
+                w1, w_gain1 = _ln_weight_and_gain(blk.norm1)
+                cur, y = fops.res_ln128_gain(prev_z, prev_d, w1, blk.norm1.bias, w_gain1, float(blk.norm1.eps))
                 if idx == 4:
                     h1 = cur
                 elif idx == 8:
@@ -776,7 +811,7 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
                 if role in ("seed", "explore"):
                     reuse_ids = cur_ids
             else:
-                prev_z, prev_d = _fast_bifocal_block_body(blk, cur, y, amp_bound)
+                prev_z, prev_d = _fast_bifocal_block_body(blk, cur, y, amp_bound, helpers)
         assert prev_z is not None and prev_d is not None
         h13 = prev_z + prev_d
 
@@ -784,13 +819,17 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     d1 = 0.5 * (h2 + u) - z0 + (0.5 * a_minus_1) * (u - h2)
     x5_prime = y_state + 0.5 * (model.synth_0(h1 - z0) + model.synth_1(d1)) + 0.25 * model.g5_proj13(h13 - u)
 
-    g_state = x5_prime + _fast_conv2d_nhwc(model.conv_g5, x5_prime)
+    x5_in = helpers._rms_cond_nhwc(x5_prime) if is_v2 else x5_prime
+    g_state = x5_prime + _fast_conv2d_nhwc(model.conv_g5, x5_in)
     s_state = _fast_phase_crossing(model.cross_g5, s_state, g_state, helpers)
 
-    body = _fast_conv2d_nhwc(model.conv_after, g_state).permute(0, 3, 1, 2) + first
-    up_0 = F.pixel_shuffle(model.tail_unpack(body), 2)
+    g_in = helpers._rms_cond_nhwc(g_state) if is_v2 else g_state
+    body = _fast_conv2d_nhwc(model.conv_after, g_in).permute(0, 3, 1, 2) + first
+    body_in = helpers._rms_cond_nchw(body) if is_v2 else body
+    up_0 = F.pixel_shuffle(model.tail_unpack(body_in), 2)
     t_0 = F.gelu(model.tail_mix(torch.cat((up_0, full), dim=1)))
-    up_1 = helpers._unpack_origin11_fill(model.side_unpack(s_state).permute(0, 3, 1, 2), up_0)
+    s_in = helpers._rms_cond_nhwc(s_state) if is_v2 else s_state
+    up_1 = helpers._unpack_origin11_fill(model.side_unpack(s_in).permute(0, 3, 1, 2), up_0)
     t_1 = F.gelu(model.tail_mix(torch.cat((up_1, full), dim=1)))
     t_act = 0.5 * (t_0 + t_1)
 
@@ -817,15 +856,17 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     src = (helpers._SQRT_7_8 * ng + helpers._SQRT_1_8 * pi_nh).to(g_state.dtype)
 
     if check:
-        p1 = _run_selective_ckpt(partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound), src)
-        p_out = _run_selective_ckpt(partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound), p1)
+        p1 = _run_selective_ckpt(partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound, helpers=helpers), src)
+        p_out = _run_selective_ckpt(partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1)
     else:
-        z1, f1 = _fast_bifocal_block_body(model.priv_block, src, _fast_ln128(model.priv_block.norm1, src), amp_bound)
-        w_gain_p2 = float(getattr(model.priv_block_2.norm1, "w_gain", 1.0))
-        p1, y2 = fops.res_ln128_gain(
-            z1, f1, model.priv_block_2.norm1.weight, model.priv_block_2.norm1.bias, w_gain_p2, float(model.priv_block_2.norm1.eps)
+        z1, f1 = _fast_bifocal_block_body(
+            model.priv_block, src, _fast_ln128(model.priv_block.norm1, src), amp_bound, helpers
         )
-        z2, f2 = _fast_bifocal_block_body(model.priv_block_2, p1, y2, amp_bound)
+        w_p2, w_gain_p2 = _ln_weight_and_gain(model.priv_block_2.norm1)
+        p1, y2 = fops.res_ln128_gain(
+            z1, f1, w_p2, model.priv_block_2.norm1.bias, w_gain_p2, float(model.priv_block_2.norm1.eps)
+        )
+        z2, f2 = _fast_bifocal_block_body(model.priv_block_2, p1, y2, amp_bound, helpers)
         p_out = z2 + f2
     dv_pu = model.priv_proj(p_out - src)
     t_prime = t_act + 0.125 * F.pixel_shuffle(dv_pu.permute(0, 3, 1, 2), 2)

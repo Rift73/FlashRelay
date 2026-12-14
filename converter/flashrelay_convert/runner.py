@@ -71,7 +71,9 @@ class _CudaBindingsBackend:
         self._graph_key = None
 
     def close(self) -> None:
-        cudart = self.cudart
+        cudart = getattr(self, "cudart", None)
+        if cudart is None:
+            return
         self._drop_graph()
         for attr in ("_x_dev", "_y_dev"):
             ptr = getattr(self, attr, None)

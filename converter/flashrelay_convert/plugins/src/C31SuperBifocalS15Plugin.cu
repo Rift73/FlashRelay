@@ -30,6 +30,12 @@ void launch_w32_any_s15(
 namespace c10_bifocal {
 using namespace nvinfer1;
 
+void launch_near_fp32qk_band_s15(
+    int n_near, int shift, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream);
+
 static void make_w32_tiles(std::vector<int4>& dst, int H, int W, int shift) {
     dst.clear();
     int const sh = shift ? 16 : 0;
@@ -432,17 +438,8 @@ class C10BifocalPlugin final : public IPluginV3,
             c16_nc_host::launch_near_any_s15(n_near_, shift, eff_pack_qk, v_perm_, q, pqn, pkn, yo, H, W, stream);
             return;
         }
-        // FP32-QK fallback
-        if (n_near_ == 1) {
-            if (shift == 0) near_w8_4w_kernel<1, 0, false><<<dim3(nwin, 1), 128, 0, stream>>>(q, pqn, pkn, yo, H, W);
-            else            near_w8_4w_kernel<1, 4, false><<<dim3(nwin, 1), 128, 0, stream>>>(q, pqn, pkn, yo, H, W);
-        } else if (n_near_ == 2) {
-            if (shift == 0) near_w8_4w_kernel<2, 0, false><<<dim3(nwin, 1), 256, 0, stream>>>(q, pqn, pkn, yo, H, W);
-            else            near_w8_4w_kernel<2, 4, false><<<dim3(nwin, 1), 256, 0, stream>>>(q, pqn, pkn, yo, H, W);
-        } else {
-            if (shift == 0) near_w8_4w_kernel<2, 0, false><<<dim3(nwin, 2), 256, 0, stream>>>(q, pqn, pkn, yo, H, W);
-            else            near_w8_4w_kernel<2, 4, false><<<dim3(nwin, 2), 256, 0, stream>>>(q, pqn, pkn, yo, H, W);
-        }
+        // FP32-QK fallback (supports PACK_QK and V_PERM)
+        launch_near_fp32qk_band_s15(n_near_, shift, eff_pack_qk, v_perm_, q, pqn, pkn, yo, H, W, 0, nwin, 0, H * W, -1, stream);
     }
 
 public:
@@ -489,8 +486,9 @@ public:
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != ni_req() || no != 1 || p < 0 || p > ni) return false;
-        auto const req = (hwc8_ && (p == 0 || p == ni)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
+        bool const is_act = (p == 0 || p == ni);
+        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -615,6 +613,37 @@ static C31BifocalS15Creator<1, 0> g_creator_k2;
 static C31BifocalS15Creator<0, 1> g_creator_v;
 static C31BifocalS15Creator<1, 1> g_creator_k2v;
 
+template <int H_PER_CTA, int SHIFT>
+static inline void launch_near_fp32qk_impl(
+    int gy, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
+    dim3 const g(nwin_band, gy, 1);
+    int const threads = H_PER_CTA * 128;
+    if (pack_qk && v_perm) near_w8_4w_kernel<H_PER_CTA, SHIFT, false, true,  true ><<<g, threads, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+    else if (pack_qk)      near_w8_4w_kernel<H_PER_CTA, SHIFT, false, true,  false><<<g, threads, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+    else if (v_perm)       near_w8_4w_kernel<H_PER_CTA, SHIFT, false, false, true ><<<g, threads, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+    else                   near_w8_4w_kernel<H_PER_CTA, SHIFT, false, false, false><<<g, threads, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+}
+
+void launch_near_fp32qk_band_s15(
+    int n_near, int shift, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
+    if (n_near == 1) {
+        if (shift == 0) launch_near_fp32qk_impl<1, 0>(1, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+        else            launch_near_fp32qk_impl<1, 4>(1, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+    } else if (n_near == 2) {
+        if (shift == 0) launch_near_fp32qk_impl<2, 0>(1, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+        else            launch_near_fp32qk_impl<2, 4>(1, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+    } else {
+        if (shift == 0) launch_near_fp32qk_impl<2, 0>(2, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+        else            launch_near_fp32qk_impl<2, 4>(2, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+    }
+}
+
 void launch_near4_band_s15(
     int shift, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
@@ -634,8 +663,7 @@ void launch_near4_band_s15(
             else                   near_w8_4w_kernel<2, 4, true,  false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
         }
     } else {
-        if (shift == 0) near_w8_4w_kernel<2, 0, false, false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
-        else            near_w8_4w_kernel<2, 4, false, false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+        launch_near_fp32qk_band_s15(4, shift, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
     }
 }
 

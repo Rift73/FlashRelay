@@ -131,8 +131,9 @@ public:
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 2 || no != 3 || p < 0 || p >= ni + no) return false;
-        auto const req = (hwc8_ && p >= 1) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
+        if (io[p].desc.type != DataType::kHALF) return false;
+        if (p == 0) return io[p].desc.format == TensorFormat::kLINEAR;
+        return rd_match_nhwc_fmt(p, io, 1, hwc8_ != 0);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {

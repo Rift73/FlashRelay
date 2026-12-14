@@ -119,8 +119,7 @@ public:
     int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override {
         bool const is_act = (pos == 0 || pos == 1 || pos == 6);
-        auto const req = (hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        if (io[pos].desc.format != req) return false;
+        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         if (is_act) return io[pos].desc.type == DataType::kHALF;
         return io[pos].desc.type == DataType::kFLOAT;
     }

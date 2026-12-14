@@ -90,6 +90,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
 __device__ __forceinline__ int swz64(int row, int c8) { return c8 ^ (row & 7); }
 __device__ __forceinline__ int jc_swz(int r, int c) { return c ^ ((r & 3) << 1) ^ ((r & 4) << 3); }
 
+template <bool V2_RMS = false>
 __global__ __launch_bounds__(256, 2)
 void c10_cross_norm_8x8_kernel(
     __half const* __restrict__ X,      // [H, W, 128]
@@ -273,26 +274,38 @@ void c10_cross_norm_8x8_kernel(
         __half2 const bhi = __floats2half2_rn(sv.x + jv.x, sv.y + jv.y);
         st_u2_cs(reinterpret_cast<uint2*>(B_OUT + p * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&blo), *reinterpret_cast<unsigned const*>(&bhi)));
         float2 const bu = __half22float2(blo), bv = __half22float2(bhi);
-        __half2 const glo = __floats2half2_rn(exact_gelu(bu.x), exact_gelu(bu.y));
-        __half2 const ghi = __floats2half2_rn(exact_gelu(bv.x), exact_gelu(bv.y));
+        float g0 = exact_gelu(bu.x), g1 = exact_gelu(bu.y);
+        float g2 = exact_gelu(bv.x), g3 = exact_gelu(bv.y);
+        if constexpr (V2_RMS) {
+            float sq = fmaf(g0, g0, g1 * g1) + fmaf(g2, g2, g3 * g3);
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+            float const inv = rsqrtf(1.0f + sq * (1.0f / 128.0f));
+            g0 *= inv; g1 *= inv; g2 *= inv; g3 *= inv;
+        }
+        __half2 const glo = __floats2half2_rn(g0, g1);
+        __half2 const ghi = __floats2half2_rn(g2, g3);
         st_u2_cs(reinterpret_cast<uint2*>(G_OUT + p * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&glo), *reinterpret_cast<unsigned const*>(&ghi)));
     }
 }
 
 class C10CrossNormPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    int32_t hwc8_{0};
-    PluginField f_[1];
-    PluginFieldCollection fc_{1, f_};
-    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
+    int32_t hwc8_{0}, v2_rms_{0};
+    PluginField f_[2];
+    PluginFieldCollection fc_{2, f_};
+    void init_f() noexcept {
+        f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
+        f_[1] = {"v2_rms", &v2_rms_, PluginFieldType::kINT32, 1};
+    }
 public:
-    explicit C10CrossNormPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
+    explicit C10CrossNormPlugin(int32_t h = 0, int32_t r = 0) : hwc8_(h), v2_rms_(r) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10CrossNormPlugin(hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C10CrossNormPlugin(hwc8_, v2_rms_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "C10CrossNorm_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -308,7 +321,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 6 || no != 2 || p < 0 || p >= 8) return false;
         bool const is_act = (p == 0 || p == 5 || p == 6 || p == 7);
-        if (io[p].desc.format != ((hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR)) return false;
+        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -320,29 +333,42 @@ public:
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
         int const H = static_cast<int>(in[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(in[0].dims.d[hwc8_ ? 3 : 2]);
         dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
-        c10_cross_norm_8x8_kernel<<<grid, 256, 0, stream>>>(
-            static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
-            static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
-            static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
-            static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
+        if (v2_rms_) {
+            c10_cross_norm_8x8_kernel<true><<<grid, 256, 0, stream>>>(
+                static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
+                static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
+        } else {
+            c10_cross_norm_8x8_kernel<false><<<grid, 256, 0, stream>>>(
+                static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
+                static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
+        }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
 class C10CrossNormCreator final : public IPluginCreatorV3One {
-    PluginField f_[1]; PluginFieldCollection fc_{1, f_};
+    PluginField f_[2]; PluginFieldCollection fc_{2, f_};
 public:
-    C10CrossNormCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    C10CrossNormCreator() {
+        f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
+        f_[1] = {"v2_rms", nullptr, PluginFieldType::kINT32, 1};
+    }
     char const* getPluginName() const noexcept override { return "C10CrossNorm_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t h = 0;
-        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+        int32_t h = 0, r = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i) {
             if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
-        return new (std::nothrow) C10CrossNormPlugin(h);
+            else if (!std::strcmp(fc->fields[i].name, "v2_rms")) r = *static_cast<int32_t const*>(fc->fields[i].data);
+        }
+        return new (std::nothrow) C10CrossNormPlugin(h, r);
     }
 };
 

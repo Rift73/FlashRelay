@@ -843,8 +843,8 @@ public:
     int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override {
         bool const is_act = (pos == 0 || pos == 3 || pos == 4);
-        auto const req = (hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        return io[pos].desc.format == req && io[pos].desc.type == DataType::kHALF;
+        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        return io[pos].desc.type == DataType::kHALF;
     }
     int32_t getOutputDataTypes(DataType* dt, int32_t, DataType const*, int32_t) const noexcept override { dt[0] = DataType::kHALF; return 0; }
     int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t, IExprBuilder& eb) noexcept override {

@@ -240,6 +240,7 @@ __global__ __launch_bounds__(128, 4) void atd_merge3x3_kernel(
     vtab_out[(static_cast<size_t>(tile) * 64 + slot) * 128 + ch] = __float2half_rn(val);
 }
 
+template <bool OUT_RMS = false>
 __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
     __half const* __restrict__ x_in,
     __half const* __restrict__ dk_hat,
@@ -250,7 +251,8 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
     int H,
     int W,
     int th,
-    int tw) {
+    int tw,
+    __half* __restrict__ y_rms_out = nullptr) {
     int const pb = th * 32 - H;
     int const pr = tw * 32 - W;
 
@@ -373,12 +375,6 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
 
     int const tr0 = tok0 + g;
     int const tr1 = tr0 + 8;
-    int const oy0 = org_y + (tr0 >> 5), ox0 = org_x + (tr0 & 31);
-    int const oy1 = org_y + (tr1 >> 5), ox1 = org_x + (tr1 & 31);
-    bool const v0_ok = (oy0 < H && ox0 < W);
-    bool const v1_ok = (oy1 < H && ox1 < W);
-    size_t const mp0 = static_cast<size_t>(oy0) * W + ox0;
-    size_t const mp1 = static_cast<size_t>(oy1) * W + ox1;
 
     #pragma unroll
     for (int cj = 0; cj < 8; ++cj) {
@@ -395,21 +391,56 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
         }
         int const c_a = cj * 16 + 2 * t4;
         int const c_b = c_a + 8;
-        __half2 x0a = *reinterpret_cast<__half2 const*>(&sm_x[tr0][swz128(tr0, cj * 2 + 0) * 8 + 2 * t4]);
-        __half2 x1a = *reinterpret_cast<__half2 const*>(&sm_x[tr1][swz128(tr1, cj * 2 + 0) * 8 + 2 * t4]);
-        __half2 x0b = *reinterpret_cast<__half2 const*>(&sm_x[tr0][swz128(tr0, cj * 2 + 1) * 8 + 2 * t4]);
-        __half2 x1b = *reinterpret_cast<__half2 const*>(&sm_x[tr1][swz128(tr1, cj * 2 + 1) * 8 + 2 * t4]);
-        float2 fx0a = __half22float2(x0a), fx1a = __half22float2(x1a);
-        float2 fx0b = __half22float2(x0b), fx1b = __half22float2(x1b);
-        float ga0 = sm_gate[c_a + 0], ga1 = sm_gate[c_a + 1];
-        float gb0 = sm_gate[c_b + 0], gb1 = sm_gate[c_b + 1];
-        if (v0_ok) {
-            *reinterpret_cast<__half2*>(y_out + mp0 * 128 + c_a) = __floats2half2_rn(fmaf(ga0, o0a, fx0a.x), fmaf(ga1, o1a, fx0a.y));
-            *reinterpret_cast<__half2*>(y_out + mp0 * 128 + c_b) = __floats2half2_rn(fmaf(gb0, o0b, fx0b.x), fmaf(gb1, o1b, fx0b.y));
-        }
-        if (v1_ok) {
-            *reinterpret_cast<__half2*>(y_out + mp1 * 128 + c_a) = __floats2half2_rn(fmaf(ga0, o2a, fx1a.x), fmaf(ga1, o3a, fx1a.y));
-            *reinterpret_cast<__half2*>(y_out + mp1 * 128 + c_b) = __floats2half2_rn(fmaf(gb0, o2b, fx1b.x), fmaf(gb1, o3b, fx1b.y));
+        int const s0a = swz128(tr0, cj * 2 + 0) * 8 + 2 * t4;
+        int const s1a = swz128(tr1, cj * 2 + 0) * 8 + 2 * t4;
+        int const s0b = swz128(tr0, cj * 2 + 1) * 8 + 2 * t4;
+        int const s1b = swz128(tr1, cj * 2 + 1) * 8 + 2 * t4;
+        float2 const fx0a = __half22float2(*reinterpret_cast<__half2 const*>(&sm_x[tr0][s0a]));
+        float2 const fx1a = __half22float2(*reinterpret_cast<__half2 const*>(&sm_x[tr1][s1a]));
+        float2 const fx0b = __half22float2(*reinterpret_cast<__half2 const*>(&sm_x[tr0][s0b]));
+        float2 const fx1b = __half22float2(*reinterpret_cast<__half2 const*>(&sm_x[tr1][s1b]));
+        float const ga0 = sm_gate[c_a + 0], ga1 = sm_gate[c_a + 1];
+        float const gb0 = sm_gate[c_b + 0], gb1 = sm_gate[c_b + 1];
+        *reinterpret_cast<__half2*>(&sm_x[tr0][s0a]) = __floats2half2_rn(fmaf(ga0, o0a, fx0a.x), fmaf(ga1, o1a, fx0a.y));
+        *reinterpret_cast<__half2*>(&sm_x[tr0][s0b]) = __floats2half2_rn(fmaf(gb0, o0b, fx0b.x), fmaf(gb1, o1b, fx0b.y));
+        *reinterpret_cast<__half2*>(&sm_x[tr1][s1a]) = __floats2half2_rn(fmaf(ga0, o2a, fx1a.x), fmaf(ga1, o3a, fx1a.y));
+        *reinterpret_cast<__half2*>(&sm_x[tr1][s1b]) = __floats2half2_rn(fmaf(gb0, o2b, fx1b.x), fmaf(gb1, o3b, fx1b.y));
+    }
+    __syncwarp();
+    {
+        int const lane16 = lane & 15;
+        int const hw = lane >> 4;
+        #pragma unroll 1
+        for (int it = 0; it < 8; ++it) {
+            int const tr = tok0 + it * 2 + hw;
+            int const oy = org_y + (tr >> 5);
+            int const ox = org_x + (tr & 31);
+            if (oy >= H || ox >= W) continue;
+            uint4 const q = *reinterpret_cast<uint4 const*>(&sm_x[tr][swz128(tr, lane16) * 8]);
+            size_t const off = (static_cast<size_t>(oy) * W + ox) * 128 + lane16 * 8;
+            *reinterpret_cast<uint4*>(y_out + off) = q;
+            if constexpr (OUT_RMS) {
+                __half2 const* h2p = reinterpret_cast<__half2 const*>(&q);
+                float2 const v0 = __half22float2(h2p[0]);
+                float2 const v1 = __half22float2(h2p[1]);
+                float2 const v2 = __half22float2(h2p[2]);
+                float2 const v3 = __half22float2(h2p[3]);
+                float sq = fmaf(v0.x, v0.x, v0.y * v0.y) + fmaf(v1.x, v1.x, v1.y * v1.y)
+                         + fmaf(v2.x, v2.x, v2.y * v2.y) + fmaf(v3.x, v3.x, v3.y * v3.y);
+                #pragma unroll
+                for (int sh = 8; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, sh, 16);
+                float const inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, 1.0f));
+                __half2 const r0 = __floats2half2_rn(v0.x * inv, v0.y * inv);
+                __half2 const r1 = __floats2half2_rn(v1.x * inv, v1.y * inv);
+                __half2 const r2 = __floats2half2_rn(v2.x * inv, v2.y * inv);
+                __half2 const r3 = __floats2half2_rn(v3.x * inv, v3.y * inv);
+                uint4 const rq = make_uint4(
+                    *reinterpret_cast<unsigned const*>(&r0),
+                    *reinterpret_cast<unsigned const*>(&r1),
+                    *reinterpret_cast<unsigned const*>(&r2),
+                    *reinterpret_cast<unsigned const*>(&r3));
+                *reinterpret_cast<uint4*>(y_rms_out + off) = rq;
+            }
         }
     }
 }
@@ -418,44 +449,52 @@ class C22AgentATDPlugin final : public IPluginV3,
                                 public IPluginV3OneCore,
                                 public IPluginV3OneBuild,
                                 public IPluginV3OneRuntime {
-    int32_t hwc8_{0};
-    PluginField f_[1];
-    PluginFieldCollection fc_{1, f_};
-    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
+    int32_t hwc8_{0}, out_rms_{0};
+    PluginField f_[2];
+    PluginFieldCollection fc_{2, f_};
+    int nb_out() const noexcept { return out_rms_ ? 2 : 1; }
+    void init_f() noexcept {
+        f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
+        f_[1] = {"out_rms", &out_rms_, PluginFieldType::kINT32, 1};
+    }
 
 public:
-    explicit C22AgentATDPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
+    explicit C22AgentATDPlugin(int32_t h = 0, int32_t orms = 0) : hwc8_(h), out_rms_(orms) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C22AgentATDPlugin(hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C22AgentATDPlugin(hwc8_, out_rms_); }
     char const* getPluginName() const noexcept override { return "C22AgentATD_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 
-    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t getNbOutputs() const noexcept override { return nb_out(); }
     int32_t getOutputDataTypes(DataType* out, int32_t nb, DataType const*, int32_t) const noexcept override {
-        if (nb < 1) return 1;
+        if (!out || nb != nb_out()) return 1;
         out[0] = DataType::kHALF;
+        if (nb == 2) out[1] = DataType::kHALF;
         return 0;
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t,
-                            DimsExprs* out, int32_t, IExprBuilder&) noexcept override {
+                            DimsExprs* out, int32_t nb, IExprBuilder&) noexcept override {
+        if (!in || !out || nb != nb_out()) return 1;
         out[0] = in[0];
+        if (nb == 2) out[1] = in[0];
         return 0;
     }
-    bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t) noexcept override {
-        auto const req = (hwc8_ && (pos == 0 || pos == nbIn)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
-        if (io[pos].desc.format != req) return false;
-        if (pos == 0 || pos == 1 || pos == nbIn) return io[pos].desc.type == DataType::kHALF;
+    bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t nbOut) noexcept override {
+        if (!io || nbOut != nb_out() || pos < 0 || pos >= nbIn + nbOut) return false;
+        bool const is_act = (pos == 0 || pos >= nbIn);
+        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        if (pos == 0 || pos == 1 || pos >= nbIn) return io[pos].desc.type == DataType::kHALF;
         if (pos >= 2 && pos < nbIn) return io[pos].desc.type == DataType::kFLOAT;
         return false;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t nbIn, DynamicPluginTensorDesc const*, int32_t nbOut) noexcept override {
-        if (!in || nbIn != 6 || nbOut != 1) return 1;
+        if (!in || nbIn != 6 || nbOut != nb_out()) return 1;
         if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[hwc8_ ? 1 : 3] != 128) return 1;
         if (in[1].desc.dims.nbDims != 2 || in[1].desc.dims.d[0] != 64 || in[1].desc.dims.d[1] != 128) return 1;
         return 0;
@@ -485,6 +524,7 @@ public:
         auto const* s_pool = static_cast<float const*>(in[4]);
         auto const* s_read = static_cast<float const*>(in[5]);
         auto* y_out        = static_cast<__half*>(out[0]);
+        auto* y_rms_out    = out_rms_ ? static_cast<__half*>(out[1]) : nullptr;
 
         auto* ws_bytes = static_cast<uint8_t*>(workspace);
         size_t const num_bytes = align256(static_cast<size_t>(nt) * 64 * 128 * sizeof(float));
@@ -495,26 +535,35 @@ public:
 
         atd_pool_tile_kernel<<<dim3(nt, 2, 1), 256, 0, stream>>>(x_in, dk_hat, s_pool, num_buf, den_buf, H, W, th, tw);
         atd_merge3x3_kernel<<<dim3(nt, 64, 1), 128, 0, stream>>>(num_buf, den_buf, dv_in, vtab, th, tw);
-        atd_broadcast_kernel<<<dim3(nt * 16, 1, 1), 128, 0, stream>>>(x_in, dk_hat, vtab, gate, s_read, y_out, H, W, th, tw);
+        if (y_rms_out) {
+            atd_broadcast_kernel<true><<<dim3(nt * 16, 1, 1), 128, 0, stream>>>(x_in, dk_hat, vtab, gate, s_read, y_out, H, W, th, tw, y_rms_out);
+        } else {
+            atd_broadcast_kernel<false><<<dim3(nt * 16, 1, 1), 128, 0, stream>>>(x_in, dk_hat, vtab, gate, s_read, y_out, H, W, th, tw);
+        }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
 };
 
 class C22AgentATDCreator final : public IPluginCreatorV3One {
-    PluginField f_[1];
-    PluginFieldCollection fc_{1, f_};
+    PluginField f_[2];
+    PluginFieldCollection fc_{2, f_};
 
 public:
-    C22AgentATDCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    C22AgentATDCreator() {
+        f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
+        f_[1] = {"out_rms", nullptr, PluginFieldType::kINT32, 1};
+    }
     char const* getPluginName() const noexcept override { return "C22AgentATD_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t h = 0;
-        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+        int32_t h = 0, orms = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i) {
             if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
-        return new (std::nothrow) C22AgentATDPlugin(h);
+            else if (!std::strcmp(fc->fields[i].name, "out_rms")) orms = *static_cast<int32_t const*>(fc->fields[i].data);
+        }
+        return new (std::nothrow) C22AgentATDPlugin(h, orms);
     }
 };
 static C22AgentATDCreator g_atd_creator;

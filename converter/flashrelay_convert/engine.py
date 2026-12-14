@@ -85,7 +85,12 @@ def build_engine(
     if reg.load_library(str(lib_path)) is None:
         raise RuntimeError(f"TensorRT could not load plugin library: {lib_path}")
 
-    network = builder.create_network(0)
+    network_flags = (
+        1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
+        if hasattr(trt.NetworkDefinitionCreationFlag, "STRONGLY_TYPED")
+        else 0
+    )
+    network = builder.create_network(network_flags)
     parser = trt.OnnxParser(network, log)
     if not parser.parse(onnx_bytes):
         errors = [str(parser.get_error(i)) for i in range(parser.num_errors)]
