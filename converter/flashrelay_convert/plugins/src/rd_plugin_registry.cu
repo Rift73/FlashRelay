@@ -19,6 +19,8 @@ nvinfer1::IPluginCreatorInterface* const* rd_get_creators_refinetail(int32_t& nb
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_prcross(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_fusegemm(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_spatialffn(int32_t& nb) noexcept;
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superffn(int32_t& nb) noexcept;
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superblock(int32_t& nb) noexcept;
 
 namespace {
 
@@ -55,6 +57,8 @@ struct CreatorRegistry {
         append_group(creators, idx, rd_get_creators_prcross);
         append_group(creators, idx, rd_get_creators_fusegemm);
         append_group(creators, idx, rd_get_creators_spatialffn);
+        append_group(creators, idx, rd_get_creators_superffn);
+        append_group(creators, idx, rd_get_creators_superblock);
         count = idx;
     }
 };

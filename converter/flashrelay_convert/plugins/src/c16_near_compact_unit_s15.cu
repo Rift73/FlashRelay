@@ -111,20 +111,30 @@ __device__ __forceinline__ unsigned mul_f16x2(unsigned a, unsigned b) {
 }
 
 template <int NNEAR, int SHIFT, bool ALIAS, bool PAIR, bool PACK_QK, bool V_PERM>
-__global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_compact(
+#if __CUDA_ARCH__ >= 800
+__global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 4)
+#else
+__global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3)
+#endif
+void near_compact(
     const __half* __restrict__ qkvg,
     const __half* __restrict__ pq,
     const __half* __restrict__ pk,
     __half* __restrict__ out,
     int H,
-    int W) {
+    int W,
+    int wy_off = 0,
+    int nwin_band = -1,
+    int p0 = 0,
+    int M_band = -1,
+    int o_ring_mask = -1) {
     constexpr int UNITS = (NNEAR == 1 && !PAIR) ? 1 : 2;
     int const nh = (H + SHIFT + 7) >> 3;
     int const nw = (W + SHIFT + 7) >> 3;
-    int const nwin = nh * nw;
+    int const nwin = (nwin_band > 0) ? nwin_band : (nh * nw);
     int const pb = nh * 8 - H - SHIFT;
     int const pr = nw * 8 - W - SHIFT;
-    int const M_tot = H * W;
+    int const M_tot = (M_band > 0) ? M_band : (H * W);
     constexpr float LOG2E_INV_SQRT24 = 1.4426950408889634f * 0.2041241452319315f;
 
     int const t = threadIdx.x, warp = t >> 5, lane = t & 31, lhead = warp >> 2, qtile = warp & 3;
@@ -132,16 +142,21 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
     int const logical = (NNEAR == 1 && PAIR) ? (static_cast<int>(blockIdx.x) * 2 + lhead) : static_cast<int>(blockIdx.x);
     int const bid = (logical < nwin) ? logical : (nwin - 1);
     int const gh = (NNEAR == 1) ? 0 : (static_cast<int>(blockIdx.y) * 2 + lhead);
-    int const origin_y = (bid / nw) * 8 - SHIFT;
+    int const origin_y = ((bid / nw) + wy_off) * 8 - SHIFT;
     int const origin_x = (bid % nw) * 8 - SHIFT;
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    constexpr bool USE_ALIAS = true;
+#else
+    constexpr bool USE_ALIAS = ALIAS;
+#endif
     __shared__ __align__(16) __half sm_k[UNITS][64][32];
-    __shared__ __align__(16) __half sm_v[ALIAS ? 1 : UNITS][ALIAS ? 1 : 64][ALIAS ? 1 : 32];
+    __shared__ __align__(16) __half sm_v[USE_ALIAS ? 1 : UNITS][USE_ALIAS ? 1 : 64][USE_ALIAS ? 1 : 32];
     __shared__ int sm_py[UNITS][8];
     __shared__ int sm_px[UNITS][8];
 
     if (lt < 8) {
-        sm_py[lhead][lt] = rd_mirror_idx_pad(origin_y + lt, H, SHIFT, pb) * W;
+        sm_py[lhead][lt] = (rd_mirror_idx_pad(origin_y + lt, H, SHIFT, pb) - p0) * W;
         sm_px[lhead][lt] = rd_mirror_idx_pad(origin_x + lt, W, SHIFT, pr);
     }
     __syncthreads();
@@ -164,7 +179,7 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
             }
             if (vval) {
                 __half* dst;
-                if constexpr (ALIAS) dst = &sm_k[lhead][r][sc];
+                if constexpr (USE_ALIAS) dst = &sm_k[lhead][r][sc];
                 else dst = &sm_v[lhead][r][sc];
                 auto vsrc = PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + gh * 32 + c * 8))
                                     : (qkvg + static_cast<size_t>(mp) * 448 + 192 + gh * 32 + c * 8);
@@ -174,7 +189,7 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
         cp_async_commit();
     };
 
-    stage(true, !ALIAS);
+    stage(true, !USE_ALIAS);
     int const m_base = qtile * 16;
     unsigned q_reg[2][4];
     int const rr = m_base + (lane >> 2);
@@ -211,21 +226,21 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
     #pragma unroll
     for (int nj2 = 0; nj2 < 4; ++nj2) {
         unsigned d0a = 0u, d1a = 0u, d0b = 0u, d1b = 0u;
-        int const kr = nj2 * 16 + (lane & 15);
+        int const kr = nj2 * 16 + (lane & 7) + ((lane & 16) >> 1);
         #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
             unsigned k0, k1, k2, k3;
-            int const kc8 = swz32_v2(kr, kh * 2 + (lane >> 4));
+            int const kc8 = swz32_v2(kr, kh * 2 + ((lane >> 3) & 1));
             ldmatrix_x4(k0, k1, k2, k3, &sm_k[lhead][kr][kc8 * 8]);
-            mma_m16n8k16_f16(d0a, d1a, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k0, k2, d0a, d1a);
-            mma_m16n8k16_f16(d0b, d1b, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k1, k3, d0b, d1b);
+            mma_m16n8k16_f16(d0a, d1a, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k0, k1, d0a, d1a);
+            mma_m16n8k16_f16(d0b, d1b, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k2, k3, d0b, d1b);
         }
         sh0[nj2 * 2 + 0] = d0a; sh1[nj2 * 2 + 0] = d1a;
         sh0[nj2 * 2 + 1] = d0b; sh1[nj2 * 2 + 1] = d1b;
         m0_h = max_f16x2(m0_h, max_f16x2(d0a, d0b));
         m1_h = max_f16x2(m1_h, max_f16x2(d1a, d1b));
     }
-    if constexpr (ALIAS) { __syncthreads(); stage(false, true); }
+    if constexpr (USE_ALIAS) { __syncthreads(); stage(false, true); }
 #if __CUDA_ARCH__ >= 800
     unsigned pm = max_f16x2(__byte_perm(m0_h, m1_h, 0x5410), __byte_perm(m0_h, m1_h, 0x7632));
     pm = max_f16x2(pm, __shfl_xor_sync(0xffffffffu, pm, 1));
@@ -243,7 +258,7 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
     unsigned const mn1_u = *reinterpret_cast<unsigned*>(&mn1_h2);
 #endif
     __half2 sum0_h = __float2half2_rn(0.f), sum1_h = __float2half2_rn(0.f);
-    if constexpr (ALIAS) { cp_async_wait<0>(); __syncthreads(); }
+    if constexpr (USE_ALIAS) { cp_async_wait<0>(); __syncthreads(); }
     #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
         unsigned a0 = ex2_f16x2(sub_f16x2(sh0[kk * 2 + 0], mn0_u));
@@ -257,7 +272,7 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
         for (int vj2 = 0; vj2 < 2; ++vj2) {
             unsigned v0, v1, v2, v3;
             int const vc8 = swz32_v2(vr, vj2 * 2 + (lane >> 4));
-            ldmatrix_x4_trans(v0, v1, v2, v3, (ALIAS ? &sm_k[lhead][vr][vc8 * 8] : &sm_v[lhead][vr][vc8 * 8]));
+            ldmatrix_x4_trans(v0, v1, v2, v3, (USE_ALIAS ? &sm_k[lhead][vr][vc8 * 8] : &sm_v[lhead][vr][vc8 * 8]));
             mma_m16n8k16_f16(pv0[vj2 * 2 + 0], pv1[vj2 * 2 + 0], a0, a1, a2, a3, v0, v1, pv0[vj2 * 2 + 0], pv1[vj2 * 2 + 0]);
             mma_m16n8k16_f16(pv0[vj2 * 2 + 1], pv1[vj2 * 2 + 1], a0, a1, a2, a3, v2, v3, pv0[vj2 * 2 + 1], pv1[vj2 * 2 + 1]);
         }
@@ -286,7 +301,7 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
     auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
         int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
         if (logical < nwin && ry >= 0 && ry < H && rx >= 0 && rx < W) {
-            int const mp = ry * W + rx;
+            int const mp = (ry - p0) * W + rx;
             uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
                 PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 320 + gh * 32 + t4 * 8))
                         : (qkvg + static_cast<size_t>(mp) * 448 + 320 + gh * 32 + t4 * 8)));
@@ -297,7 +312,9 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
                 float2 yf = __half22float2(yh[k]), gf = __half22float2(gh2[k]);
                 yh[k] = __floats2half2_rn(yf.x / (1.0f + __expf(-gf.x)), yf.y / (1.0f + __expf(-gf.y)));
             }
-            *reinterpret_cast<uint4*>(out + static_cast<size_t>(mp) * 128 + gh * 32 + t4 * 8) = yq;
+            int const o_ry = (o_ring_mask >= 0) ? (ry & o_ring_mask) : ry;
+            size_t const o_mp = static_cast<size_t>(o_ry) * W + rx;
+            *reinterpret_cast<uint4*>(out + o_mp * 128 + gh * 32 + t4 * 8) = yq;
         }
     };
     gate_store(r0_loc, u0);
@@ -309,30 +326,38 @@ __global__ __launch_bounds__((NNEAR == 1 && !PAIR) ? 128 : 256, 3) void near_com
 namespace c16_nc_host {
 
 template <bool PACK_QK, bool V_PERM>
-static inline void launch_nc_any_impl(int n_near, int shift, const __half* qkvg, const __half* pq, const __half* pk, __half* out, int H, int W, cudaStream_t stream) {
+static inline void launch_nc_any_impl(int n_near, int shift, const __half* qkvg, const __half* pq, const __half* pk, __half* out,
+                                      int H, int W, int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
     int const nh = (H + shift + 7) >> 3;
     int const nw = (W + shift + 7) >> 3;
-    int const nwin = nh * nw;
+    int const nwin = (nwin_band > 0) ? nwin_band : (nh * nw);
     if (n_near == 1) {
         int const g = (nwin + 1) >> 1;
-        if (shift == 0) c16_near::near_compact<1, 0, true, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W);
-        else            c16_near::near_compact<1, 4, true, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W);
+        if (shift == 0) c16_near::near_compact<1, 0, false, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        else            c16_near::near_compact<1, 4, false, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
     } else if (n_near == 2) {
-        if (shift == 0) c16_near::near_compact<2, 0, true, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W);
-        else            c16_near::near_compact<2, 4, true, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W);
+        if (shift == 0) c16_near::near_compact<2, 0, false, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        else            c16_near::near_compact<2, 4, false, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
     } else {
-        if (shift == 0) c16_near::near_compact<2, 0, true, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W);
-        else            c16_near::near_compact<2, 4, true, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W);
+        if (shift == 0) c16_near::near_compact<2, 0, false, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        else            c16_near::near_compact<2, 4, false, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
     }
+}
+
+void launch_near_band_s15(int n_near, int shift, int pack_qk, int v_perm,
+                          const __half* qkvg, const __half* pq, const __half* pk,
+                          __half* out, int H, int W,
+                          int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
+    if (pack_qk && v_perm)      launch_nc_any_impl<true,  true >(n_near, shift, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+    else if (pack_qk)           launch_nc_any_impl<true,  false>(n_near, shift, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+    else if (v_perm)            launch_nc_any_impl<false, true >(n_near, shift, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+    else                        launch_nc_any_impl<false, false>(n_near, shift, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
 }
 
 void launch_near_any_s15(int n_near, int shift, int pack_qk, int v_perm,
                          const __half* qkvg, const __half* pq, const __half* pk,
                          __half* out, int H, int W, cudaStream_t stream) {
-    if (pack_qk && v_perm)      launch_nc_any_impl<true,  true >(n_near, shift, qkvg, pq, pk, out, H, W, stream);
-    else if (pack_qk)           launch_nc_any_impl<true,  false>(n_near, shift, qkvg, pq, pk, out, H, W, stream);
-    else if (v_perm)            launch_nc_any_impl<false, true >(n_near, shift, qkvg, pq, pk, out, H, W, stream);
-    else                        launch_nc_any_impl<false, false>(n_near, shift, qkvg, pq, pk, out, H, W, stream);
+    launch_near_band_s15(n_near, shift, pack_qk, v_perm, qkvg, pq, pk, out, H, W, 0, -1, 0, -1, -1, stream);
 }
 
 }  // namespace c16_nc_host

@@ -249,15 +249,19 @@ void c10_cross_norm_8x8_kernel(
 }
 
 class C10CrossNormPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0};
+    PluginField f_[1];
+    PluginFieldCollection fc_{1, f_};
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 public:
+    explicit C10CrossNormPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10CrossNormPlugin(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C10CrossNormPlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "C10CrossNorm_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -271,16 +275,19 @@ public:
         out[0] = in[5]; out[1] = in[5]; return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 6 || no != 2 || p < 0 || p >= 8 || io[p].desc.format != TensorFormat::kLINEAR) return false;
+        if (!io || ni != 6 || no != 2 || p < 0 || p >= 8) return false;
+        bool const is_act = (p == 0 || p == 5 || p == 6 || p == 7);
+        if (io[p].desc.format != ((hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR)) return false;
         return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 6 && no == 2 && in[0].desc.dims.d[3] == 128 && in[5].desc.dims.d[3] == 128) ? 0 : 1;
+        int const cd = hwc8_ ? 1 : 3;
+        return (ni == 6 && no == 2 && in[0].desc.dims.d[cd] == 128 && in[5].desc.dims.d[cd] == 128) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(in[0].dims.d[1]), W = static_cast<int>(in[0].dims.d[2]);
+        int const H = static_cast<int>(in[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(in[0].dims.d[hwc8_ ? 3 : 2]);
         dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
         c10_cross_norm_8x8_kernel<<<grid, 256, 0, stream>>>(
             static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
@@ -293,14 +300,18 @@ public:
 };
 
 class C10CrossNormCreator final : public IPluginCreatorV3One {
-    PluginFieldCollection fc_{0, nullptr};
+    PluginField f_[1]; PluginFieldCollection fc_{1, f_};
 public:
+    C10CrossNormCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
     char const* getPluginName() const noexcept override { return "C10CrossNorm_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    IPluginV3* createPlugin(char const*, PluginFieldCollection const*, TensorRTPhase) noexcept override {
-        return new (std::nothrow) C10CrossNormPlugin();
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t h = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+            if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
+        return new (std::nothrow) C10CrossNormPlugin(h);
     }
 };
 

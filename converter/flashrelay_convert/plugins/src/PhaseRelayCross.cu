@@ -356,12 +356,16 @@ public:
 };
 
 class ChartInPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    int dual_; PluginField f_[1]; PluginFieldCollection fc_;
-    void init_fields() { f_[0] = {"dual", &dual_, PluginFieldType::kINT32, 1}; fc_ = {1, f_}; }
+    int dual_, hwc8_; PluginField f_[2]; PluginFieldCollection fc_;
+    void init_fields() {
+        f_[0] = {"dual", &dual_, PluginFieldType::kINT32, 1};
+        f_[1] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
+        fc_ = {2, f_};
+    }
 public:
-    explicit ChartInPlugin(int dual = 1) : dual_(dual) { init_fields(); }
+    explicit ChartInPlugin(int dual = 1, int hwc8 = 0) : dual_(dual), hwc8_(hwc8) { init_fields(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) ChartInPlugin(dual_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) ChartInPlugin(dual_, hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "PhaseRelayChartIn_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -377,15 +381,18 @@ public:
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         int eo = dual_ ? 2 : 1;
-        return io && ni == 3 && no == eo && p >= 0 && p < 3 + eo && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+        if (!io || ni != 3 || no != eo || p < 0 || p >= 3 + eo) return false;
+        auto const req = (hwc8_ && p != 2) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 3 && no == (dual_ ? 2 : 1) && in[0].desc.dims.d[3] == 128 && in[1].desc.dims.d[3] == 16) ? 0 : 1;
+        int const cd = hwc8_ ? 1 : 3;
+        return (ni == 3 && no == (dual_ ? 2 : 1) && in[0].desc.dims.d[cd] == 128 && in[1].desc.dims.d[cd] == 16) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int H2 = in[0].dims.d[1], W2 = in[0].dims.d[2];
+        int H2 = in[0].dims.d[hwc8_ ? 2 : 1], W2 = in[0].dims.d[hwc8_ ? 3 : 2];
         dim3 cgrid((W2 + 3) / 4, (H2 + 1) / 2);
         chart_in_kernel<<<cgrid, 128, 0, stream>>>(
             static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]), static_cast<__half const*>(inputs[2]),
@@ -507,7 +514,29 @@ public:
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_prcross(int32_t& count) noexcept {
     static pr_cross::SimpleCreator<pr_cross::StemPack01Plugin>   c1("PhaseRelayStemPack01_TRT");
     static pr_cross::SimpleCreator<pr_cross::PhaseGateCatPlugin> c2("PhaseRelayPhaseGateCat_TRT");
-    static pr_cross::DualCreator<pr_cross::ChartInPlugin>        c3("PhaseRelayChartIn_TRT");
+    class ChartInCreator final : public nvinfer1::IPluginCreatorV3One {
+        nvinfer1::PluginField f_[2]; nvinfer1::PluginFieldCollection fc_;
+    public:
+        ChartInCreator() {
+            f_[0] = {"dual", nullptr, nvinfer1::PluginFieldType::kINT32, 1};
+            f_[1] = {"hwc8", nullptr, nvinfer1::PluginFieldType::kINT32, 1};
+            fc_ = {2, f_};
+        }
+        nvinfer1::IPluginV3* createPlugin(char const*, nvinfer1::PluginFieldCollection const* fc, nvinfer1::TensorRTPhase) noexcept override {
+            int d = 1, h = 0;
+            if (fc) for (int i = 0; i < fc->nbFields; ++i) {
+                if (!fc->fields[i].data || fc->fields[i].length != 1) continue;
+                if (!std::strcmp(fc->fields[i].name, "dual")) d = *static_cast<int const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int const*>(fc->fields[i].data);
+            }
+            return new (std::nothrow) pr_cross::ChartInPlugin(d, h);
+        }
+        nvinfer1::PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+        char const* getPluginName() const noexcept override { return "PhaseRelayChartIn_TRT"; }
+        char const* getPluginVersion() const noexcept override { return "1"; }
+        char const* getPluginNamespace() const noexcept override { return ""; }
+    };
+    static ChartInCreator c3;
     static pr_cross::DualCreator<pr_cross::TailInPlugin>         c4("InterlaceTailIn_TRT");
     static pr_cross::DualCreator<pr_cross::TailOutPlugin>        c5("InterlaceTailOut_TRT");
     static nvinfer1::IPluginCreatorInterface* const list[] = {&c1, &c2, &c3, &c4, &c5};

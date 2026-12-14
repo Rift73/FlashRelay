@@ -99,13 +99,16 @@ def build_engine(
     config.builder_optimization_level = OPTIMIZATION_LEVEL
     config.max_aux_streams = 0
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_GIB << 30)
+    if hasattr(trt.BuilderFlag, "DIRECT_IO"):
+        config.set_flag(trt.BuilderFlag.DIRECT_IO)
     config.plugins_to_serialize = [str(lib_path)]
 
     image = network.get_input(0)
     image.name = input_name(spec)
     if profile is not None:
         opt_profile = builder.create_optimization_profile()
-        if not opt_profile.set_shape(image.name, *((1, 3, h, w) for h, w in profile)):
+        # TensorRT 11.4+ returns None on success (TRT 10.x returns bool True); only False indicates rejection.
+        if opt_profile.set_shape(image.name, *((1, 3, h, w) for h, w in profile)) is False:
             raise RuntimeError("TensorRT rejected the optimization profile shape range.")
         if config.add_optimization_profile(opt_profile) < 0:
             raise RuntimeError("TensorRT failed to register the optimization profile.")

@@ -177,17 +177,21 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
     __half const* __restrict__ pq,
     __half const* __restrict__ pk,
     __half* __restrict__ out,
-    int H, int W) {
+    int H, int W,
+    int wy_off = 0,
+    int p0 = 0,
+    int M_band = -1,
+    int o_ring_mask = -1) {
     constexpr float LOG2E_INV_SQRT24 = 1.4426950408889634f * 0.2041241452319315f;
     int const nh = (H + SHIFT + 7) >> 3;
     int const nw = (W + SHIFT + 7) >> 3;
     int const pb = nh * 8 - H - SHIFT;
     int const pr = nw * 8 - W - SHIFT;
-    int const M_tot = H * W;
+    int const M_tot = (M_band > 0) ? M_band : (H * W);
 
     int const bid = blockIdx.x;
     int const h_base = blockIdx.y * H_PER_CTA;
-    int const origin_y = (bid / nw) * 8 - SHIFT;
+    int const origin_y = ((bid / nw) + wy_off) * 8 - SHIFT;
     int const origin_x = (bid % nw) * 8 - SHIFT;
 
     int const tid = threadIdx.x;
@@ -210,7 +214,7 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
             int const r = p * 32 + r0;
             int const ry = rd_mirror_idx_pad(origin_y + (r >> 3), H, SHIFT, pb);
             int const rx = rd_mirror_idx_pad(origin_x + (r & 7), W, SHIFT, pr);
-            int const mp = ry * W + rx;
+            int const mp = (ry - p0) * W + rx;
             int const sc = swz32_v2(r, c) * 8;
             if (c < 3) {
                 cp_async_16_ca(&sm_q[lh][r][sc], PACK_QK ? (qkvg + qk_off_k2(mp, gh * 24 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + gh * 24 + c * 8));
@@ -373,7 +377,7 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
     auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
         int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
         if (ry >= 0 && ry < H && rx >= 0 && rx < W) {
-            size_t const mp = static_cast<size_t>(ry) * W + rx;
+            size_t const mp = static_cast<size_t>(ry - p0) * W + rx;
             uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
                 PACK_QK ? (qkvg + vg_off_k2(M_tot, static_cast<int>(mp), 320 + gh * 32 + t4 * 8))
                         : (qkvg + mp * 448 + 320 + gh * 32 + t4 * 8)));
@@ -384,7 +388,9 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
                 float2 yf = __half22float2(yh[k]), gf = __half22float2(gh2[k]);
                 yh[k] = __floats2half2_rn(yf.x / (1.0f + __expf(-gf.x)), yf.y / (1.0f + __expf(-gf.y)));
             }
-            *reinterpret_cast<uint4*>(out + mp * 128 + gh * 32 + t4 * 8) = yq;
+            int const o_ry = (o_ring_mask >= 0) ? (ry & o_ring_mask) : ry;
+            size_t const o_mp = static_cast<size_t>(o_ry) * W + rx;
+            *reinterpret_cast<uint4*>(out + o_mp * 128 + gh * 32 + t4 * 8) = yq;
         }
     };
     gate_store(r0_loc, u0);
@@ -395,7 +401,7 @@ class C10BifocalPlugin final : public IPluginV3,
                                public IPluginV3OneCore,
                                public IPluginV3OneBuild,
                                public IPluginV3OneRuntime {
-    int n_near_, near_shift_, far_shift_, half_qk_, far_ws_, pack_qk_{0}, v_perm_{0};
+    int n_near_, near_shift_, far_shift_, half_qk_, far_ws_, pack_qk_{0}, v_perm_{0}, hwc8_{0};
     cudaStream_t aux_stream_{};
     cudaEvent_t ev_start_{};
     cudaEvent_t ev_done_{};
@@ -404,8 +410,8 @@ class C10BifocalPlugin final : public IPluginV3,
     int w32_ntiles_{0};
     int last_H_{0};
     int last_W_{0};
-    PluginField f_[5];
-    PluginFieldCollection fc_{5, f_};
+    PluginField f_[6];
+    PluginFieldCollection fc_{6, f_};
 
     void init_fields() noexcept {
         f_[0] = {"n_near",     &n_near_,     PluginFieldType::kINT32, 1};
@@ -413,6 +419,7 @@ class C10BifocalPlugin final : public IPluginV3,
         f_[2] = {"far_shift",  &far_shift_,  PluginFieldType::kINT32, 1};
         f_[3] = {"half_qk",    &half_qk_,    PluginFieldType::kINT32, 1};
         f_[4] = {"far_ws",     &far_ws_,     PluginFieldType::kINT32, 1};
+        f_[5] = {"hwc8",       &hwc8_,       PluginFieldType::kINT32, 1};
     }
     int ni_req() const noexcept { return n_near_ == 4 ? 3 : 5; }
 
@@ -439,8 +446,8 @@ class C10BifocalPlugin final : public IPluginV3,
     }
 
 public:
-    C10BifocalPlugin(int nn, int ns, int fs, int hq, int fws, int pqk = 0, int vp = 0)
-        : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), far_ws_(fws), pack_qk_(pqk), v_perm_(vp) {
+    C10BifocalPlugin(int nn, int ns, int fs, int hq, int fws, int pqk = 0, int vp = 0, int hwc8 = 0)
+        : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), far_ws_(fws), pack_qk_(pqk), v_perm_(vp), hwc8_(hwc8) {
         init_fields();
     }
     ~C10BifocalPlugin() override {
@@ -456,7 +463,7 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) C10BifocalPlugin(n_near_, near_shift_, far_shift_, half_qk_, far_ws_, pack_qk_, v_perm_);
+        return new (std::nothrow) C10BifocalPlugin(n_near_, near_shift_, far_shift_, half_qk_, far_ws_, pack_qk_, v_perm_, hwc8_);
     }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override {
@@ -477,16 +484,17 @@ public:
                             DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
         if (!in || !out || ni != ni_req() || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
         out[0] = in[0];
-        out[0].d[3] = b.constant(128);
+        out[0].d[hwc8_ ? 1 : 3] = b.constant(128);
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != ni_req() || no != 1 || p < 0 || p > ni || io[p].desc.format != TensorFormat::kLINEAR) return false;
-        return io[p].desc.type == DataType::kHALF;
+        if (!io || ni != ni_req() || no != 1 || p < 0 || p > ni) return false;
+        auto const req = (hwc8_ && (p == 0 || p == ni)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == ni_req() && no == 1 && far_ws_ == 32 && in[0].desc.dims.d[3] == 448) ? 0 : 1;
+        return (ni == ni_req() && no == 1 && far_ws_ == 32 && in[0].desc.dims.d[hwc8_ ? 1 : 3] == 448) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t,
                             DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
@@ -507,8 +515,8 @@ public:
             ev_done_ = ed;
         }
         if (n_near_ < 4 && inDesc && nbIn > 0) {
-            int const H = static_cast<int>(inDesc[0].dims.d[1]);
-            int const W = static_cast<int>(inDesc[0].dims.d[2]);
+            int const H = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 2 : 1]);
+            int const W = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 3 : 2]);
             if (H > 0 && W > 0 && (H != last_H_ || W != last_W_ || !w32_desc_d_)) {
                 std::vector<int4> h_desc;
                 make_w32_tiles(h_desc, H, W, far_shift_);
@@ -534,7 +542,7 @@ public:
     }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
                     void* const* out, void*, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(inDesc[0].dims.d[1]), W = static_cast<int>(inDesc[0].dims.d[2]);
+        int const H = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 3 : 2]);
         int const M = H * W;
         int const eff_pack_qk = (pack_qk_ && ((M & 7) == 0)) ? 1 : 0;
         auto* q   = static_cast<__half const*>(in[0]);
@@ -564,8 +572,8 @@ public:
 
 template <int PQK, int VP>
 class C31BifocalS15Creator final : public IPluginCreatorV3One {
-    PluginField f_[5];
-    PluginFieldCollection fc_{5, f_};
+    PluginField f_[6];
+    PluginFieldCollection fc_{6, f_};
 
 public:
     C31BifocalS15Creator() {
@@ -574,6 +582,7 @@ public:
         f_[2] = {"far_shift",  nullptr, PluginFieldType::kINT32, 1};
         f_[3] = {"half_qk",    nullptr, PluginFieldType::kINT32, 1};
         f_[4] = {"far_ws",     nullptr, PluginFieldType::kINT32, 1};
+        f_[5] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
         if constexpr (PQK && VP) return "C31BifocalK2V_TRT";
@@ -585,7 +594,7 @@ public:
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int nn = 2, ns = 0, fs = 0, hq = 1, fws = 32;
+        int nn = 2, ns = 0, fs = 0, hq = 1, fws = 32, hwc8 = 0;
         if (fc) {
             for (int32_t i = 0; i < fc->nbFields; ++i) {
                 int v = *static_cast<int const*>(fc->fields[i].data);
@@ -594,9 +603,10 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "far_shift")) fs = v;
                 else if (!std::strcmp(fc->fields[i].name, "half_qk")) hq = v;
                 else if (!std::strcmp(fc->fields[i].name, "far_ws")) fws = v;
+                else if (!std::strcmp(fc->fields[i].name, "hwc8")) hwc8 = v;
             }
         }
-        return new (std::nothrow) C10BifocalPlugin(nn, ns, fs, hq, fws, PQK, VP);
+        return new (std::nothrow) C10BifocalPlugin(nn, ns, fs, hq, fws, PQK, VP, hwc8);
     }
 };
 
@@ -604,6 +614,30 @@ static C31BifocalS15Creator<0, 0> g_creator;
 static C31BifocalS15Creator<1, 0> g_creator_k2;
 static C31BifocalS15Creator<0, 1> g_creator_v;
 static C31BifocalS15Creator<1, 1> g_creator_k2v;
+
+void launch_near4_band_s15(
+    int shift, int half_qk, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
+    dim3 const g(nwin_band, 2, 1);
+    if (half_qk) {
+        if (shift == 0) {
+            if (pack_qk && v_perm) near_w8_4w_kernel<2, 0, true,  true,  true ><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+            else if (pack_qk)      near_w8_4w_kernel<2, 0, true,  true,  false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+            else if (v_perm)       near_w8_4w_kernel<2, 0, true,  false, true ><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+            else                   near_w8_4w_kernel<2, 0, true,  false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+        } else {
+            if (pack_qk && v_perm) near_w8_4w_kernel<2, 4, true,  true,  true ><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+            else if (pack_qk)      near_w8_4w_kernel<2, 4, true,  true,  false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+            else if (v_perm)       near_w8_4w_kernel<2, 4, true,  false, true ><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+            else                   near_w8_4w_kernel<2, 4, true,  false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+        }
+    } else {
+        if (shift == 0) near_w8_4w_kernel<2, 0, false, false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+        else            near_w8_4w_kernel<2, 4, false, false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
+    }
+}
 
 void collect_creators(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx) noexcept {
     dst[idx++] = &g_creator;

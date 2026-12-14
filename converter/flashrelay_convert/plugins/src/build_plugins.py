@@ -31,7 +31,9 @@ SOURCES = (
     "C31FlashATDSwizzlePlugin.cu",
     "C31FlashIETv2S15Plugin.cu",
     "C31SpatialFFNS15_K5Plugin.cu",
+    "C31SuperBlockS15Plugin.cu",
     "C31SuperBifocalS15Plugin.cu",
+    "C31SuperFFNS15Plugin.cu",
     "C31SuperFuseGemmS15_K5Plugin.cu",
     "CelV2FuseGemmPlugin.cu",
     "PhaseRelayCross.cu",
@@ -101,7 +103,12 @@ def find_trt_include(explicit: str | None) -> str:
     raise FileNotFoundError("NvInfer.h not found; pass --trt-include or set TENSORRT_INCLUDE_DIR.")
 
 
-def audit_binary(binary: Path, cuobjdump: str, expected_arches: list[str] | None = None) -> None:
+def audit_binary(
+    binary: Path,
+    cuobjdump: str,
+    expected_arches: list[str] | None = None,
+    expect_ptx: bool = False,
+) -> None:
     print(f"\n[AUDIT] {binary.name} ({binary.stat().st_size / 1e6:.2f} MB) ...", flush=True)
     res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(binary)], text=True)
     entries = [line.strip() for line in res.splitlines() if "REG:" in line]
@@ -112,11 +119,18 @@ def audit_binary(binary: Path, cuobjdump: str, expected_arches: list[str] | None
         missing = [sm for sm in expected_arches if f"sm_{sm}" not in elf_list]
         if missing:
             raise RuntimeError(f"Audit failed: missing requested SM cubins {missing} in {binary.name}!")
+    ptx_local = 0
+    if expect_ptx:
+        ptx_list = subprocess.check_output([cuobjdump, "--list-ptx", str(binary)], text=True)
+        if ".ptx" not in ptx_list:
+            raise RuntimeError(f"Audit failed: missing embedded PTX fallback in {binary.name}!")
+        ptx_dump = subprocess.check_output([cuobjdump, "--dump-ptx", str(binary)], text=True)
+        ptx_local = len(re.findall(r"^\s*\.local\b", ptx_dump, flags=re.MULTILINE))
     spills = [e for e in entries if ("STACK:0 " not in e or "LOCAL:0 " not in e)]
     sass = subprocess.check_output([cuobjdump, "-sass", str(binary)], text=True)
     ldlstl = re.findall(r"\b(?:LDL|STL)(?:\.[A-Z0-9]+)*\b", sass)
     print(
-        f"[AUDIT] entries={len(entries)} | spills={len(spills)} | ldl_stl={len(ldlstl)}",
+        f"[AUDIT] entries={len(entries)} | spills={len(spills)} | ldl_stl={len(ldlstl)} | ptx_local={ptx_local}",
         flush=True,
     )
     if spills:
@@ -125,7 +139,9 @@ def audit_binary(binary: Path, cuobjdump: str, expected_arches: list[str] | None
         raise RuntimeError(f"Audit failed: {len(spills)} spilled kernel entries found!")
     if ldlstl:
         raise RuntimeError(f"Audit failed: {len(ldlstl)} LDL/STL instructions found!")
-    print("[AUDIT] PASS — 100% 0 STACK, 0 LOCAL, 0 LDL/STL across all architectures.", flush=True)
+    if ptx_local:
+        raise RuntimeError(f"Audit failed: {ptx_local} .local allocations found in PTX!")
+    print("[AUDIT] PASS — 100% 0 STACK, 0 LOCAL, 0 LDL/STL, 0 PTX .local across all architectures.", flush=True)
 
 
 def main() -> None:
@@ -220,7 +236,7 @@ def main() -> None:
             cuobjdump = find_cuobjdump(nvcc)
             if not cuobjdump:
                 raise FileNotFoundError("cuobjdump not found for --audit")
-            audit_binary(staged_out, cuobjdump, expected_arches=arches)
+            audit_binary(staged_out, cuobjdump, expected_arches=arches, expect_ptx=not args.no_ptx)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(staged_out, out_path)

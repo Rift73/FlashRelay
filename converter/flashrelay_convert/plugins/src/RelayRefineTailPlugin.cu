@@ -335,10 +335,12 @@ void rr_cat_diff_kernel(
         return nullptr; }
 
 class RRTailInPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0}; PluginField f_[1]; PluginFieldCollection fc_{1, f_};
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 public:
+    explicit RRTailInPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailInPlugin(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailInPlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "RelayRefineTailIn_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -349,19 +351,23 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
         if (!in || !out || ni != 3 || no != 1 || ns != 0) return 1;
-        out[0].nbDims = 4; out[0].d[0] = b.constant(2); out[0].d[1] = in[2].d[1]; out[0].d[2] = in[2].d[2]; out[0].d[3] = b.constant(48);
+        out[0].nbDims = 4; out[0].d[0] = b.constant(2);
+        if (hwc8_) { out[0].d[1] = b.constant(48); out[0].d[2] = in[2].d[2]; out[0].d[3] = in[2].d[3]; }
+        else       { out[0].d[1] = in[2].d[1]; out[0].d[2] = in[2].d[2]; out[0].d[3] = b.constant(48); }
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        return io && ni == 3 && no == 1 && p >= 0 && p < 4 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+        auto const req = hwc8_ ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io && ni == 3 && no == 1 && p >= 0 && p < 4 && io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 3 && no == 1 && in[0].desc.dims.d[3] == 128 && in[1].desc.dims.d[3] == 128 && in[2].desc.dims.d[3] == 16) ? 0 : 1;
+        int const cd = hwc8_ ? 1 : 3;
+        return (ni == 3 && no == 1 && in[0].desc.dims.d[cd] == 128 && in[1].desc.dims.d[cd] == 128 && in[2].desc.dims.d[cd] == 16) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int H = in[2].dims.d[1], W = in[2].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        int H = in[2].dims.d[hwc8_ ? 2 : 1], W = in[2].dims.d[hwc8_ ? 3 : 2], tiles = (H >> 1) * (W >> 1);
         rr_tail_in_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
             static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
             static_cast<__half const*>(inputs[2]), static_cast<__half*>(outputs[0]), H, W);
@@ -409,10 +415,12 @@ public:
 };
 
 class RRTailOutSourcePlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0}; PluginField f_[1]; PluginFieldCollection fc_{1, f_};
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 public:
+    explicit RRTailOutSourcePlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailOutSourcePlugin(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailOutSourcePlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "RelayRefineTailOutSource_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -423,21 +431,28 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
         if (!in || !out || ni != 5 || no != 3 || ns != 0) return 1;
-        out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = in[1].d[1]; out[0].d[2] = in[1].d[2]; out[0].d[3] = b.constant(32);
-        out[1].nbDims = 4; out[1].d[0] = b.constant(1); out[1].d[1] = in[1].d[1]; out[1].d[2] = in[1].d[2]; out[1].d[3] = b.constant(16);
+        if (hwc8_) {
+            out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = b.constant(32); out[0].d[2] = in[1].d[2]; out[0].d[3] = in[1].d[3];
+            out[1].nbDims = 4; out[1].d[0] = b.constant(1); out[1].d[1] = b.constant(16); out[1].d[2] = in[1].d[2]; out[1].d[3] = in[1].d[3];
+        } else {
+            out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = in[1].d[1]; out[0].d[2] = in[1].d[2]; out[0].d[3] = b.constant(32);
+            out[1].nbDims = 4; out[1].d[0] = b.constant(1); out[1].d[1] = in[1].d[1]; out[1].d[2] = in[1].d[2]; out[1].d[3] = b.constant(16);
+        }
         out[2] = in[4];
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        return io && ni == 5 && no == 3 && p >= 0 && p < 8 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+        auto const req = hwc8_ ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io && ni == 5 && no == 3 && p >= 0 && p < 8 && io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 5 && no == 3 && in[0].desc.dims.d[3] == 32 && in[1].desc.dims.d[3] == 16 && in[4].desc.dims.d[3] == 128) ? 0 : 1;
+        int const cd = hwc8_ ? 1 : 3;
+        return (ni == 5 && no == 3 && in[0].desc.dims.d[cd] == 32 && in[1].desc.dims.d[cd] == 16 && in[4].desc.dims.d[cd] == 128) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int H = in[1].dims.d[1], W = in[1].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        int H = in[1].dims.d[hwc8_ ? 2 : 1], W = in[1].dims.d[hwc8_ ? 3 : 2], tiles = (H >> 1) * (W >> 1);
         rr_tail_out_source_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
             static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
             static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
@@ -449,14 +464,18 @@ public:
 };
 
 class RRPackPhaseInPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    float scale_;
-    PluginField f_[1];
+    float scale_; int32_t hwc8_{0};
+    PluginField f_[2];
     PluginFieldCollection fc_;
-    void init_f() { f_[0] = {"scale", &scale_, PluginFieldType::kFLOAT32, 1}; fc_ = {1, f_}; }
+    void init_f() {
+        f_[0] = {"scale", &scale_, PluginFieldType::kFLOAT32, 1};
+        f_[1] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
+        fc_ = {2, f_};
+    }
 public:
-    explicit RRPackPhaseInPlugin(float sc = 0.125f) : scale_(sc) { init_f(); }
+    explicit RRPackPhaseInPlugin(float sc = 0.125f, int32_t h = 0) : scale_(sc), hwc8_(h) { init_f(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) RRPackPhaseInPlugin(scale_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRPackPhaseInPlugin(scale_, hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "RelayRefinePackPhaseIn_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -467,19 +486,23 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
         if (!in || !out || ni != 4 || no != 1 || ns != 0) return 1;
-        out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = in[0].d[1]; out[0].d[2] = in[0].d[2]; out[0].d[3] = b.constant(64);
+        out[0].nbDims = 4; out[0].d[0] = b.constant(1);
+        if (hwc8_) { out[0].d[1] = b.constant(64); out[0].d[2] = in[0].d[2]; out[0].d[3] = in[0].d[3]; }
+        else       { out[0].d[1] = in[0].d[1]; out[0].d[2] = in[0].d[2]; out[0].d[3] = b.constant(64); }
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        return io && ni == 4 && no == 1 && p >= 0 && p < 5 && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kHALF;
+        auto const req = hwc8_ ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io && ni == 4 && no == 1 && p >= 0 && p < 5 && io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 4 && no == 1 && in[0].desc.dims.d[3] == 32 && in[1].desc.dims.d[3] == 128 && in[2].desc.dims.d[3] == 16 && in[3].desc.dims.d[3] == 16) ? 0 : 1;
+        int const cd = hwc8_ ? 1 : 3;
+        return (ni == 4 && no == 1 && in[0].desc.dims.d[cd] == 32 && in[1].desc.dims.d[cd] == 128 && in[2].desc.dims.d[cd] == 16 && in[3].desc.dims.d[cd] == 16) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int H = in[0].dims.d[1], W = in[0].dims.d[2], tiles = (H >> 1) * (W >> 1);
+        int H = in[0].dims.d[hwc8_ ? 2 : 1], W = in[0].dims.d[hwc8_ ? 3 : 2], tiles = (H >> 1) * (W >> 1);
         rr_pack_phase_in_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
             static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
             static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
@@ -499,21 +522,43 @@ public:
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 };
+template <typename T, char const* NAME>
+class Hwc8SimpleCreator final : public IPluginCreatorV3One {
+    PluginField f_[1]; PluginFieldCollection fc_{1, f_};
+public:
+    Hwc8SimpleCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t h = 0;
+        if (fc) for (int i = 0; i < fc->nbFields; ++i)
+            if (fc->fields[i].data && fc->fields[i].length == 1 && !std::strcmp(fc->fields[i].name, "hwc8"))
+                h = *static_cast<int32_t const*>(fc->fields[i].data);
+        return new (std::nothrow) T(h);
+    }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    char const* getPluginName() const noexcept override { return NAME; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+};
 
 class RRPackPhaseInCreator final : public IPluginCreatorV3One {
-    PluginField f_[1];
+    PluginField f_[2];
     PluginFieldCollection fc_;
 public:
-    RRPackPhaseInCreator() { f_[0] = {"scale", nullptr, PluginFieldType::kFLOAT32, 1}; fc_ = {1, f_}; }
+    RRPackPhaseInCreator() {
+        f_[0] = {"scale", nullptr, PluginFieldType::kFLOAT32, 1};
+        f_[1] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
+        fc_ = {2, f_};
+    }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        float sc = 0.125f;
+        float sc = 0.125f; int32_t h = 0;
         if (fc) {
             for (int i = 0; i < fc->nbFields; ++i) {
-                if (fc->fields[i].data && fc->fields[i].length == 1 && !std::strcmp(fc->fields[i].name, "scale"))
-                    sc = *static_cast<float const*>(fc->fields[i].data);
+                if (!fc->fields[i].data || fc->fields[i].length != 1) continue;
+                if (!std::strcmp(fc->fields[i].name, "scale")) sc = *static_cast<float const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
             }
         }
-        return new (std::nothrow) RRPackPhaseInPlugin(sc);
+        return new (std::nothrow) RRPackPhaseInPlugin(sc, h);
     }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     char const* getPluginName() const noexcept override { return "RelayRefinePackPhaseIn_TRT"; }
@@ -592,9 +637,9 @@ static char const kTOS[] = "RelayRefineTailOutSource_TRT";
 } // namespace relayrefine_tail
 
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_refinetail(int32_t& count) noexcept {
-    static relayrefine_tail::SimpleCreator<relayrefine_tail::RRTailInPlugin, relayrefine_tail::kTI> c1;
+    static relayrefine_tail::Hwc8SimpleCreator<relayrefine_tail::RRTailInPlugin, relayrefine_tail::kTI> c1;
     static relayrefine_tail::SimpleCreator<relayrefine_tail::RRTailOutPlugin, relayrefine_tail::kTO> c2;
-    static relayrefine_tail::SimpleCreator<relayrefine_tail::RRTailOutSourcePlugin, relayrefine_tail::kTOS> c3;
+    static relayrefine_tail::Hwc8SimpleCreator<relayrefine_tail::RRTailOutSourcePlugin, relayrefine_tail::kTOS> c3;
     static relayrefine_tail::RRPackPhaseInCreator c4;
     static relayrefine_tail::RRCatDiffCreator c5;
     static nvinfer1::IPluginCreatorInterface* const list[] = {&c1, &c2, &c3, &c4, &c5};

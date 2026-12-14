@@ -139,7 +139,7 @@ __device__ __forceinline__ unsigned mul_f16x2(unsigned a, unsigned b) {
 }
 
 template <int NF, int SHIFT, bool HALF_QK, bool PACK_QK, bool V_PERM>
-#if __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 750
 __global__ __launch_bounds__(512, 1)
 #else
 __global__ __launch_bounds__(512, (HALF_QK && V_PERM) ? 2 : 1)
@@ -153,17 +153,20 @@ void packed_far_any(
     int H,
     int W,
     int pb,
-    int pr) {
+    int pr,
+    int p0 = 0,
+    int M_band = -1,
+    int o_ring_mask = -1) {
     constexpr int BM = 256, BN = 64, N = 1024;
     constexpr float LOG2E_INV_SQRT24 = 1.4426950408889634f * 0.2041241452319315f;
 #ifdef __CUDA_ARCH__
-    constexpr bool REGS = HALF_QK && ((__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ >= 1200));
+    constexpr bool REGS = HALF_QK;
 #else
     constexpr bool REGS = false;
 #endif
     int const tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t4 = lane & 3;
     int const fhead = static_cast<int>(blockIdx.y), ghead = 4 - NF + fhead;
-    int const M_tot = H * W;
+    int const M_tot = (M_band > 0) ? M_band : (H * W);
 
     __shared__ __align__(16) __half kv[2][2][BN][32];
     __shared__ __align__(16) __half qs[BM][32];
@@ -180,7 +183,7 @@ void packed_far_any(
     {
         int4 const d = __ldg(desc + blockIdx.x);
         if (tid < 32) {
-            sm_py[tid] = rd_mirror_idx_pad(d.x + tid, H, SHIFT, pb) * W;
+            sm_py[tid] = (rd_mirror_idx_pad(d.x + tid, H, SHIFT, pb) - p0) * W;
             sm_px[tid] = rd_mirror_idx_pad(d.y + tid, W, SHIFT, pr);
         }
         if (tid < BM) {
@@ -216,22 +219,19 @@ void packed_far_any(
     }
 
     auto stage = [&](int base, int slot) RD_LAMBDA_INLINE {
-        #pragma unroll
-        for (int i = tid; i < BN * 8; i += BM * 2) {
-            int const flag = i >> 8, u = i & 255, r = u >> 2, c = u & 3, j = base + r;
-            int const mp = sm_py[j >> 5] + sm_px[j & 31];
-            __half const* src = flag
-                ? (PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + ghead * 32 + c * 8))
-                           : (qkvg + mp * 448 + 192 + ghead * 32 + c * 8))
-                : (c == 3 ? (pk + (fhead * N + j) * 8)
-                          : (PACK_QK ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + c * 8))
-                                     : (qkvg + mp * 448 + 96 + ghead * 24 + c * 8)));
-            cp_async_16(&kv[slot][flag][r][swz32_v2(r, c) * 8], src);
-        }
+        int const flag = tid >> 8, u = tid & 255, r = u >> 2, c = u & 3, j = base + r;
+        int const mp = sm_py[j >> 5] + sm_px[j & 31];
+        __half const* src = flag
+            ? (PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + ghead * 32 + c * 8))
+                       : (qkvg + mp * 448 + 192 + ghead * 32 + c * 8))
+            : (c == 3 ? (pk + (fhead * N + j) * 8)
+                      : (PACK_QK ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + c * 8))
+                                 : (qkvg + mp * 448 + 96 + ghead * 24 + c * 8)));
+        cp_async_16(&kv[slot][flag][r][swz32_v2(r, c) * 8], src);
         cp_async_commit();
     };
 
-    float maxlog0 = -1e30f, maxlog1 = -1e30f, denom0 = 0.f, denom1 = 0.f, acc[4][4] = {};
+    unsigned maxlog_h = 0xfbffu | (0xfbffu << 16); float denom0 = 0.f, denom1 = 0.f, acc[4][4] = {};
 
     constexpr int NJ = BN / 8, NKK = BN / 16;
     stage(0, 0); cp_async_wait<0>(); __syncthreads();
@@ -240,59 +240,61 @@ void packed_far_any(
     for (int iter = 0; iter < N / BN; ++iter) {
         int const cur_st = iter & 1;
         if (iter + 1 < N / BN) stage((iter + 1) * BN, cur_st ^ 1);
-        unsigned q_reg[2][4];
-        #pragma unroll
-        for (int kh = 0; kh < 2; ++kh) {
-            int const rr = warp * 16 + (lane & 15);
-            ldmatrix_x4(q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3],
-                        &qs[rr][swz32_v2(rr, kh * 2 + (lane >> 4)) * 8]);
-        }
-
         if constexpr (HALF_QK) {
-            unsigned sh0[NJ], sh1[NJ];
+            unsigned sh0[NJ] = {}, sh1[NJ] = {};
+            #pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                unsigned q0, q1, q2, q3;
+                int const qrr = warp * 16 + (lane & 15);
+                ldmatrix_x4(q0, q1, q2, q3, &qs[qrr][swz32_v2(qrr, kh * 2 + (lane >> 4)) * 8]);
+                #pragma unroll
+                for (int nj2 = 0; nj2 < NJ / 2; ++nj2) {
+                    unsigned k0, k1, k2, k3;
+                    int const kr = nj2 * 16 + (lane & 7) + ((lane & 16) >> 1);
+                    ldmatrix_x4(k0, k1, k2, k3, &kv[cur_st][0][kr][8 * swz32_v2(kr, kh * 2 + ((lane >> 3) & 1))]);
+                    mma_m16n8k16_f16(sh0[nj2*2+0], sh1[nj2*2+0], q0, q1, q2, q3, k0, k1, sh0[nj2*2+0], sh1[nj2*2+0]);
+                    mma_m16n8k16_f16(sh0[nj2*2+1], sh1[nj2*2+1], q0, q1, q2, q3, k2, k3, sh0[nj2*2+1], sh1[nj2*2+1]);
+                }
+            }
             unsigned m0_h = 0xfbffu | (0xfbffu << 16), m1_h = m0_h;
             #pragma unroll
-            for (int nj2 = 0; nj2 < NJ / 2; ++nj2) {
-                unsigned d0a = 0u, d1a = 0u, d0b = 0u, d1b = 0u;
-                #pragma unroll
-                for (int kh = 0; kh < 2; ++kh) {
-                    unsigned k0, k1, k2, k3;
-                    int const kr = nj2 * 16 + (lane & 15);
-                    ldmatrix_x4(k0, k1, k2, k3, &kv[cur_st][0][kr][8 * swz32_v2(kr, kh * 2 + (lane >> 4))]);
-                    mma_m16n8k16_f16(d0a, d1a, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k0, k2, d0a, d1a);
-                    mma_m16n8k16_f16(d0b, d1b, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k1, k3, d0b, d1b);
-                }
-                sh0[nj2 * 2 + 0] = d0a; sh1[nj2 * 2 + 0] = d1a;
-                sh0[nj2 * 2 + 1] = d0b; sh1[nj2 * 2 + 1] = d1b;
-                m0_h = max_f16x2(m0_h, max_f16x2(d0a, d0b));
-                m1_h = max_f16x2(m1_h, max_f16x2(d1a, d1b));
+            for (int nj = 0; nj < NJ; ++nj) {
+                m0_h = max_f16x2(m0_h, sh0[nj]);
+                m1_h = max_f16x2(m1_h, sh1[nj]);
             }
 #if __CUDA_ARCH__ >= 800
             unsigned pm = max_f16x2(__byte_perm(m0_h, m1_h, 0x5410), __byte_perm(m0_h, m1_h, 0x7632));
             pm = max_f16x2(pm, __shfl_xor_sync(0xffffffffu, pm, 1));
             pm = max_f16x2(pm, __shfl_xor_sync(0xffffffffu, pm, 2));
-            float2 const mf = __half22float2(h2bits(pm));
-            float const m0 = mf.x, m1 = mf.y;
+            unsigned const new_m = max_f16x2(maxlog_h, pm);
+            float2 const old_f = __half22float2(h2bits(maxlog_h));
+            float2 const new_f = __half22float2(h2bits(new_m));
+            float const corr0 = exp2f(old_f.x - new_f.x);
+            float const corr1 = exp2f(old_f.y - new_f.y);
+            maxlog_h = new_m;
+            unsigned const mn0_u = __byte_perm(new_m, 0u, 0x1010);
+            unsigned const mn1_u = __byte_perm(new_m, 0u, 0x3232);
 #else
             float2 mf0 = __half22float2(*reinterpret_cast<__half2*>(&m0_h));
             float2 mf1 = __half22float2(*reinterpret_cast<__half2*>(&m1_h));
             float m0 = fmaxf(mf0.x, mf0.y), m1 = fmaxf(mf1.x, mf1.y);
             m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1)); m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
             m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1)); m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+            float2 const old_f = __half22float2(h2bits(maxlog_h));
+            float const mn0 = fmaxf(old_f.x, m0), mn1 = fmaxf(old_f.y, m1);
+            float const corr0 = exp2f(old_f.x - mn0), corr1 = exp2f(old_f.y - mn1);
+            __half2 const nm_h2 = __floats2half2_rn(mn0, mn1);
+            maxlog_h = *reinterpret_cast<unsigned const*>(&nm_h2);
+            __half2 const mn0_h2 = __float2half2_rn(mn0), mn1_h2 = __float2half2_rn(mn1);
+            unsigned const mn0_u = *reinterpret_cast<unsigned const*>(&mn0_h2);
+            unsigned const mn1_u = *reinterpret_cast<unsigned const*>(&mn1_h2);
 #endif
-            float mn0, mn1, corr0, corr1;
-            if constexpr (REGS) {
-                mn0 = fmaxf(maxlog0, m0); mn1 = fmaxf(maxlog1, m1);
-                corr0 = exp2f(maxlog0 - mn0); corr1 = exp2f(maxlog1 - mn1);
-                maxlog0 = mn0; maxlog1 = mn1;
-            } else {
-                mn0 = fmaxf(od[0][tid], m0); mn1 = fmaxf(od[1][tid], m1);
-                corr0 = exp2f(od[0][tid] - mn0); corr1 = exp2f(od[1][tid] - mn1);
-                od[0][tid] = mn0; od[1][tid] = mn1;
+            denom0 *= corr0; denom1 *= corr1;
+            #pragma unroll
+            for (int vj = 0; vj < 4; ++vj) {
+                acc[vj][0] *= corr0; acc[vj][1] *= corr0;
+                acc[vj][2] *= corr1; acc[vj][3] *= corr1;
             }
-            __half2 mn0_h2 = __float2half2_rn(mn0), mn1_h2 = __float2half2_rn(mn1);
-            unsigned const mn0_u = *reinterpret_cast<unsigned*>(&mn0_h2);
-            unsigned const mn1_u = *reinterpret_cast<unsigned*>(&mn1_h2);
             unsigned pv0[4] = {0u, 0u, 0u, 0u}, pv1[4] = {0u, 0u, 0u, 0u};
             __half2 sum0_h = __float2half2_rn(0.f), sum1_h = __float2half2_rn(0.f);
             #pragma unroll
@@ -316,16 +318,22 @@ void packed_far_any(
             for (int vj = 0; vj < 4; ++vj) {
                 float2 u = __half22float2(*reinterpret_cast<__half2*>(&pv0[vj]));
                 float2 v = __half22float2(*reinterpret_cast<__half2*>(&pv1[vj]));
-                acc[vj][0] = fmaf(acc[vj][0], corr0, u.x); acc[vj][1] = fmaf(acc[vj][1], corr0, u.y);
-                acc[vj][2] = fmaf(acc[vj][2], corr1, v.x); acc[vj][3] = fmaf(acc[vj][3], corr1, v.y);
+                acc[vj][0] += u.x; acc[vj][1] += u.y;
+                acc[vj][2] += v.x; acc[vj][3] += v.y;
             }
             float2 sf0 = __half22float2(sum0_h), sf1 = __half22float2(sum1_h);
             float sum0 = sf0.x + sf0.y, sum1 = sf1.x + sf1.y;
             sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
             sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
-            if constexpr (REGS) { denom0 = fmaf(denom0, corr0, sum0); denom1 = fmaf(denom1, corr1, sum1); }
-            else { od[2][tid] = fmaf(od[2][tid], corr0, sum0); od[3][tid] = fmaf(od[3][tid], corr1, sum1); }
+            denom0 += sum0; denom1 += sum1;
         } else {
+            unsigned q_reg[2][4];
+            #pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                int const rr = warp * 16 + (lane & 15);
+                ldmatrix_x4(q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3],
+                            &qs[rr][swz32_v2(rr, kh * 2 + (lane >> 4)) * 8]);
+            }
             float sr0[16], sr1[16];
             float m0 = -1e30f, m1 = -1e30f;
             #pragma unroll
@@ -409,7 +417,11 @@ void packed_far_any(
             float2 yf = __half22float2(yh[k]), gf = __half22float2(gh[k]);
             yh[k] = __floats2half2_rn(yf.x / (1.0f + __expf(-gf.x)), yf.y / (1.0f + __expf(-gf.y)));
         }
-        *reinterpret_cast<uint4*>(out + mp * 128 + ghead * 32 + t4 * 8) = yq;
+        int const d_oy = __ldg(&desc[blockIdx.x].x), d_ox = __ldg(&desc[blockIdx.x].y);
+        int const gy = d_oy + (pos >> 5), gx = d_ox + (pos & 31);
+        int const o_gy = (o_ring_mask >= 0) ? (gy & o_ring_mask) : gy;
+        size_t const o_mp = static_cast<size_t>(o_gy) * W + gx;
+        *reinterpret_cast<uint4*>(out + o_mp * 128 + ghead * 32 + t4 * 8) = yq;
     };
     if constexpr (V_PERM) {
         unsigned o0[4];
@@ -449,18 +461,43 @@ static inline void launch_w32_any_impl(
     int nf, int shifted,
     const __half* qkvg, const __half* pq, const __half* pk,
     const int4* desc, int ntiles, __half* out,
-    int H, int W, cudaStream_t stream) {
+    int H, int W, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
     int const sh = shifted ? 16 : 0;
     int const nh_win = (H + sh + 31) >> 5;
     int const nw_win = (W + sh + 31) >> 5;
     int const pb = nh_win * 32 - H - sh;
     int const pr = nw_win * 32 - W - sh;
+    if constexpr (HALF_QK && V_PERM) {
+        static int carve_done = 0;
+        if (!carve_done) {
+            cudaFuncSetAttribute(c16_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(c16_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(c16_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(c16_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            carve_done = 1;
+        }
+    }
     if (shifted) {
-        if (nf == 2)      c16_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr);
-        else if (nf == 3) c16_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr);
+        if (nf == 2)      c16_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+        else if (nf == 3) c16_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
     } else {
-        if (nf == 2)      c16_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr);
-        else if (nf == 3) c16_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr);
+        if (nf == 2)      c16_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+        else if (nf == 3) c16_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+    }
+}
+
+void launch_w32_band_s15(
+    int nf, int shifted, int half_qk, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    const int4* desc, int ntiles, __half* out,
+    int H, int W, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
+    if (half_qk) {
+        if (pack_qk && v_perm) launch_w32_any_impl<true, true,  true >(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, p0, M_band, o_ring_mask, stream);
+        else if (pack_qk)      launch_w32_any_impl<true, true,  false>(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, p0, M_band, o_ring_mask, stream);
+        else if (v_perm)       launch_w32_any_impl<true, false, true >(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, p0, M_band, o_ring_mask, stream);
+        else                   launch_w32_any_impl<true, false, false>(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, p0, M_band, o_ring_mask, stream);
+    } else {
+        launch_w32_any_impl<false, false, false>(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, p0, M_band, o_ring_mask, stream);
     }
 }
 
@@ -469,14 +506,7 @@ void launch_w32_any_s15(
     const __half* qkvg, const __half* pq, const __half* pk,
     const int4* desc, int ntiles, __half* out,
     int H, int W, cudaStream_t stream) {
-    if (half_qk) {
-        if (pack_qk && v_perm) launch_w32_any_impl<true, true,  true >(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, stream);
-        else if (pack_qk)      launch_w32_any_impl<true, true,  false>(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, stream);
-        else if (v_perm)       launch_w32_any_impl<true, false, true >(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, stream);
-        else                   launch_w32_any_impl<true, false, false>(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, stream);
-    } else {
-        launch_w32_any_impl<false, false, false>(nf, shifted, qkvg, pq, pk, desc, ntiles, out, H, W, stream);
-    }
+    launch_w32_band_s15(nf, shifted, half_qk, pack_qk, v_perm, qkvg, pq, pk, desc, ntiles, out, H, W, 0, -1, -1, stream);
 }
 
 }  // namespace c16_fg_host

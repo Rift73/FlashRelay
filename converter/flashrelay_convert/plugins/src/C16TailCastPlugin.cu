@@ -66,16 +66,20 @@ class C16BicubicCastOutputPlugin final : public IPluginV3,
                                          public IPluginV3OneCore,
                                          public IPluginV3OneBuild,
                                          public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0};
+    PluginField f_[1];
+    PluginFieldCollection fc_{1, f_};
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 
 public:
+    explicit C16BicubicCastOutputPlugin(int32_t hwc8 = 0) : hwc8_(hwc8) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C16BicubicCastOutputPlugin(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C16BicubicCastOutputPlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "C16BicubicCastOutput_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -97,15 +101,15 @@ public:
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 2 || no != 1 || p < 0 || p > 2 || io[p].desc.format != TensorFormat::kLINEAR) return false;
-        if (p == 1) return io[p].desc.type == DataType::kHALF;
-        return io[p].desc.type == DataType::kFLOAT;
+        if (!io || ni != 2 || no != 1 || p < 0 || p > 2) return false;
+        if (p == 1) return io[p].desc.format == (hwc8_ ? TensorFormat::kHWC8 : TensorFormat::kLINEAR) && io[p].desc.type == DataType::kHALF;
+        return io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kFLOAT;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
         if (!in || ni != 2 || no != 1) return 1;
         if (in[0].desc.dims.nbDims != 4 || in[1].desc.dims.nbDims != 4) return 1;
-        if (in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[1] != 3 || in[1].desc.dims.d[3] != 16) return 1;
+        if (in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[1] != 3 || in[1].desc.dims.d[hwc8_ ? 1 : 3] != 16) return 1;
         return 0;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t,
@@ -122,15 +126,20 @@ public:
 };
 
 class C16BicubicCastOutputCreator final : public IPluginCreatorV3One {
-    PluginFieldCollection fc_{0, nullptr};
+    PluginField f_[1];
+    PluginFieldCollection fc_{1, f_};
 
 public:
+    C16BicubicCastOutputCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
     char const* getPluginName() const noexcept override { return "C16BicubicCastOutput_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    IPluginV3* createPlugin(char const*, PluginFieldCollection const*, TensorRTPhase) noexcept override {
-        return new (std::nothrow) C16BicubicCastOutputPlugin();
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t h = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+            if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
+        return new (std::nothrow) C16BicubicCastOutputPlugin(h);
     }
 };
 static C16BicubicCastOutputCreator g_tc_creator;

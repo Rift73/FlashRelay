@@ -229,7 +229,7 @@ __global__ __launch_bounds__(256, 4) void iet_v2_pool_desc_kernel(
 }
 
 template <int MODE, bool PACK_QK, bool V_PERM>
-#if __CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 750
 __global__ __launch_bounds__(512, 1)
 #else
 __global__ __launch_bounds__(512, (V_PERM && MODE != 0) ? 2 : 1)
@@ -497,10 +497,18 @@ void iet_far_v2_kernel(
             #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
                 unsigned k0, k1, k2, k3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1200)
+                int const kr = nj2 * 16 + (lane & 7) + ((lane & 16) >> 1);
+                ldmatrix_x4(k0, k1, k2, k3,
+                            &kv[cur_st][0][kr][8 * swz32_v2(kr, kh * 2 + ((lane >> 3) & 1))]);
+                mma_m16n8k16_f16(d0a, d1a, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k0, k1, d0a, d1a);
+                mma_m16n8k16_f16(d0b, d1b, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k2, k3, d0b, d1b);
+#else
                 ldmatrix_x4(k0, k1, k2, k3,
                             &kv[cur_st][0][nj2 * 16 + (lane & 15)][8 * swz32_v2(nj2 * 16 + (lane & 15), kh * 2 + (lane >> 4))]);
                 mma_m16n8k16_f16(d0a, d1a, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k0, k2, d0a, d1a);
                 mma_m16n8k16_f16(d0b, d1b, q_reg[kh][0], q_reg[kh][1], q_reg[kh][2], q_reg[kh][3], k1, k3, d0b, d1b);
+#endif
             }
             sh0[nj2 * 2 + 0] = d0a; sh1[nj2 * 2 + 0] = d1a;
             sh0[nj2 * 2 + 1] = d0b; sh1[nj2 * 2 + 1] = d1b;
@@ -705,18 +713,19 @@ class C24IETv2BifocalPlugin final : public IPluginV3,
                                     public IPluginV3OneCore,
                                     public IPluginV3OneBuild,
                                     public IPluginV3OneRuntime {
-    int near_shift_, mode_, emit_ids_, pack_qk_{0}, v_perm_{0};
-    PluginField f_[3];
-    PluginFieldCollection fc_{3, f_};
+    int near_shift_, mode_, emit_ids_, pack_qk_{0}, v_perm_{0}, hwc8_{0};
+    PluginField f_[4];
+    PluginFieldCollection fc_{4, f_};
     cudaStream_t aux_stream_{nullptr};
     cudaEvent_t ev_start_{nullptr}, ev_done_{nullptr};
 
 public:
-    C24IETv2BifocalPlugin(int near_shift, int mode, int emit_ids, int pqk = 0, int vp = 0)
-        : near_shift_(near_shift), mode_(mode), emit_ids_(emit_ids), pack_qk_(pqk), v_perm_(vp) {
+    C24IETv2BifocalPlugin(int near_shift, int mode, int emit_ids, int pqk = 0, int vp = 0, int hwc8 = 0)
+        : near_shift_(near_shift), mode_(mode), emit_ids_(emit_ids), pack_qk_(pqk), v_perm_(vp), hwc8_(hwc8) {
         f_[0] = {"near_shift", &near_shift_, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       &mode_,       PluginFieldType::kINT32, 1};
         f_[2] = {"emit_ids",   &emit_ids_,   PluginFieldType::kINT32, 1};
+        f_[3] = {"hwc8",       &hwc8_,       PluginFieldType::kINT32, 1};
     }
     ~C24IETv2BifocalPlugin() noexcept override {
         if (aux_stream_) cudaStreamDestroy(aux_stream_);
@@ -730,7 +739,7 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) C24IETv2BifocalPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_);
+        return new (std::nothrow) C24IETv2BifocalPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_, hwc8_);
     }
     char const* getPluginName() const noexcept override {
         if (pack_qk_ && v_perm_) return "C31IETv2K2V_TRT";
@@ -760,14 +769,11 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t,
                             DimsExprs* out, int32_t, IExprBuilder& eb) noexcept override {
-        out[0].nbDims = 4;
-        out[0].d[0] = in[0].d[0];
-        out[0].d[1] = in[0].d[1];
-        out[0].d[2] = in[0].d[2];
-        out[0].d[3] = eb.constant(128);
+        out[0] = in[0];
+        out[0].d[hwc8_ ? 1 : 3] = eb.constant(128);
         if (mode_ == 0 || (mode_ == 1 && emit_ids_)) {
-            auto const* th_e = eb.operation(DimensionOperation::kCEIL_DIV, *in[0].d[1], *eb.constant(16));
-            auto const* tw_e = eb.operation(DimensionOperation::kCEIL_DIV, *in[0].d[2], *eb.constant(16));
+            auto const* th_e = eb.operation(DimensionOperation::kCEIL_DIV, *in[0].d[hwc8_ ? 2 : 1], *eb.constant(16));
+            auto const* tw_e = eb.operation(DimensionOperation::kCEIL_DIV, *in[0].d[hwc8_ ? 3 : 2], *eb.constant(16));
             auto const* nt_e = eb.operation(DimensionOperation::kPROD, *th_e, *tw_e);
             out[1].nbDims = 3;
             out[1].d[0] = eb.constant(2);
@@ -783,7 +789,8 @@ public:
         return 0;
     }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t) noexcept override {
-        if (io[pos].desc.format != TensorFormat::kLINEAR) return false;
+        auto const req = (hwc8_ && (pos == 0 || pos == nbIn)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        if (io[pos].desc.format != req) return false;
         if (pos < nbIn) {
             if (pos <= 3) return io[pos].desc.type == DataType::kHALF;
             if (pos == 4 || pos == 5) return io[pos].desc.type == DataType::kFLOAT;
@@ -800,18 +807,26 @@ public:
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t nbIn, DynamicPluginTensorDesc const*, int32_t nbOut) noexcept override {
         int const req_in = (mode_ == 0) ? 6 : (mode_ == 1 ? 8 : 7);
         if (!in || nbIn != req_in || nbOut != getNbOutputs()) return 1;
-        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[3] != 448) return 1;
+        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[hwc8_ ? 1 : 3] != 448) return 1;
         return 0;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override {
         if (mode_ == 2) return 0;
-        int64_t maxH = in[0].max.d[1] > 0 ? in[0].max.d[1] : in[0].desc.dims.d[1];
-        int64_t maxW = in[0].max.d[2] > 0 ? in[0].max.d[2] : in[0].desc.dims.d[2];
+        int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+        int64_t maxH = in[0].max.d[hd] > 0 ? in[0].max.d[hd] : in[0].desc.dims.d[hd];
+        int64_t maxW = in[0].max.d[wd] > 0 ? in[0].max.d[wd] : in[0].desc.dims.d[wd];
         if (maxH <= 0 || maxW <= 0) return 0;
         size_t const max_nt = static_cast<size_t>((maxH + 15) / 16) * static_cast<size_t>((maxW + 15) / 16);
         return align256(2 * 2 * max_nt * 24 * sizeof(float));
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
+        static int iet_carve_done = 0;
+        if (!iet_carve_done) {
+            cudaFuncSetAttribute(iet_far_v2_kernel<0, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(iet_far_v2_kernel<1, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(iet_far_v2_kernel<2, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            iet_carve_done = 1;
+        }
         if (!aux_stream_) {
             cudaStream_t st = nullptr;
             cudaEvent_t es = nullptr, ed = nullptr;
@@ -834,7 +849,7 @@ public:
 
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
                     void* const* out, void* workspace, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(inDesc[0].dims.d[1]), W = static_cast<int>(inDesc[0].dims.d[2]);
+        int const H = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 3 : 2]);
         int const th = (H + 15) / 16, tw = (W + 15) / 16;
         int const M = H * W;
         int const eff_pack_qk = (pack_qk_ && ((M & 7) == 0)) ? 1 : 0;
@@ -892,14 +907,15 @@ public:
 
 template <int PQK, int VP>
 class C31IETv2S15Creator final : public IPluginCreatorV3One {
-    PluginField f_[3];
-    PluginFieldCollection fc_{3, f_};
+    PluginField f_[4];
+    PluginFieldCollection fc_{4, f_};
 
 public:
     C31IETv2S15Creator() {
         f_[0] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"emit_ids",   nullptr, PluginFieldType::kINT32, 1};
+        f_[3] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
         if constexpr (PQK && VP) return "C31IETv2K2V_TRT";
@@ -910,16 +926,17 @@ public:
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int ns = 0, md = 0, em = 1;
+        int ns = 0, md = 0, em = 1, hwc8 = 0;
         if (fc) {
             for (int32_t i = 0; i < fc->nbFields; ++i) {
                 int v = *static_cast<int const*>(fc->fields[i].data);
                 if (!std::strcmp(fc->fields[i].name, "near_shift")) ns = v;
                 else if (!std::strcmp(fc->fields[i].name, "mode")) md = v;
                 else if (!std::strcmp(fc->fields[i].name, "emit_ids")) em = v;
+                else if (!std::strcmp(fc->fields[i].name, "hwc8")) hwc8 = v;
             }
         }
-        return new (std::nothrow) C24IETv2BifocalPlugin(ns, md, em, PQK, VP);
+        return new (std::nothrow) C24IETv2BifocalPlugin(ns, md, em, PQK, VP, hwc8);
     }
 };
 

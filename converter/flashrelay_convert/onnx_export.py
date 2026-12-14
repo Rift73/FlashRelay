@@ -22,6 +22,7 @@ from typing import Any
 
 import numpy as np
 import onnx
+from onnx import helper as oh
 from onnx import numpy_helper as nh
 import torch
 from torch import Tensor, nn
@@ -1033,6 +1034,285 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
     }
 
 
+_HWC8_PLUGIN_OPS = frozenset(
+    {
+        "C15Stem80_TRT",
+        "C31NormGemmK2_TRT",
+        "C10NormGemmP32_TRT",
+        "C31BifocalK2V_TRT",
+        "C31IETv2K2V_TRT",
+        "C31SuperFFNAdd_TRT",
+        "C31SuperFFNSub_TRT",
+        "C10SpatialFFNFc2AddP32_TRT",
+        "C10SpatialFFNFc2SubP32_TRT",
+        "C10CrossNorm_TRT",
+        "CelV2ProjAdd_TRT",
+        "C22AgentATD_TRT",
+        "PhaseRelayChartIn_TRT",
+        "RelayDualCatDiffGemm_TRT",
+        "RelayRefineTailIn_TRT",
+        "RelayRefineTailOutSource_TRT",
+        "RelayRefinePackPhaseIn_TRT",
+        "RelayDualPhaseGateCat_TRT",
+        "C16BicubicCastOutput_TRT",
+    }
+)
+
+
+def _set_int_attr(node: onnx.NodeProto, name: str, value: int) -> None:
+    for a in node.attribute:
+        if a.name == name:
+            a.i = int(value)
+            return
+    node.attribute.append(oh.make_attribute(name, int(value)))
+
+
+def _fuse_superffn_graph(model: onnx.ModelProto) -> dict[str, int]:
+    """Fuse C10ProjFuseP32_TRT + C10SpatialFFNFc2{Add,Sub}P32_TRT into C31SuperFFN{Add,Sub}_TRT."""
+    g = model.graph
+    nodes = list(g.node)
+    consumers: dict[str, list[int]] = {}
+    for idx, n in enumerate(nodes):
+        for inp in n.input:
+            consumers.setdefault(inp, []).append(idx)
+
+    skip: set[int] = set()
+    fused_add = fused_sub = 0
+    for idx, n in enumerate(nodes):
+        if idx in skip:
+            continue
+        if n.op_type == "C10ProjFuseP32_TRT" and len(n.output) == 2:
+            if _s15_get_int_attr(n, "n_out", 256) == 256 and _s15_get_int_attr(n, "do_gelu", 1) == 1:
+                h_out, z_out = n.output[0], n.output[1]
+                c_h = consumers.get(h_out, [])
+                c_z = consumers.get(z_out, [])
+                if len(c_h) == 1 and len(c_z) == 1 and c_h[0] == c_z[0]:
+                    ff_idx = c_h[0]
+                    fn = nodes[ff_idx]
+                    if (
+                        fn.op_type in ("C10SpatialFFNFc2AddP32_TRT", "C10SpatialFFNFc2SubP32_TRT")
+                        and fn.input[0] == h_out
+                        and fn.input[7] == z_out
+                    ):
+                        is_sub = fn.op_type == "C10SpatialFFNFc2SubP32_TRT"
+                        inps = list(n.input[:8]) + list(fn.input[1:7]) + ([fn.input[8]] if is_sub else [])
+                        op = "C31SuperFFNSub_TRT" if is_sub else "C31SuperFFNAdd_TRT"
+                        nodes[ff_idx] = oh.make_node(op, inps, list(fn.output), name=f"{n.name}__superffn")
+                        skip.add(idx)
+                        if is_sub:
+                            fused_sub += 1
+                        else:
+                            fused_add += 1
+
+    new_nodes = [n for idx, n in enumerate(nodes) if idx not in skip]
+    del g.node[:]
+    g.node.extend(new_nodes)
+    return {"superffn_add": fused_add, "superffn_sub": fused_sub}
+
+
+def _rewrite_hwc8_graph(model: onnx.ModelProto) -> dict[str, int]:
+    """Eliminate 4D layout Transposes by running plugins in logical [N,C,H,W] TensorFormat::kHWC8."""
+    g = model.graph
+    init_map = {t.name: t for t in g.initializer}
+    const_map: dict[str, onnx.TensorProto] = {}
+    for n in g.node:
+        if n.op_type == "Constant" and len(n.output) == 1:
+            for a in n.attribute:
+                if a.name == "value":
+                    const_map[n.output[0]] = a.t
+
+    def get_np(name: str) -> np.ndarray:
+        if name in init_map:
+            return nh.to_array(init_map[name])
+        if name in const_map:
+            return nh.to_array(const_map[name])
+        raise KeyError(f"Weight tensor not found during HWC8 rewrite: {name}")
+
+    remap: dict[str, str] = {}
+
+    def resolve(x: str) -> str:
+        while x in remap:
+            x = remap[x]
+        return x
+
+    nodes_after_tr: list[onnx.NodeProto] = []
+    tr_removed = 0
+    for n in g.node:
+        if n.op_type == "Transpose":
+            perm = None
+            for a in n.attribute:
+                if a.name == "perm":
+                    perm = list(a.ints)
+            if perm in ([0, 2, 3, 1], [0, 3, 1, 2]):
+                remap[n.output[0]] = resolve(n.input[0])
+                tr_removed += 1
+                continue
+        for i, inp in enumerate(n.input):
+            n.input[i] = resolve(inp)
+        nodes_after_tr.append(n)
+
+    for out in g.output:
+        if out.name in remap:
+            out.name = resolve(out.name)
+
+    cons_map: dict[str, list[onnx.NodeProto]] = {}
+    for n in nodes_after_tr:
+        for inp in n.input:
+            cons_map.setdefault(inp, []).append(n)
+
+    skip_ids: set[int] = set()
+    final_nodes: list[onnx.NodeProto] = []
+    mm_to_conv = 0
+    for n in nodes_after_tr:
+        if id(n) in skip_ids:
+            continue
+        if n.op_type == "MatMul":
+            x_name, w_name = n.input[0], n.input[1]
+            w_arr = get_np(w_name)
+            if w_arr.ndim != 2:
+                raise RuntimeError(f"Expected 2D MatMul weight for {n.name}, got {w_arr.shape}")
+            w_conv = np.ascontiguousarray(w_arr.T[:, :, None, None])
+            w_conv_name = f"{n.name}_conv1x1_w"
+            g.initializer.append(nh.from_array(w_conv, name=w_conv_name))
+            out_name = n.output[0]
+            conv_inputs = [x_name, w_conv_name]
+
+            cs = cons_map.get(out_name, [])
+            if len(cs) == 1 and cs[0].op_type == "Add":
+                add_n = cs[0]
+                other = add_n.input[0] if add_n.input[1] == out_name else add_n.input[1]
+                if other in init_map or other in const_map:
+                    b_arr = get_np(other)
+                    if b_arr.ndim == 1 and b_arr.shape[0] == w_conv.shape[0]:
+                        b_conv_name = f"{n.name}_conv1x1_b"
+                        g.initializer.append(nh.from_array(np.ascontiguousarray(b_arr), name=b_conv_name))
+                        conv_inputs.append(b_conv_name)
+                        out_name = add_n.output[0]
+                        skip_ids.add(id(add_n))
+
+            final_nodes.append(
+                oh.make_node(
+                    "Conv",
+                    inputs=conv_inputs,
+                    outputs=[out_name],
+                    name=f"{n.name}_as_conv1x1",
+                    kernel_shape=[1, 1],
+                    pads=[0, 0, 0, 0],
+                    strides=[1, 1],
+                    dilations=[1, 1],
+                    group=1,
+                )
+            )
+            mm_to_conv += 1
+            continue
+
+        if n.op_type in _HWC8_PLUGIN_OPS:
+            _set_int_attr(n, "hwc8", 1)
+        final_nodes.append(n)
+
+    used = {o.name for o in g.output}
+    for n in final_nodes:
+        used.update(n.input)
+    pruned_nodes = [n for n in final_nodes if not (n.op_type == "Constant" and n.output[0] not in used)]
+    kept_inits = [t for t in g.initializer if t.name in used]
+
+    del g.node[:]
+    g.node.extend(pruned_nodes)
+    del g.value_info[:]
+    del g.initializer[:]
+    g.initializer.extend(kept_inits)
+    return {"transposes_removed": tr_removed, "matmuls_to_conv1x1": mm_to_conv}
+
+
+def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
+    """Fuse C31NormGemmK2_TRT + C31BifocalK2V_TRT + C31SuperFFN{Add,Sub}_TRT into C31SuperBlock{Add,Sub}_TRT."""
+    g = model.graph
+    nodes = list(g.node)
+    consumers: dict[str, list[int]] = {}
+    for idx, n in enumerate(nodes):
+        for inp in n.input:
+            consumers.setdefault(inp, []).append(idx)
+
+    skip: set[int] = set()
+    sb_add = sb_sub = 0
+    for idx, n in enumerate(nodes):
+        if idx in skip or n.op_type != "C31NormGemmK2_TRT":
+            continue
+        qkvg = n.output[0]
+        c_q = consumers.get(qkvg, [])
+        if len(c_q) != 1:
+            continue
+        bi_idx = c_q[0]
+        bi = nodes[bi_idx]
+        if bi.op_type != "C31BifocalK2V_TRT" or bi.input[0] != qkvg:
+            continue
+        o_out = bi.output[0]
+        c_o = consumers.get(o_out, [])
+        if len(c_o) != 1:
+            continue
+        ff_idx = c_o[0]
+        ff = nodes[ff_idx]
+        if (
+            ff.op_type not in ("C31SuperFFNAdd_TRT", "C31SuperFFNSub_TRT")
+            or ff.input[0] != o_out
+            or ff.input[3] != n.input[0]
+        ):
+            continue
+
+        is_sub = ff.op_type == "C31SuperFFNSub_TRT"
+        n_near = _s15_get_int_attr(bi, "n_near", 4 if len(bi.input) == 3 else 2)
+        near_shift = _s15_get_int_attr(bi, "near_shift", 0)
+        far_shift = _s15_get_int_attr(bi, "far_shift", 0)
+        half_qk = _s15_get_int_attr(bi, "half_qk", 1)
+        hwc8 = _s15_get_int_attr(bi, "hwc8", 1)
+
+        inps = list(n.input[:5]) + list(bi.input[1:])
+        inps += [ff.input[1], ff.input[2]] + list(ff.input[4:14])
+        if is_sub:
+            inps.append(ff.input[14])
+
+        op = "C31SuperBlockSub_TRT" if is_sub else "C31SuperBlockAdd_TRT"
+        nodes[ff_idx] = oh.make_node(
+            op,
+            inps,
+            list(ff.output),
+            name=f"{n.name}__superblock",
+            n_near=n_near,
+            near_shift=near_shift,
+            far_shift=far_shift,
+            half_qk=half_qk,
+            pack_qk=1,
+            v_perm=1,
+            hwc8=hwc8,
+            rev=0,
+        )
+        skip.add(idx)
+        skip.add(bi_idx)
+        if is_sub:
+            sb_sub += 1
+        else:
+            sb_add += 1
+
+    new_nodes = [n for idx, n in enumerate(nodes) if idx not in skip]
+
+    # Tag alternating ping-pong band traversal (`rev=0/1`) along sequential SuperBlock chains
+    out_rev: dict[str, int] = {}
+    rev_count = 0
+    for n in new_nodes:
+        if n.op_type in ("C31SuperBlockAdd_TRT", "C31SuperBlockSub_TRT"):
+            prev_rev = out_rev.get(n.input[0])
+            rv = (1 - prev_rev) if prev_rev is not None else 0
+            _set_int_attr(n, "rev", rv)
+            out_rev[n.output[0]] = rv
+            if rv:
+                rev_count += 1
+
+    del g.node[:]
+    g.node.extend(new_nodes)
+    del g.value_info[:]
+    return {"superblock_add": sb_add, "superblock_sub": sb_sub, "pingpong_rev": rev_count}
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1118,6 +1398,12 @@ def export_onnx(
 
     _rewrite_stem80_tailcast(proto)
     pack_stats = _pack_s15_graph(proto, use_k2=True, use_k1v=True)
+    superffn_stats = _fuse_superffn_graph(proto)
+    hwc8_stats = _rewrite_hwc8_graph(proto)
+    superblock_stats = _fuse_superblock_graph(proto)
+    pack_stats.update(superffn_stats)
+    pack_stats.update(hwc8_stats)
+    pack_stats.update(superblock_stats)
 
     spec: dict[str, Any] = {
         "model": "flashrelay",

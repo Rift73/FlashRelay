@@ -418,17 +418,20 @@ class C22AgentATDPlugin final : public IPluginV3,
                                 public IPluginV3OneCore,
                                 public IPluginV3OneBuild,
                                 public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0};
+    PluginField f_[1];
+    PluginFieldCollection fc_{1, f_};
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 
 public:
-    C22AgentATDPlugin() = default;
+    explicit C22AgentATDPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C22AgentATDPlugin(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C22AgentATDPlugin(hwc8_); }
     char const* getPluginName() const noexcept override { return "C22AgentATD_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -445,20 +448,22 @@ public:
         return 0;
     }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t) noexcept override {
-        if (io[pos].desc.format != TensorFormat::kLINEAR) return false;
+        auto const req = (hwc8_ && (pos == 0 || pos == nbIn)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        if (io[pos].desc.format != req) return false;
         if (pos == 0 || pos == 1 || pos == nbIn) return io[pos].desc.type == DataType::kHALF;
         if (pos >= 2 && pos < nbIn) return io[pos].desc.type == DataType::kFLOAT;
         return false;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t nbIn, DynamicPluginTensorDesc const*, int32_t nbOut) noexcept override {
         if (!in || nbIn != 6 || nbOut != 1) return 1;
-        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[3] != 128) return 1;
+        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[hwc8_ ? 1 : 3] != 128) return 1;
         if (in[1].desc.dims.nbDims != 2 || in[1].desc.dims.d[0] != 64 || in[1].desc.dims.d[1] != 128) return 1;
         return 0;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override {
-        int64_t maxH = in[0].max.d[1] > 0 ? in[0].max.d[1] : in[0].desc.dims.d[1];
-        int64_t maxW = in[0].max.d[2] > 0 ? in[0].max.d[2] : in[0].desc.dims.d[2];
+        int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+        int64_t maxH = in[0].max.d[hd] > 0 ? in[0].max.d[hd] : in[0].desc.dims.d[hd];
+        int64_t maxW = in[0].max.d[wd] > 0 ? in[0].max.d[wd] : in[0].desc.dims.d[wd];
         if (maxH <= 0 || maxW <= 0) return 0;
         size_t const max_nt = static_cast<size_t>((maxH + 31) / 32) * static_cast<size_t>((maxW + 31) / 32);
         return align256(max_nt * 64 * 128 * sizeof(float))
@@ -471,7 +476,7 @@ public:
 
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
                     void* const* out, void* workspace, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(inDesc[0].dims.d[1]), W = static_cast<int>(inDesc[0].dims.d[2]);
+        int const H = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 3 : 2]);
         int const th = (H + 31) / 32, tw = (W + 31) / 32, nt = th * tw;
         auto const* x_in   = static_cast<__half const*>(in[0]);
         auto const* dk_hat = static_cast<__half const*>(in[1]);
@@ -496,15 +501,20 @@ public:
 };
 
 class C22AgentATDCreator final : public IPluginCreatorV3One {
-    PluginFieldCollection fc_{0, nullptr};
+    PluginField f_[1];
+    PluginFieldCollection fc_{1, f_};
 
 public:
+    C22AgentATDCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
     char const* getPluginName() const noexcept override { return "C22AgentATD_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    IPluginV3* createPlugin(char const*, PluginFieldCollection const*, TensorRTPhase) noexcept override {
-        return new (std::nothrow) C22AgentATDPlugin();
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t h = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+            if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
+        return new (std::nothrow) C22AgentATDPlugin(h);
     }
 };
 static C22AgentATDCreator g_atd_creator;

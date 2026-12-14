@@ -101,35 +101,39 @@ void phase_gate_cat80_16x16_kernel(
 }
 
 class PhaseGateCat16Plugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0}; PluginField f_[1]; PluginFieldCollection fc_{1, f_};
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 public:
+    explicit PhaseGateCat16Plugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) PhaseGateCat16Plugin(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) PhaseGateCat16Plugin(hwc8_); }
     char const* getPluginName() const noexcept override { return "RelayDualPhaseGateCat_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
     int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override {
-        if (io[pos].desc.format != TensorFormat::kLINEAR) return false;
-        if (pos == 0 || pos == 1 || pos == 6) return io[pos].desc.type == DataType::kHALF;
+        bool const is_act = (pos == 0 || pos == 1 || pos == 6);
+        auto const req = (hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        if (io[pos].desc.format != req) return false;
+        if (is_act) return io[pos].desc.type == DataType::kHALF;
         return io[pos].desc.type == DataType::kFLOAT;
     }
     int32_t getOutputDataTypes(DataType* dt, int32_t, DataType const*, int32_t) const noexcept override { dt[0] = DataType::kHALF; return 0; }
     int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t, IExprBuilder& eb) noexcept override {
-        out[0] = in[0]; out[0].d[3] = eb.constant(80); return 0;
+        out[0] = in[0]; out[0].d[hwc8_ ? 1 : 3] = eb.constant(80); return 0;
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
                     void* const* out, void*, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(inDesc[0].dims.d[1]);
-        int const W = static_cast<int>(inDesc[0].dims.d[2]);
+        int const H = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 2 : 1]);
+        int const W = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 3 : 2]);
         dim3 grid((W + 15) / 16, (H + 15) / 16, 1);
         phase_gate_cat80_16x16_kernel<<<grid, 512, 0, stream>>>(
             static_cast<__half const*>(in[0]), static_cast<__half const*>(in[1]),
@@ -142,9 +146,15 @@ public:
 };
 
 class Creator final : public IPluginCreatorV3One {
-    PluginFieldCollection fc_{0, nullptr};
+    PluginField f_[1]; PluginFieldCollection fc_{1, f_};
 public:
-    IPluginV3* createPlugin(char const*, PluginFieldCollection const*, TensorRTPhase) noexcept override { return new (std::nothrow) PhaseGateCat16Plugin(); }
+    Creator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t h = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+            if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
+        return new (std::nothrow) PhaseGateCat16Plugin(h);
+    }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     char const* getPluginName() const noexcept override { return "RelayDualPhaseGateCat_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }

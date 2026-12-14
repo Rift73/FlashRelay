@@ -177,11 +177,19 @@ __device__ __forceinline__ void matmul_smY_shfl(
             #pragma unroll
             for (int nj2 = 0; nj2 < 2; ++nj2) {
                 unsigned b0, b1, b2, b3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1200)
+                int const br = wn * 32 + nj2 * 16 + ((lane & 7) | ((lane >> 1) & 8));
+                int const bc8 = kh * 2 + ((lane >> 3) & 1);
+                ldmatrix_x4(b0, b1, b2, b3, &smB[0][br][swz64(br, bc8) * 8]);
+                mma_m16n8k16_f16(acc0[nj2*2+0], acc1[nj2*2+0], a0, a1, a2, a3, b0, b1, acc0[nj2*2+0], acc1[nj2*2+0]);
+                mma_m16n8k16_f16(acc0[nj2*2+1], acc1[nj2*2+1], a0, a1, a2, a3, b2, b3, acc0[nj2*2+1], acc1[nj2*2+1]);
+#else
                 int const br = wn * 32 + nj2 * 16 + (lane & 15);
                 int const bc8 = kh * 2 + (lane >> 4);
                 ldmatrix_x4(b0, b1, b2, b3, &smB[0][br][swz64(br, bc8) * 8]);
                 mma_m16n8k16_f16(acc0[nj2*2+0], acc1[nj2*2+0], a0, a1, a2, a3, b0, b2, acc0[nj2*2+0], acc1[nj2*2+0]);
                 mma_m16n8k16_f16(acc0[nj2*2+1], acc1[nj2*2+1], a0, a1, a2, a3, b1, b3, acc0[nj2*2+1], acc1[nj2*2+1]);
+#endif
             }
         }
         cp_async_wait<0>();
@@ -197,11 +205,19 @@ __device__ __forceinline__ void matmul_smY_shfl(
             #pragma unroll
             for (int nj2 = 0; nj2 < 2; ++nj2) {
                 unsigned b0, b1, b2, b3;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1200)
+                int const br = wn * 32 + nj2 * 16 + ((lane & 7) | ((lane >> 1) & 8));
+                int const bc8 = kh * 2 + ((lane >> 3) & 1);
+                ldmatrix_x4(b0, b1, b2, b3, &smB[1][br][swz64(br, bc8) * 8]);
+                mma_m16n8k16_f16(acc0[nj2*2+0], acc1[nj2*2+0], a0, a1, a2, a3, b0, b1, acc0[nj2*2+0], acc1[nj2*2+0]);
+                mma_m16n8k16_f16(acc0[nj2*2+1], acc1[nj2*2+1], a0, a1, a2, a3, b2, b3, acc0[nj2*2+1], acc1[nj2*2+1]);
+#else
                 int const br = wn * 32 + nj2 * 16 + (lane & 15);
                 int const bc8 = kh * 2 + (lane >> 4);
                 ldmatrix_x4(b0, b1, b2, b3, &smB[1][br][swz64(br, bc8) * 8]);
                 mma_m16n8k16_f16(acc0[nj2*2+0], acc1[nj2*2+0], a0, a1, a2, a3, b0, b2, acc0[nj2*2+0], acc1[nj2*2+0]);
                 mma_m16n8k16_f16(acc0[nj2*2+1], acc1[nj2*2+1], a0, a1, a2, a3, b1, b3, acc0[nj2*2+1], acc1[nj2*2+1]);
+#endif
             }
         }
 
@@ -407,11 +423,29 @@ void c10_proj_fuse_kernel(
             #pragma unroll
             for (int nj2 = 0; nj2 < 2; ++nj2) {
                 unsigned b0, b1, b2, b3;
-                int const br = wn * 32 + nj2 * 16 + (lane & 15);
-                int const bc8 = kh * 2 + (lane >> 4);
-                ldmatrix_x4(b0, b1, b2, b3, &smB[st][br][swz64(br, bc8) * 8]);
-                mma_m16n8k16_f16(acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0], a0, a1, a2, a3, b0, b2, acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0]);
-                mma_m16n8k16_f16(acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1], a0, a1, a2, a3, b1, b3, acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && (__CUDA_ARCH__ < 1200)
+                if constexpr (N_OUT == 256) {
+                    int const br = wn * 32 + nj2 * 16 + ((lane & 7) | ((lane >> 1) & 8));
+                    int const bc8 = kh * 2 + ((lane >> 3) & 1);
+                    ldmatrix_x4(b0, b1, b2, b3, &smB[st][br][swz64(br, bc8) * 8]);
+                    mma_m16n8k16_f16(acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0], a0, a1, a2, a3, b0, b1, acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0]);
+                    mma_m16n8k16_f16(acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1], a0, a1, a2, a3, b2, b3, acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1]);
+                } else {
+                    int const br = wn * 32 + nj2 * 16 + (lane & 15);
+                    int const bc8 = kh * 2 + (lane >> 4);
+                    ldmatrix_x4(b0, b1, b2, b3, &smB[st][br][swz64(br, bc8) * 8]);
+                    mma_m16n8k16_f16(acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0], a0, a1, a2, a3, b0, b2, acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0]);
+                    mma_m16n8k16_f16(acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1], a0, a1, a2, a3, b1, b3, acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1]);
+                }
+#else
+                {
+                    int const br = wn * 32 + nj2 * 16 + (lane & 15);
+                    int const bc8 = kh * 2 + (lane >> 4);
+                    ldmatrix_x4(b0, b1, b2, b3, &smB[st][br][swz64(br, bc8) * 8]);
+                    mma_m16n8k16_f16(acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0], a0, a1, a2, a3, b0, b2, acc0[ni_off+nj2*2+0], acc1[ni_off+nj2*2+0]);
+                    mma_m16n8k16_f16(acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1], a0, a1, a2, a3, b1, b3, acc0[ni_off+nj2*2+1], acc1[ni_off+nj2*2+1]);
+                }
+#endif
             }
         }
     };
@@ -593,21 +627,22 @@ void c10_proj_fuse_kernel(
 }
 
 class C10NormGemmPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    int32_t n_out_{448}, do_gelu_{0};
-    PluginField f_[2]; PluginFieldCollection fc_{2, f_};
+    int32_t n_out_{448}, do_gelu_{0}, hwc8_{0};
+    PluginField f_[3]; PluginFieldCollection fc_{3, f_};
     void init_f() noexcept {
         f_[0] = {"n_out", &n_out_, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", &do_gelu_, PluginFieldType::kINT32, 1};
+        f_[2] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
     }
 public:
-    C10NormGemmPlugin(int32_t n, int32_t g) : n_out_(n), do_gelu_(g) { init_f(); }
+    C10NormGemmPlugin(int32_t n, int32_t g, int32_t h = 0) : n_out_(n), do_gelu_(g), hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10NormGemmPlugin(n_out_, do_gelu_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C10NormGemmPlugin(n_out_, do_gelu_, hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "C10NormGemmP32_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -618,14 +653,15 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& eb) noexcept override {
         if (!in || !out || ni != 5 || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
-        out[0] = in[0]; out[0].d[3] = eb.constant(n_out_); return 0;
+        out[0] = in[0]; out[0].d[hwc8_ ? 1 : 3] = eb.constant(n_out_); return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 5 || no != 1 || p < 0 || p > 5 || io[p].desc.format != TensorFormat::kLINEAR) return false;
-        return io[p].desc.type == DataType::kHALF;
+        if (!io || ni != 5 || no != 1 || p < 0 || p > 5) return false;
+        auto const req = (hwc8_ && (p == 0 || p == 5)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 5 && no == 1 && in[0].desc.dims.d[3] == 128) ? 0 : 1;
+        return (ni == 5 && no == 1 && in[0].desc.dims.d[hwc8_ ? 1 : 3] == 128) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
@@ -642,7 +678,7 @@ public:
         return 0;
     }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in, void* const* out, void*, cudaStream_t stream) noexcept override {
-        int const M = static_cast<int>(inDesc[0].dims.d[0] * inDesc[0].dims.d[1] * inDesc[0].dims.d[2]);
+        int const M = static_cast<int>(inDesc[0].dims.d[0] * inDesc[0].dims.d[hwc8_ ? 2 : 1] * inDesc[0].dims.d[hwc8_ ? 3 : 2]);
         int const grid = (M + 127) / 128;
         auto* X  = static_cast<__half const*>(in[0]);
         auto* lw = static_cast<__half const*>(in[1]);
@@ -745,23 +781,25 @@ public:
 };
 
 class C10NormGemmCreator final : public IPluginCreatorV3One {
-    PluginField f_[2]; PluginFieldCollection fc_{2, f_};
+    PluginField f_[3]; PluginFieldCollection fc_{3, f_};
 public:
     C10NormGemmCreator() {
         f_[0] = {"n_out", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", nullptr, PluginFieldType::kINT32, 1};
+        f_[2] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override { return "C10NormGemmP32_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t n = 448, g = 0;
+        int32_t n = 448, g = 0, h = 0;
         if (fc) for (int i = 0; i < fc->nbFields; ++i) {
             if (!std::strcmp(fc->fields[i].name, "n_out")) n = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "do_gelu")) g = *static_cast<int32_t const*>(fc->fields[i].data);
+            else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C10NormGemmPlugin(n, g);
+        return new (std::nothrow) C10NormGemmPlugin(n, g, h);
     }
 };
 class C10ProjFuseCreator final : public IPluginCreatorV3One {
@@ -785,21 +823,22 @@ public:
     }
 };
 class C31NormGemmK2Plugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    int32_t n_out_{448}, do_gelu_{0};
-    PluginField f_[2]; PluginFieldCollection fc_{2, f_};
+    int32_t n_out_{448}, do_gelu_{0}, hwc8_{0};
+    PluginField f_[3]; PluginFieldCollection fc_{3, f_};
     void init_f() noexcept {
         f_[0] = {"n_out", &n_out_, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", &do_gelu_, PluginFieldType::kINT32, 1};
+        f_[2] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
     }
 public:
-    C31NormGemmK2Plugin(int32_t n, int32_t g) : n_out_(n), do_gelu_(g) { init_f(); }
+    C31NormGemmK2Plugin(int32_t n, int32_t g, int32_t h = 0) : n_out_(n), do_gelu_(g), hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C31NormGemmK2Plugin(n_out_, do_gelu_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C31NormGemmK2Plugin(n_out_, do_gelu_, hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "C31NormGemmK2_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -810,14 +849,15 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& eb) noexcept override {
         if (!in || !out || ni != 5 || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
-        out[0] = in[0]; out[0].d[3] = eb.constant(448); return 0;
+        out[0] = in[0]; out[0].d[hwc8_ ? 1 : 3] = eb.constant(448); return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 5 || no != 1 || p < 0 || p > 5 || io[p].desc.format != TensorFormat::kLINEAR) return false;
-        return io[p].desc.type == DataType::kHALF;
+        if (!io || ni != 5 || no != 1 || p < 0 || p > 5) return false;
+        auto const req = (hwc8_ && (p == 0 || p == 5)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        return io[p].desc.format == req && io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 5 && no == 1 && n_out_ == 448 && do_gelu_ == 0 && in[0].desc.dims.d[3] == 128) ? 0 : 1;
+        return (ni == 5 && no == 1 && n_out_ == 448 && do_gelu_ == 0 && in[0].desc.dims.d[hwc8_ ? 1 : 3] == 128) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
@@ -829,7 +869,7 @@ public:
         return 0;
     }
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in, void* const* out, void*, cudaStream_t stream) noexcept override {
-        int const M = static_cast<int>(inDesc[0].dims.d[0] * inDesc[0].dims.d[1] * inDesc[0].dims.d[2]);
+        int const M = static_cast<int>(inDesc[0].dims.d[0] * inDesc[0].dims.d[hwc8_ ? 2 : 1] * inDesc[0].dims.d[hwc8_ ? 3 : 2]);
         int const grid = (M + 127) / 128;
         auto* X  = static_cast<__half const*>(in[0]);
         auto* lw = static_cast<__half const*>(in[1]);
@@ -846,23 +886,25 @@ public:
 };
 
 class C31NormGemmK2Creator final : public IPluginCreatorV3One {
-    PluginField f_[2]; PluginFieldCollection fc_{2, f_};
+    PluginField f_[3]; PluginFieldCollection fc_{3, f_};
 public:
     C31NormGemmK2Creator() {
         f_[0] = {"n_out", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", nullptr, PluginFieldType::kINT32, 1};
+        f_[2] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override { return "C31NormGemmK2_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t n = 448, g = 0;
+        int32_t n = 448, g = 0, h = 0;
         if (fc) for (int i = 0; i < fc->nbFields; ++i) {
             if (!std::strcmp(fc->fields[i].name, "n_out")) n = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "do_gelu")) g = *static_cast<int32_t const*>(fc->fields[i].data);
+            else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C31NormGemmK2Plugin(n, g);
+        return new (std::nothrow) C31NormGemmK2Plugin(n, g, h);
     }
 };
 
@@ -870,6 +912,27 @@ static C10NormGemmCreator g_ng;
 static C10ProjFuseCreator g_pf;
 static C31NormGemmK2Creator g_ng_k2;
 } // namespace c10_fuse_gemm
+
+namespace c31_ng_host {
+int init_norm_gemm_k2_s15() noexcept {
+    if (cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+        return 1;
+    }
+    return 0;
+}
+int launch_norm_gemm_k2_s15(
+    __half const* X, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half* O, int M,
+    int pack_qk, cudaStream_t stream) noexcept {
+    int const grid = (M + 127) / 128;
+    if (pack_qk && (M & 127) == 0)    c10_fuse_gemm::c10_norm_gemm_kernel<448, false, true,  true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+    else if (pack_qk && (M & 7) == 0) c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+    else                              c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+    return cudaGetLastError() == cudaSuccess ? 0 : 1;
+}
+}  // namespace c31_ng_host
 
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_fusegemm(int32_t& nb) noexcept {
     static nvinfer1::IPluginCreatorInterface* const cs[] = { &c10_fuse_gemm::g_ng, &c10_fuse_gemm::g_pf, &c10_fuse_gemm::g_ng_k2 };

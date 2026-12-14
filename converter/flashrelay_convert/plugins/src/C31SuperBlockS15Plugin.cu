@@ -1,0 +1,717 @@
+#include "rd_plugin_common.h"
+// =========================================================================
+// L2-Resident Whole-Block Strip-Fused Transformer Plugin (SM75..SM120 Zero-Spill)
+//   - C31SuperBlockAdd_TRT / C31SuperBlockSub_TRT
+//   - Fuses C31NormGemmK2_TRT + C31BifocalK2V_TRT + C31SuperFFN{Add,Sub}_TRT
+//   - Exact horizontal band schedule along complete Far-window boundaries:
+//       * Exact mirror-bounding-interval producer span [p0, p1) for all 4 shift combos
+//       * Power-of-2 ring-buffered O_ring (1-cycle bitmask wrap, in-place L2 reuse)
+//       * In-place workspace reuse: QKVG_band -> (join) -> H_strip + SUM_strip
+//       * Ping-pong reverse band traversal (`rev=1`) for inter-block L2 reuse of Y->X
+//       * Automatic L2-adaptive single-band bypass on RTX 5090 (fits L2) & RTX 3080 (<16 MiB L2)
+//   - Exact 0.0e+00 bit-parity with unfused NormGemm + Bifocal + SuperFFN
+// =========================================================================
+#include <NvInfer.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <new>
+#include <vector>
+
+namespace c31_ng_host {
+int init_norm_gemm_k2_s15() noexcept;
+int launch_norm_gemm_k2_s15(
+    __half const* X, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half* O, int M,
+    int pack_qk, cudaStream_t stream) noexcept;
+}  // namespace c31_ng_host
+
+namespace c16_nc_host {
+void launch_near_band_s15(
+    int n_near, int shift, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
+    cudaStream_t stream);
+}  // namespace c16_nc_host
+
+namespace c16_fg_host {
+void launch_w32_band_s15(
+    int nf, int shifted, int half_qk, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    const int4* desc, int ntiles, __half* out,
+    int H, int W, int p0, int M_band, int o_ring_mask,
+    cudaStream_t stream);
+}  // namespace c16_fg_host
+
+namespace c10_bifocal {
+void launch_near4_band_s15(
+    int shift, int half_qk, int pack_qk, int v_perm,
+    const __half* qkvg, const __half* pq, const __half* pk,
+    __half* out, int H, int W,
+    int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
+    cudaStream_t stream);
+}  // namespace c10_bifocal
+
+namespace c31_super_ffn {
+int init_super_ffn_s15() noexcept;
+int launch_super_ffn_band_s15(
+    bool do_sub,
+    __half const* O_base, int o_ring_mask,
+    __half const* X_global, __half const* sub_global,
+    __half const* W1, __half const* B1,
+    __half const* ln1_w, __half const* ln1_b,
+    __half const* fc1_W, __half const* fc1_B,
+    float const* ln2_w, float const* ln2_b,
+    float const* dw_w, float const* dw_b,
+    __half const* fc2_W, __half const* fc2_B,
+    __half* Y_out, __half* ws_scratch,
+    int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
+    cudaStream_t stream) noexcept;
+}  // namespace c31_super_ffn
+
+namespace c31_super_block {
+using namespace nvinfer1;
+
+static inline size_t align256(size_t n) noexcept { return (n + 255u) & ~static_cast<size_t>(255u); }
+
+static inline int next_pow2(int v) noexcept {
+    int p = 16;
+    while (p < v && p < (1 << 20)) p <<= 1;
+    return p;
+}
+
+static inline int mirror_idx_pad_host(int v, int side, int pad_lo, int pad_hi) noexcept {
+    if (v < 0) return (side > pad_lo) ? -v : 0;
+    if (v >= side) return (side > pad_hi) ? (2 * (side - 1) - v) : (side - 1);
+    return v;
+}
+
+static inline int query_l2_bytes() noexcept {
+    int dev = 0, l2 = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 64 * 1024 * 1024;
+    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2 <= 0) return 64 * 1024 * 1024;
+    return l2;
+}
+
+struct BandSpec {
+    int r0{0}, r1{0};          // Physical Far/band output query row range [r0, r1)
+    int p0{0}, p1{0};          // NormGemm producer row range [p0, p1)
+    int wy0{0}, wy1{0};        // Near window-row range [wy0, wy1)
+    int far_off{0}, far_cnt{0};// Slice into d_desc_
+    int ffn_r0{0}, ffn_r1{0};  // SpatialFFN finalized output row range
+    int proj_r0{0}, proj_r1{0};// ProjFuse producer row range (with 1-row halo)
+};
+
+struct BlockPlan {
+    std::vector<BandSpec> bands; // Stored in execution order
+    std::vector<int4> far_descs;
+    int ring_H{0};         // 0 => full-frame O (no ring wrap), else power-of-2
+    int o_ring_mask{-1};   // -1 => full-frame O, else ring_H - 1
+    size_t ws_shared{0};
+    size_t ws_o{0};
+    size_t ws_total{0};
+};
+
+static void build_plan(
+    BlockPlan& plan, int H, int W, int n_near, int near_shift, int far_shift,
+    int l2_bytes, bool reverse_order) {
+    plan.bands.clear();
+    plan.far_descs.clear();
+    plan.ring_H = 0;
+    plan.o_ring_mask = -1;
+    plan.ws_shared = 0;
+    plan.ws_o = 0;
+    plan.ws_total = 0;
+    if (H <= 0 || W <= 0) return;
+
+    int const nf = 4 - n_near;
+    int const nsh = near_shift ? 4 : 0;
+    int const fsh = far_shift ? 16 : 0;
+    size_t const row_qkvg = static_cast<size_t>(W) * 448u * sizeof(__half);
+    size_t const full_qkvg = static_cast<size_t>(H) * row_qkvg;
+
+    bool single_band = false;
+    int target_h = 128;
+    // RTX 3080 / tiny L2 (<16 MiB): keep full-frame to avoid starving SMs
+    // RTX 5090 / huge L2 (full QKVG <= 85% L2): full-frame already fits L2
+    if (l2_bytes < 16 * 1024 * 1024 || H <= 64 ||
+        full_qkvg <= (static_cast<size_t>(l2_bytes) * 85u) / 100u) {
+        single_band = true;
+    } else {
+        // Target ~62% of L2 for QKVG_band (~41.6 MB on 64 MiB L2 -> 128 rows = optimal 2-band @ W=360)
+        size_t const budget = (static_cast<size_t>(l2_bytes) * 62u) / 100u;
+        int est = static_cast<int>(budget / row_qkvg);
+        if (nf > 0) {
+            target_h = std::max(64, (est / 32) * 32);
+        } else {
+            target_h = std::max(32, (est / 8) * 8);
+        }
+        if (target_h >= H) single_band = true;
+    }
+
+    std::vector<int> bounds;
+    bounds.push_back(0);
+    if (!single_band) {
+        if (nf > 0) {
+            std::vector<int> fcuts;
+            for (int oy = -fsh + 32; oy < H; oy += 32) {
+                if (oy > 0) fcuts.push_back(oy);
+            }
+            int cur = 0;
+            while (H - cur > target_h + 16) {
+                int best = -1;
+                int best_err = 1 << 30;
+                int const goal = cur + target_h;
+                for (int c : fcuts) {
+                    if (c <= cur + 31) continue;
+                    if (H - c < 32) continue;
+                    int err = std::abs(c - goal);
+                    if (err < best_err || (err == best_err && c > best)) {
+                        best_err = err;
+                        best = c;
+                    }
+                }
+                if (best <= cur) break;
+                bounds.push_back(best);
+                cur = best;
+            }
+        } else {
+            int cur = 0;
+            while (H - cur > target_h + 16) {
+                int nxt = cur + ((target_h / 8) * 8);
+                if (nxt <= cur || H - nxt < 16) break;
+                bounds.push_back(nxt);
+                cur = nxt;
+            }
+        }
+    }
+    bounds.push_back(H);
+
+    int const B = static_cast<int>(bounds.size()) - 1;
+    bool const rev = (B > 1) && reverse_order;
+
+    std::vector<BandSpec> pband(B);
+    for (int pb = 0; pb < B; ++pb) {
+        pband[pb].r0 = bounds[pb];
+        pband[pb].r1 = bounds[pb + 1];
+        pband[pb].wy0 = 1 << 30;
+        pband[pb].wy1 = 0;
+    }
+
+    int const nh_far = (H + fsh + 31) >> 5;
+    int const pb_far = nh_far * 32 - H - fsh;
+    std::vector<std::vector<int>> band_far_oys(B);
+    std::vector<std::vector<int4>> band_descs(B);
+    if (nf > 0) {
+        for (int oy = -fsh; oy < H; oy += 32) {
+            int const y_first = std::max(0, oy);
+            int const y_end = std::min(H, oy + 32);
+            if (y_end <= y_first) continue;
+            int owner = B - 1;
+            for (int pb = 0; pb < B; ++pb) {
+                if (y_first >= bounds[pb] && y_first < bounds[pb + 1]) { owner = pb; break; }
+            }
+            band_far_oys[owner].push_back(oy);
+            for (int ox = -fsh; ox < W; ox += 32) {
+                int const y0 = oy < 0 ? -oy : 0;
+                int const x0 = ox < 0 ? -ox : 0;
+                int const y1 = (H - oy < 32) ? (H - oy) : 32;
+                int const x1 = (W - ox < 32) ? (W - ox) : 32;
+                int const vh = y1 - y0, vw = x1 - x0;
+                int const valid = vh * vw;
+                if (valid <= 0) continue;
+                for (int first = 0; first < valid; first += 256) {
+                    int const cnt = (valid - first > 256) ? 256 : (valid - first);
+                    band_descs[owner].push_back(int4{oy, ox, (y0 << 16) | x0, (first << 16) | (vw << 8) | (cnt - 1)});
+                }
+            }
+        }
+    }
+
+    int const nh_near = (H + nsh + 7) >> 3;
+    int const pb_near = nh_near * 8 - H - nsh;
+    for (int wy = 0; wy < nh_near; ++wy) {
+        int const oy = wy * 8 - nsh;
+        int const y_first = std::max(0, oy);
+        int const y_last = std::min(H, oy + 8) - 1;
+        if (y_last < y_first) continue;
+        int const key_y = rev ? y_first : y_last;
+        int owner = B - 1;
+        for (int pb = 0; pb < B; ++pb) {
+            if (key_y >= bounds[pb] && key_y < bounds[pb + 1]) { owner = pb; break; }
+        }
+        pband[owner].wy0 = std::min(pband[owner].wy0, wy);
+        pband[owner].wy1 = std::max(pband[owner].wy1, wy + 1);
+    }
+    for (int pb = 0; pb < B; ++pb) {
+        if (pband[pb].wy0 > pband[pb].wy1) {
+            pband[pb].wy0 = 0;
+            pband[pb].wy1 = 0;
+        }
+    }
+
+    plan.bands.resize(B);
+    size_t max_qkvg = 0;
+    size_t max_ffn = 0;
+    int max_live_span = 0;
+
+    if (!rev) {
+        int prev_o_done = 0;
+        int prev_ffn_end = 0;
+        for (int bi = 0; bi < B; ++bi) {
+            int const pb = bi;
+            auto& bs = plan.bands[bi];
+            bs = pband[pb];
+            bs.far_off = static_cast<int>(plan.far_descs.size());
+            bs.far_cnt = static_cast<int>(band_descs[pb].size());
+            plan.far_descs.insert(plan.far_descs.end(), band_descs[pb].begin(), band_descs[pb].end());
+
+            int min_ry = H, max_ry = -1;
+            for (int oy : band_far_oys[pb]) {
+                for (int dy = 0; dy < 32; ++dy) {
+                    int const ry = mirror_idx_pad_host(oy + dy, H, fsh, pb_far);
+                    if (ry < min_ry) min_ry = ry;
+                    if (ry > max_ry) max_ry = ry;
+                }
+            }
+            for (int wy = bs.wy0; wy < bs.wy1; ++wy) {
+                int const oy = wy * 8 - nsh;
+                for (int dy = 0; dy < 8; ++dy) {
+                    int const ry = mirror_idx_pad_host(oy + dy, H, nsh, pb_near);
+                    if (ry < min_ry) min_ry = ry;
+                    if (ry > max_ry) max_ry = ry;
+                }
+            }
+            if (min_ry > max_ry) { min_ry = bs.r0; max_ry = bs.r1 - 1; }
+            bs.p0 = min_ry;
+            bs.p1 = max_ry + 1;
+            max_qkvg = std::max(max_qkvg, static_cast<size_t>(bs.p1 - bs.p0) * row_qkvg);
+
+            int next_near_min_y = H;
+            for (int pb2 = pb + 1; pb2 < B; ++pb2) {
+                if (pband[pb2].wy1 > pband[pb2].wy0) {
+                    int const y_min = std::max(0, pband[pb2].wy0 * 8 - nsh);
+                    if (y_min < next_near_min_y) next_near_min_y = y_min;
+                }
+            }
+            int const o_done = (bi + 1 == B) ? H : std::min(bs.r1, next_near_min_y);
+
+            bs.ffn_r0 = prev_ffn_end;
+            bs.ffn_r1 = (bi + 1 == B) ? H : std::max(bs.ffn_r0, o_done - 1);
+            if (bs.ffn_r1 > bs.ffn_r0) {
+                bs.proj_r0 = std::max(0, bs.ffn_r0 - 1);
+                bs.proj_r1 = std::min(H, bs.ffn_r1 + 1);
+                size_t const fr = static_cast<size_t>(bs.proj_r1 - bs.proj_r0);
+                size_t const hb = align256(fr * static_cast<size_t>(W) * 256u * sizeof(__half));
+                size_t const sb = align256(fr * static_cast<size_t>(W) * 128u * sizeof(__half));
+                max_ffn = std::max(max_ffn, hb + sb);
+            } else {
+                bs.proj_r0 = bs.proj_r1 = bs.ffn_r0;
+            }
+
+            int const live_lo = std::min(bs.ffn_r1 > bs.ffn_r0 ? bs.proj_r0 : prev_o_done, prev_o_done);
+            int const live_hi = bs.r1 - 1;
+            if (live_hi >= live_lo) max_live_span = std::max(max_live_span, live_hi - live_lo + 1);
+
+            prev_o_done = o_done;
+            prev_ffn_end = bs.ffn_r1;
+        }
+    } else {
+        int prev_o_done_lo = H;
+        int prev_ffn_r0 = H;
+        for (int bi = 0; bi < B; ++bi) {
+            int const pb = B - 1 - bi;
+            auto& bs = plan.bands[bi];
+            bs = pband[pb];
+            bs.far_off = static_cast<int>(plan.far_descs.size());
+            bs.far_cnt = static_cast<int>(band_descs[pb].size());
+            plan.far_descs.insert(plan.far_descs.end(), band_descs[pb].begin(), band_descs[pb].end());
+
+            int min_ry = H, max_ry = -1;
+            for (int oy : band_far_oys[pb]) {
+                for (int dy = 0; dy < 32; ++dy) {
+                    int const ry = mirror_idx_pad_host(oy + dy, H, fsh, pb_far);
+                    if (ry < min_ry) min_ry = ry;
+                    if (ry > max_ry) max_ry = ry;
+                }
+            }
+            for (int wy = bs.wy0; wy < bs.wy1; ++wy) {
+                int const oy = wy * 8 - nsh;
+                for (int dy = 0; dy < 8; ++dy) {
+                    int const ry = mirror_idx_pad_host(oy + dy, H, nsh, pb_near);
+                    if (ry < min_ry) min_ry = ry;
+                    if (ry > max_ry) max_ry = ry;
+                }
+            }
+            if (min_ry > max_ry) { min_ry = bs.r0; max_ry = bs.r1 - 1; }
+            bs.p0 = min_ry;
+            bs.p1 = max_ry + 1;
+            max_qkvg = std::max(max_qkvg, static_cast<size_t>(bs.p1 - bs.p0) * row_qkvg);
+
+            int later_near_max_end = 0;
+            for (int pb2 = 0; pb2 < pb; ++pb2) {
+                if (pband[pb2].wy1 > pband[pb2].wy0) {
+                    int const y_end = std::min(H, (pband[pb2].wy1 - 1) * 8 - nsh + 8);
+                    if (y_end > later_near_max_end) later_near_max_end = y_end;
+                }
+            }
+            int const o_done_lo = (bi + 1 == B) ? 0 : std::max(bs.r0, later_near_max_end);
+
+            bs.ffn_r1 = prev_ffn_r0;
+            bs.ffn_r0 = (bi + 1 == B) ? 0 : std::min(bs.ffn_r1, o_done_lo + 1);
+            if (bs.ffn_r1 > bs.ffn_r0) {
+                bs.proj_r0 = std::max(0, bs.ffn_r0 - 1);
+                bs.proj_r1 = std::min(H, bs.ffn_r1 + 1);
+                size_t const fr = static_cast<size_t>(bs.proj_r1 - bs.proj_r0);
+                size_t const hb = align256(fr * static_cast<size_t>(W) * 256u * sizeof(__half));
+                size_t const sb = align256(fr * static_cast<size_t>(W) * 128u * sizeof(__half));
+                max_ffn = std::max(max_ffn, hb + sb);
+            } else {
+                bs.proj_r0 = bs.proj_r1 = bs.ffn_r1;
+            }
+
+            int const near_hi = (bs.wy1 > bs.wy0) ? std::min(H, (bs.wy1 - 1) * 8 - nsh + 8) : bs.r1;
+            int const live_lo = bs.r0;
+            int const live_hi = std::max({bs.r1 - 1, near_hi - 1, (bs.ffn_r1 > bs.ffn_r0 ? bs.proj_r1 - 1 : prev_o_done_lo - 1), prev_o_done_lo - 1});
+            if (live_hi >= live_lo) max_live_span = std::max(max_live_span, live_hi - live_lo + 1);
+
+            prev_o_done_lo = o_done_lo;
+            prev_ffn_r0 = bs.ffn_r0;
+        }
+    }
+
+    if (B == 1) {
+        plan.ring_H = 0;
+        plan.o_ring_mask = -1;
+        plan.ws_o = align256(static_cast<size_t>(H) * static_cast<size_t>(W) * 128u * sizeof(__half));
+    } else {
+        int const rh = next_pow2(max_live_span + 4);
+        if (rh >= H) {
+            plan.ring_H = 0;
+            plan.o_ring_mask = -1;
+            plan.ws_o = align256(static_cast<size_t>(H) * static_cast<size_t>(W) * 128u * sizeof(__half));
+        } else {
+            plan.ring_H = rh;
+            plan.o_ring_mask = rh - 1;
+            plan.ws_o = align256(static_cast<size_t>(rh) * static_cast<size_t>(W) * 128u * sizeof(__half));
+        }
+    }
+    plan.ws_shared = align256(std::max(max_qkvg, max_ffn));
+    plan.ws_total = plan.ws_shared + plan.ws_o;
+}
+
+template <bool DO_SUB>
+class C31SuperBlockPlugin final : public IPluginV3,
+                                  public IPluginV3OneCore,
+                                  public IPluginV3OneBuild,
+                                  public IPluginV3OneRuntime {
+    int32_t n_near_{2}, near_shift_{0}, far_shift_{0}, half_qk_{1}, pack_qk_{1}, v_perm_{1}, hwc8_{1}, rev_{0};
+    PluginField f_[8];
+    PluginFieldCollection fc_{8, f_};
+
+    int l2_bytes_{64 * 1024 * 1024};
+    cudaStream_t aux_stream_{nullptr};
+    cudaEvent_t ev_start_{nullptr};
+    cudaEvent_t ev_done_{nullptr};
+    int4* d_desc_{nullptr};
+    int d_desc_cap_{0};
+    int last_H_{0}, last_W_{0};
+    BlockPlan plan_;
+
+    void init_f() noexcept {
+        f_[0] = {"n_near",     &n_near_,     PluginFieldType::kINT32, 1};
+        f_[1] = {"near_shift", &near_shift_, PluginFieldType::kINT32, 1};
+        f_[2] = {"far_shift",  &far_shift_,  PluginFieldType::kINT32, 1};
+        f_[3] = {"half_qk",    &half_qk_,    PluginFieldType::kINT32, 1};
+        f_[4] = {"pack_qk",    &pack_qk_,    PluginFieldType::kINT32, 1};
+        f_[5] = {"v_perm",     &v_perm_,     PluginFieldType::kINT32, 1};
+        f_[6] = {"hwc8",       &hwc8_,       PluginFieldType::kINT32, 1};
+        f_[7] = {"rev",        &rev_,        PluginFieldType::kINT32, 1};
+    }
+
+    int off_ffn() const noexcept { return (n_near_ < 4) ? 9 : 7; }
+    int nb_in() const noexcept { return off_ffn() + 12 + (DO_SUB ? 1 : 0); }
+
+public:
+    C31SuperBlockPlugin(int32_t nn = 2, int32_t ns = 0, int32_t fs = 0,
+                        int32_t hq = 1, int32_t pq = 1, int32_t vp = 1, int32_t h8 = 1, int32_t rv = 0)
+        : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), pack_qk_(pq), v_perm_(vp), hwc8_(h8), rev_(rv) {
+        init_f();
+    }
+    ~C31SuperBlockPlugin() override {
+        if (d_desc_) cudaFree(d_desc_);
+        if (ev_done_) cudaEventDestroy(ev_done_);
+        if (ev_start_) cudaEventDestroy(ev_start_);
+        if (aux_stream_) cudaStreamDestroy(aux_stream_);
+    }
+
+    IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
+        if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
+        if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
+        if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
+        return nullptr;
+    }
+    IPluginV3* clone() noexcept override {
+        return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(
+            n_near_, near_shift_, far_shift_, half_qk_, pack_qk_, v_perm_, hwc8_, rev_);
+    }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    char const* getPluginName() const noexcept override {
+        return DO_SUB ? "C31SuperBlockSub_TRT" : "C31SuperBlockAdd_TRT";
+    }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    int32_t getNbOutputs() const noexcept override { return 1; }
+
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
+        if (!out || no != 1 || ni != nb_in()) return 1;
+        out[0] = DataType::kHALF;
+        return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns,
+                            DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
+        if (!in || !out || ni != nb_in() || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
+        out[0] = in[0];
+        return 0;
+    }
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
+        int const req_ni = nb_in();
+        if (!io || ni != req_ni || no != 1 || p < 0 || p > req_ni) return false;
+        int const of = off_ffn();
+        bool const is_act = (p == 0) || (DO_SUB && p == req_ni - 1) || (p == req_ni);
+        auto const req_fmt = (hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        if (io[p].desc.format != req_fmt) return false;
+        bool const is_fp32 = (p >= of + 6 && p <= of + 9);
+        return io[p].desc.type == (is_fp32 ? DataType::kFLOAT : DataType::kHALF);
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
+                            DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+        if (!in || ni != nb_in() || no != 1) return 1;
+        int const cd = hwc8_ ? 1 : 3;
+        return (in[0].desc.dims.nbDims == 4 && in[0].desc.dims.d[0] == 1 && in[0].desc.dims.d[cd] == 128) ? 0 : 1;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t,
+                            DynamicPluginTensorDesc const*, int32_t) const noexcept override {
+        int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+        int const maxH = static_cast<int>(in[0].max.d[hd] > 0 ? in[0].max.d[hd] : in[0].desc.dims.d[hd]);
+        int const maxW = static_cast<int>(in[0].max.d[wd] > 0 ? in[0].max.d[wd] : in[0].desc.dims.d[wd]);
+        int const l2 = query_l2_bytes();
+        BlockPlan p_max;
+        build_plan(p_max, maxH, maxW, n_near_, near_shift_, far_shift_, l2, rev_ != 0);
+        // Safe upper bound across any dynamic (H, W) <= (maxH, maxW), including 1-band transitions
+        size_t const full_qkvg = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 448u * sizeof(__half));
+        size_t const full_o    = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 128u * sizeof(__half));
+        size_t const cap_shared = std::max(p_max.ws_shared, std::min(full_qkvg, align256(static_cast<size_t>(l2))));
+        size_t const cap_o      = std::max(p_max.ws_o,      std::min(full_o,    align256((static_cast<size_t>(l2) * 35u) / 100u)));
+        return std::max(p_max.ws_total, cap_shared + cap_o);
+    }
+    int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn,
+                          PluginTensorDesc const*, int32_t) noexcept override {
+        l2_bytes_ = query_l2_bytes();
+        if (c31_ng_host::init_norm_gemm_k2_s15() != 0) return 1;
+        if (c31_super_ffn::init_super_ffn_s15() != 0) return 1;
+        if (n_near_ < 4 && !aux_stream_) {
+            cudaStream_t st = nullptr;
+            cudaEvent_t es = nullptr, ed = nullptr;
+            if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&es, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ed, cudaEventDisableTiming) != cudaSuccess) {
+                if (ed) cudaEventDestroy(ed);
+                if (es) cudaEventDestroy(es);
+                if (st) cudaStreamDestroy(st);
+                return 1;
+            }
+            aux_stream_ = st;
+            ev_start_ = es;
+            ev_done_ = ed;
+        }
+        if (inDesc && nbIn > 0) {
+            int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+            int const H = static_cast<int>(inDesc[0].dims.d[hd]);
+            int const W = static_cast<int>(inDesc[0].dims.d[wd]);
+            if (H > 0 && W > 0 && (H != last_H_ || W != last_W_ || (n_near_ < 4 && !d_desc_))) {
+                build_plan(plan_, H, W, n_near_, near_shift_, far_shift_, l2_bytes_, rev_ != 0);
+                int const nt = static_cast<int>(plan_.far_descs.size());
+                if (n_near_ < 4 && nt > 0) {
+                    if (nt > d_desc_cap_) {
+                        if (d_desc_) { cudaFree(d_desc_); d_desc_ = nullptr; d_desc_cap_ = 0; }
+                        if (cudaMalloc(&d_desc_, static_cast<size_t>(nt) * sizeof(int4)) != cudaSuccess) return 1;
+                        d_desc_cap_ = nt;
+                    }
+                    if (cudaMemcpyAsync(d_desc_, plan_.far_descs.data(), static_cast<size_t>(nt) * sizeof(int4),
+                                        cudaMemcpyHostToDevice, aux_stream_) != cudaSuccess ||
+                        cudaStreamSynchronize(aux_stream_) != cudaSuccess) {
+                        return 1;
+                    }
+                }
+                last_H_ = H;
+                last_W_ = W;
+            }
+        }
+        return 0;
+    }
+
+    int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
+                    void* const* out, void* workspace, cudaStream_t stream) noexcept override {
+        if (!workspace || plan_.bands.empty()) return 1;
+        int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+        int const H = static_cast<int>(inDesc[0].dims.d[hd]);
+        int const W = static_cast<int>(inDesc[0].dims.d[wd]);
+        if (H != last_H_ || W != last_W_) return 1;
+
+        auto* X      = static_cast<__half const*>(in[0]);
+        auto* ng_lw  = static_cast<__half const*>(in[1]);
+        auto* ng_lb  = static_cast<__half const*>(in[2]);
+        auto* ng_W   = static_cast<__half const*>(in[3]);
+        auto* ng_B   = static_cast<__half const*>(in[4]);
+        auto* pq_n   = static_cast<__half const*>(in[5]);
+        auto* pk_n   = static_cast<__half const*>(in[6]);
+        auto* pq_f   = (n_near_ < 4) ? static_cast<__half const*>(in[7]) : nullptr;
+        auto* pk_f   = (n_near_ < 4) ? static_cast<__half const*>(in[8]) : nullptr;
+
+        int const of = off_ffn();
+        auto* p_W1   = static_cast<__half const*>(in[of + 0]);
+        auto* p_B1   = static_cast<__half const*>(in[of + 1]);
+        auto* ln1_w  = static_cast<__half const*>(in[of + 2]);
+        auto* ln1_b  = static_cast<__half const*>(in[of + 3]);
+        auto* fc1_W  = static_cast<__half const*>(in[of + 4]);
+        auto* fc1_B  = static_cast<__half const*>(in[of + 5]);
+        auto* ln2_w  = static_cast<float  const*>(in[of + 6]);
+        auto* ln2_b  = static_cast<float  const*>(in[of + 7]);
+        auto* dw_w   = static_cast<float  const*>(in[of + 8]);
+        auto* dw_b   = static_cast<float  const*>(in[of + 9]);
+        auto* fc2_W  = static_cast<__half const*>(in[of + 10]);
+        auto* fc2_B  = static_cast<__half const*>(in[of + 11]);
+        auto* sub_in = DO_SUB ? static_cast<__half const*>(in[of + 12]) : nullptr;
+        auto* Y_out  = static_cast<__half*>(out[0]);
+
+        auto* ws_raw = static_cast<char*>(workspace);
+        auto* ws_shared = reinterpret_cast<__half*>(ws_raw);
+        auto* ws_o      = reinterpret_cast<__half*>(ws_raw + plan_.ws_shared);
+
+        int const nf = 4 - n_near_;
+        int const nsh = near_shift_ ? 4 : 0;
+        int const fsh_flag = far_shift_ ? 1 : 0;
+        int const nw_near = (W + nsh + 7) >> 3;
+        int const B = static_cast<int>(plan_.bands.size());
+
+        for (int bi = 0; bi < B; ++bi) {
+            auto const& bs = plan_.bands[bi];
+            int const E = bs.p1 - bs.p0;
+            int const M_band = E * W;
+            int const eff_pack = (pack_qk_ && ((M_band & 7) == 0)) ? 1 : 0;
+
+            if (c31_ng_host::launch_norm_gemm_k2_s15(
+                    X + static_cast<size_t>(bs.p0) * W * 128u,
+                    ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream) != 0) {
+                return 1;
+            }
+
+            int const nwin_band = (bs.wy1 - bs.wy0) * nw_near;
+            if (nf > 0) {
+                bool const do_far = (bs.far_cnt > 0);
+                bool const do_near = (nwin_band > 0);
+                if (do_far && do_near) {
+                    if (cudaEventRecord(ev_start_, stream) != cudaSuccess) return 1;
+                    if (cudaStreamWaitEvent(aux_stream_, ev_start_, 0) != cudaSuccess) return 1;
+                    c16_fg_host::launch_w32_band_s15(
+                        nf, fsh_flag, half_qk_, eff_pack, v_perm_,
+                        ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
+                        H, W, bs.p0, M_band, plan_.o_ring_mask, aux_stream_);
+                    c16_nc_host::launch_near_band_s15(
+                        n_near_, nsh, eff_pack, v_perm_,
+                        ws_shared, pq_n, pk_n, ws_o, H, W,
+                        bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                    if (cudaEventRecord(ev_done_, aux_stream_) != cudaSuccess) return 1;
+                    if (cudaStreamWaitEvent(stream, ev_done_, 0) != cudaSuccess) return 1;
+                } else if (do_far) {
+                    c16_fg_host::launch_w32_band_s15(
+                        nf, fsh_flag, half_qk_, eff_pack, v_perm_,
+                        ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
+                        H, W, bs.p0, M_band, plan_.o_ring_mask, stream);
+                } else if (do_near) {
+                    c16_nc_host::launch_near_band_s15(
+                        n_near_, nsh, eff_pack, v_perm_,
+                        ws_shared, pq_n, pk_n, ws_o, H, W,
+                        bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+                }
+            } else if (nwin_band > 0) {
+                c10_bifocal::launch_near4_band_s15(
+                    nsh, half_qk_, eff_pack, v_perm_,
+                    ws_shared, pq_n, pk_n, ws_o, H, W,
+                    bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+            }
+
+            if (bs.ffn_r1 > bs.ffn_r0) {
+                if (c31_super_ffn::launch_super_ffn_band_s15(
+                        DO_SUB, ws_o, plan_.o_ring_mask, X, sub_in,
+                        p_W1, p_B1, ln1_w, ln1_b, fc1_W, fc1_B,
+                        ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,
+                        Y_out, ws_shared, H, W,
+                        bs.ffn_r0, bs.ffn_r1, bs.proj_r0, bs.proj_r1, stream) != 0) {
+                    return 1;
+                }
+            }
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+};
+
+template <bool DO_SUB>
+class C31SuperBlockCreator final : public IPluginCreatorV3One {
+    PluginField f_[8];
+    PluginFieldCollection fc_{8, f_};
+public:
+    C31SuperBlockCreator() {
+        f_[0] = {"n_near",     nullptr, PluginFieldType::kINT32, 1};
+        f_[1] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
+        f_[2] = {"far_shift",  nullptr, PluginFieldType::kINT32, 1};
+        f_[3] = {"half_qk",    nullptr, PluginFieldType::kINT32, 1};
+        f_[4] = {"pack_qk",    nullptr, PluginFieldType::kINT32, 1};
+        f_[5] = {"v_perm",     nullptr, PluginFieldType::kINT32, 1};
+        f_[6] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
+        f_[7] = {"rev",        nullptr, PluginFieldType::kINT32, 1};
+    }
+    char const* getPluginName() const noexcept override {
+        return DO_SUB ? "C31SuperBlockSub_TRT" : "C31SuperBlockAdd_TRT";
+    }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t nn = 2, ns = 0, fs = 0, hq = 1, pq = 1, vp = 1, h8 = 1, rv = 0;
+        if (fc) {
+            for (int32_t i = 0; i < fc->nbFields; ++i) {
+                int32_t const v = *static_cast<int32_t const*>(fc->fields[i].data);
+                if (!std::strcmp(fc->fields[i].name, "n_near")) nn = v;
+                else if (!std::strcmp(fc->fields[i].name, "near_shift")) ns = v;
+                else if (!std::strcmp(fc->fields[i].name, "far_shift")) fs = v;
+                else if (!std::strcmp(fc->fields[i].name, "half_qk")) hq = v;
+                else if (!std::strcmp(fc->fields[i].name, "pack_qk")) pq = v;
+                else if (!std::strcmp(fc->fields[i].name, "v_perm")) vp = v;
+                else if (!std::strcmp(fc->fields[i].name, "hwc8")) h8 = v;
+                else if (!std::strcmp(fc->fields[i].name, "rev")) rv = v;
+            }
+        }
+        return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(nn, ns, fs, hq, pq, vp, h8, rv);
+    }
+};
+
+static C31SuperBlockCreator<false> g_sb_add;
+static C31SuperBlockCreator<true>  g_sb_sub;
+
+}  // namespace c31_super_block
+
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superblock(int32_t& nb) noexcept {
+    static nvinfer1::IPluginCreatorInterface* const list[] = {
+        &c31_super_block::g_sb_add,
+        &c31_super_block::g_sb_sub,
+    };
+    nb = 2;
+    return list;
+}

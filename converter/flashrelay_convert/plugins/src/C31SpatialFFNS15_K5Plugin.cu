@@ -507,11 +507,15 @@ public:
 
 template<bool DO_SUB>
 class C10SpatialFFNFc2Plugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
+    int32_t hwc8_{0};
+    PluginField f_[1];
+    PluginFieldCollection fc_{1, f_};
     static constexpr int NI = DO_SUB ? 9 : 8;
+    void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 public:
+    explicit C10SpatialFFNFc2Plugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10SpatialFFNFc2Plugin<DO_SUB>(); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) C10SpatialFFNFc2Plugin<DO_SUB>(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return DO_SUB ? "C10SpatialFFNFc2SubP32_TRT" : "C10SpatialFFNFc2AddP32_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -522,21 +526,23 @@ public:
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
         if (!in || !out || ni != NI || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
-        out[0] = in[0]; out[0].d[3] = b.constant(128); return 0;
+        out[0] = in[0]; out[0].d[hwc8_ ? 1 : 3] = b.constant(128); return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != NI || no != 1 || p < 0 || p > NI || io[p].desc.format != TensorFormat::kLINEAR) return false;
+        if (!io || ni != NI || no != 1 || p < 0 || p > NI) return false;
+        bool const is_act = (p == 0 || p == 7 || (DO_SUB && p == 8) || p == NI);
+        if (io[p].desc.format != ((hwc8_ && is_act) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR)) return false;
         return (p >= 1 && p <= 4) ? (io[p].desc.type == DataType::kFLOAT) : (io[p].desc.type == DataType::kHALF);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == NI && no == 1 && in[0].desc.dims.d[3] == 256) ? 0 : 1;
+        return (ni == NI && no == 1 && in[0].desc.dims.d[hwc8_ ? 1 : 3] == 256) ? 0 : 1;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
         return cudaFuncSetAttribute(c12_spatial_ffn_fc2_add_16w<DO_SUB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess ? 0 : 1;
     }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(in[0].dims.d[1]), W = static_cast<int>(in[0].dims.d[2]);
+        int const H = static_cast<int>(in[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(in[0].dims.d[hwc8_ ? 3 : 2]);
         dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
         c12_spatial_ffn_fc2_add_16w<DO_SUB><<<grid, 512, 49152, stream>>>(
             static_cast<__half const*>(inputs[0]),
@@ -565,9 +571,25 @@ public:
     }
 };
 
-static SimpleCreator<C10SpatialFFN3Plugin>          g_c0("C10SpatialFFN3_TRT");
-static SimpleCreator<C10SpatialFFNFc2Plugin<false>> g_c1("C10SpatialFFNFc2AddP32_TRT");
-static SimpleCreator<C10SpatialFFNFc2Plugin<true>>  g_c2("C10SpatialFFNFc2SubP32_TRT");
+template<typename P>
+class Hwc8Creator final : public IPluginCreatorV3One {
+    char const* name_; PluginField f_[1]; PluginFieldCollection fc_{1, f_};
+public:
+    explicit Hwc8Creator(char const* n) : name_(n) { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    char const* getPluginName() const noexcept override { return name_; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int32_t h = 0;
+        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
+            if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
+        return new (std::nothrow) P(h);
+    }
+};
+static SimpleCreator<C10SpatialFFN3Plugin>        g_c0("C10SpatialFFN3_TRT");
+static Hwc8Creator<C10SpatialFFNFc2Plugin<false>> g_c1("C10SpatialFFNFc2AddP32_TRT");
+static Hwc8Creator<C10SpatialFFNFc2Plugin<true>>  g_c2("C10SpatialFFNFc2SubP32_TRT");
 } // namespace c10_spatial_ffn
 
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_spatialffn(int32_t& nb) noexcept {
