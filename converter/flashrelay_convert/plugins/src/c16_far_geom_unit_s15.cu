@@ -19,6 +19,34 @@ __device__ __forceinline__ int qk_off_k2(int r, int c) {
 __device__ __forceinline__ int vg_off_k2(int M, int r, int c) {
     return M * 192 + r * 256 + (c - 192);
 }
+
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n"
+                 : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 __device__ __forceinline__ __half2 h2bits(unsigned v) {
     return __halves2half2(
         __ushort_as_half(static_cast<unsigned short>(v)),
@@ -421,7 +449,7 @@ void packed_far_any(
         int const gy = d_oy + (pos >> 5), gx = d_ox + (pos & 31);
         int const o_gy = (o_ring_mask >= 0) ? (gy & o_ring_mask) : gy;
         size_t const o_mp = static_cast<size_t>(o_gy) * W + gx;
-        *reinterpret_cast<uint4*>(out + o_mp * 128 + ghead * 32 + t4 * 8) = yq;
+        st_u4_cs(out + o_mp * 128 + ghead * 32 + t4 * 8, yq);
     };
     if constexpr (V_PERM) {
         unsigned o0[4];

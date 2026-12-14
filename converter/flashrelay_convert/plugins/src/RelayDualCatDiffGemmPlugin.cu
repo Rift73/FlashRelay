@@ -20,6 +20,39 @@
 #include <new>
 
 namespace relaydual_catdiff_gemm {
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n" :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint4 const*>(ptr));
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 using namespace nvinfer1;
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
@@ -112,8 +145,12 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
     constexpr int K_SLICES = N_TERMS * 4; // 4 slices of BK=32 per 128-ch term
 
     // Double-buffered SMEM: 2 * (128*32 + 128*32) * 2B = 32,768 B (fits SM75..SM120 with 2 CTAs/SM on SM86+!)
-    __shared__ __half smA[2][BM][BK];
-    __shared__ __half smB[2][BN][BK];
+    __shared__ union {
+        struct { __half A[2][BM][BK]; __half B[2][BN][BK]; } ab;
+        __half epi[BM][BN];
+    } sm;
+    auto& smA = sm.ab.A;
+    auto& smB = sm.ab.B;
 
     int const tid = threadIdx.x;
     int const warp = tid >> 5;
@@ -233,30 +270,34 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
         __syncthreads();
     }
 
-    // Epilogue: add y_state in FP32 (matching torch.addmm + FP16 store) and write directly to global out!
-    // m16n8 fragment mapping: row0 = lane>>2, row1 = row0 + 8; col = (lane&3)*2 (+0,+1)
-    int const r_in_16 = lane >> 2;
-    int const c_in_8  = (lane & 3) << 1;
+    // Coalesced uint4 epilogue via dead sm.epi[128][128] (preserves exact FP32 acc + y_state addition!)
+    // Actually keep exact FP32 y_state + acc addition by loading y_state in uint4? Wait: acc is FP32!
+    // Wait: storing FP16 acc into sm.epi would round acc before + y_state! Keep EXACT math:
+    // Load y_state coalesced into sm.epi[128][128] FIRST, add in FP32, store back into sm.epi, then uint4 st_u4_cs!
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int const u4 = tid + it * 256, r = u4 >> 4, c8 = u4 & 15, gr = m0 + r;
+        reinterpret_cast<uint4*>(sm.epi[r])[c8] = (gr < M) ? ld_u4_cs(y_state + static_cast<size_t>(gr) * 128 + c8 * 8) : make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+    int const r_in_16 = lane >> 2, c_in_8 = (lane & 3) << 1;
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
-        int const r0 = m0 + wm * 32 + mi * 16 + r_in_16;
-        int const r1 = r0 + 8;
+        int const lr0 = wm * 32 + mi * 16 + r_in_16, lr1 = lr0 + 8;
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
             int const c0 = wn * 64 + ni * 8 + c_in_8;
-            if (r0 < M) {
-                __half2 y0 = *reinterpret_cast<__half2 const*>(y_state + static_cast<size_t>(r0) * 128 + c0);
-                float2 fy0 = __half22float2(y0);
-                *reinterpret_cast<__half2*>(out + static_cast<size_t>(r0) * 128 + c0) =
-                    __floats2half2_rn(fy0.x + acc[mi][ni][0], fy0.y + acc[mi][ni][1]);
-            }
-            if (r1 < M) {
-                __half2 y1 = *reinterpret_cast<__half2 const*>(y_state + static_cast<size_t>(r1) * 128 + c0);
-                float2 fy1 = __half22float2(y1);
-                *reinterpret_cast<__half2*>(out + static_cast<size_t>(r1) * 128 + c0) =
-                    __floats2half2_rn(fy1.x + acc[mi][ni][2], fy1.y + acc[mi][ni][3]);
-            }
+            float2 const fy0 = __half22float2(*reinterpret_cast<__half2 const*>(&sm.epi[lr0][c0]));
+            float2 const fy1 = __half22float2(*reinterpret_cast<__half2 const*>(&sm.epi[lr1][c0]));
+            *reinterpret_cast<__half2*>(&sm.epi[lr0][c0]) = __floats2half2_rn(fy0.x + acc[mi][ni][0], fy0.y + acc[mi][ni][1]);
+            *reinterpret_cast<__half2*>(&sm.epi[lr1][c0]) = __floats2half2_rn(fy1.x + acc[mi][ni][2], fy1.y + acc[mi][ni][3]);
         }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int const u4 = tid + it * 256, r = u4 >> 4, c8 = u4 & 15, gr = m0 + r;
+        if (gr < M) st_u4_cs(out + static_cast<size_t>(gr) * 128 + c8 * 8, reinterpret_cast<uint4 const*>(sm.epi[r])[c8]);
     }
 }
 

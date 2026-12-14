@@ -13,6 +13,39 @@
 #include <new>
 
 namespace relayrefine_tail {
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n" :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint4 const*>(ptr));
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 using namespace nvinfer1;
 
 __device__ __forceinline__ float exact_gelu(float x) {
@@ -67,8 +100,8 @@ void rr_tail_in_kernel(
     if (lane < 24) {
         int const uv = lane / 6, g = lane - uv * 6;
         int const pix = (y0 + (uv >> 1)) * W + (x0 + (uv & 1));
-        reinterpret_cast<uint4*>(out + pix * 48)[g] = reinterpret_cast<uint4 const*>(sm0[warp][uv])[g];
-        reinterpret_cast<uint4*>(out + (hw + pix) * 48)[g] = reinterpret_cast<uint4 const*>(sm1[warp][uv])[g];
+        st_u4_cs(reinterpret_cast<uint4*>(out + pix * 48) + g, reinterpret_cast<uint4 const*>(sm0[warp][uv])[g]);
+        st_u4_cs(reinterpret_cast<uint4*>(out + (hw + pix) * 48) + g, reinterpret_cast<uint4 const*>(sm1[warp][uv])[g]);
     }
 }
 
@@ -122,13 +155,13 @@ void rr_tail_out_kernel(
             float2 const a = __half22float2(h0[k]), b = __half22float2(h1[k]);
             ho[k] = __floats2half2_rn(0.5f * (exact_gelu(a.x) + exact_gelu(b.x)), 0.5f * (exact_gelu(a.y) + exact_gelu(b.y)));
         }
-        reinterpret_cast<uint4*>(t_act + pix * 32)[g] = out_v;
+        st_u4_cs(reinterpret_cast<uint4*>(t_act + pix * 32) + g, out_v);
     } else if (g < 6) {
         out_v = __ldg(reinterpret_cast<uint4 const*>(full + pix * 16) + (g - 4));
     } else {
         out_v = reinterpret_cast<uint4 const*>(sm_p[warp][uv])[g - 6];
     }
-    reinterpret_cast<uint4*>(in_conv_in + pix * 64)[g] = out_v;
+    st_u4_cs(reinterpret_cast<uint4*>(in_conv_in + pix * 64) + g, out_v);
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -188,7 +221,7 @@ void rr_tail_out_source_kernel(
                 sm_k[warp][uv][g * 8 + k * 2 + 1] = fv.y;
             }
         }
-        reinterpret_cast<uint4*>(t_act + pix * 32)[g] = out_v;
+        st_u4_cs(reinterpret_cast<uint4*>(t_act + pix * 32) + g, out_v);
     } else if (g == 4) {
         uint4 const fv = __ldg(reinterpret_cast<uint4 const*>(full + pix * 16));
         __half2 const* hf = reinterpret_cast<__half2 const*>(&fv);
@@ -200,7 +233,7 @@ void rr_tail_out_source_kernel(
         }
     } else if (g >= 6) {
         uint4 const pv = reinterpret_cast<uint4 const*>(sm_p[warp][uv])[g - 6];
-        reinterpret_cast<uint4*>(p_bar + pix * 16)[g - 6] = pv;
+        st_u4_cs(reinterpret_cast<uint4*>(p_bar + pix * 16) + (g - 6), pv);
         if (g == 6) {
             __half2 const* hp = reinterpret_cast<__half2 const*>(&pv);
             #pragma unroll
@@ -250,7 +283,7 @@ void rr_tail_out_source_kernel(
         out4[k] = C_G * (ev[k] * ginv) + C_H * (sm_h[warp][pidx] * psgn);
     }
     __half2 const lo = __floats2half2_rn(out4[0], out4[1]), hi = __floats2half2_rn(out4[2], out4[3]);
-    reinterpret_cast<uint2*>(src_out + tile * 128)[lane] = make_uint2(*reinterpret_cast<unsigned const*>(&lo), *reinterpret_cast<unsigned const*>(&hi));
+    st_u2_cs(reinterpret_cast<uint2*>(src_out + tile * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&lo), *reinterpret_cast<unsigned const*>(&hi)));
 }
 
 __global__ __launch_bounds__(256, 4)
@@ -284,7 +317,7 @@ void rr_pack_phase_in_kernel(
     } else {
         out_v = __ldg(reinterpret_cast<uint4 const*>(p_bar + pix * 16) + (g - 6));
     }
-    reinterpret_cast<uint4*>(in_conv_in + pix * 64)[g] = out_v;
+    st_u4_cs(reinterpret_cast<uint4*>(in_conv_in + pix * 64) + g, out_v);
 }
 
 

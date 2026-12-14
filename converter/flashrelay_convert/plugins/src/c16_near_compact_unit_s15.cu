@@ -58,6 +58,34 @@ __device__ __forceinline__ void cp_async_16_ca(void* smem_ptr, void const* gmem_
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<uint4 const*>(gmem_ptr);
 #endif
 }
+
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n"
+                 : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 __device__ __forceinline__ int swz32_v2(int r, int c8) { return c8 ^ ((r >> 1) & 3); }
 __device__ __forceinline__ uint4 quad_transpose_4x4(unsigned v0, unsigned v1, unsigned v2, unsigned v3, int t) {
     unsigned p0 = (t & 1) ? v0 : v1;
@@ -314,7 +342,7 @@ void near_compact(
             }
             int const o_ry = (o_ring_mask >= 0) ? (ry & o_ring_mask) : ry;
             size_t const o_mp = static_cast<size_t>(o_ry) * W + rx;
-            *reinterpret_cast<uint4*>(out + o_mp * 128 + gh * 32 + t4 * 8) = yq;
+            st_u4_cs(out + o_mp * 128 + gh * 32 + t4 * 8, yq);
         }
     };
     gate_store(r0_loc, u0);

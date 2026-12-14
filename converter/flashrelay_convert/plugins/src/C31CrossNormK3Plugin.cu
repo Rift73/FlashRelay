@@ -23,6 +23,39 @@
 #include <new>
 
 namespace c10_cross_norm {
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n" :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint4 const*>(ptr));
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 using namespace nvinfer1;
 
 __device__ __forceinline__ float exact_gelu(float x) {
@@ -231,20 +264,18 @@ void c10_cross_norm_8x8_kernel(
         int const jlane = lane ^ ((r & 2) >> 1) ^ ((r & 4) << 1);
         uint2 const zj = reinterpret_cast<uint2 const*>(sm.smJ[r])[jlane];
         uint2 const qj = (r & 1) ? make_uint2(zj.y, zj.x) : zj;
-        uint2 const qs = __ldg(reinterpret_cast<uint2 const*>(S + p * 128) + lane);
+        uint2 const qs = ld_u2_cs(reinterpret_cast<uint2 const*>(S + p * 128) + lane);
         float2 const ju = __half22float2(*reinterpret_cast<__half2 const*>(&qj.x));
         float2 const jv = __half22float2(*reinterpret_cast<__half2 const*>(&qj.y));
         float2 const su = __half22float2(*reinterpret_cast<__half2 const*>(&qs.x));
         float2 const sv = __half22float2(*reinterpret_cast<__half2 const*>(&qs.y));
         __half2 const blo = __floats2half2_rn(su.x + ju.x, su.y + ju.y);
         __half2 const bhi = __floats2half2_rn(sv.x + jv.x, sv.y + jv.y);
-        reinterpret_cast<uint2*>(B_OUT + p * 128)[lane] =
-            make_uint2(*reinterpret_cast<unsigned const*>(&blo), *reinterpret_cast<unsigned const*>(&bhi));
+        st_u2_cs(reinterpret_cast<uint2*>(B_OUT + p * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&blo), *reinterpret_cast<unsigned const*>(&bhi)));
         float2 const bu = __half22float2(blo), bv = __half22float2(bhi);
         __half2 const glo = __floats2half2_rn(exact_gelu(bu.x), exact_gelu(bu.y));
         __half2 const ghi = __floats2half2_rn(exact_gelu(bv.x), exact_gelu(bv.y));
-        reinterpret_cast<uint2*>(G_OUT + p * 128)[lane] =
-            make_uint2(*reinterpret_cast<unsigned const*>(&glo), *reinterpret_cast<unsigned const*>(&ghi));
+        st_u2_cs(reinterpret_cast<uint2*>(G_OUT + p * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&glo), *reinterpret_cast<unsigned const*>(&ghi)));
     }
 }
 

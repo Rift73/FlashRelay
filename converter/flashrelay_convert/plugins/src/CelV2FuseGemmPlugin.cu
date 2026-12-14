@@ -14,6 +14,39 @@
 #include <new>
 
 namespace celv2_fuse_gemm {
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n" :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint4 ld_u4_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint4 const*>(ptr));
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 using namespace nvinfer1;
 
 __device__ __forceinline__ float exact_gelu(float x) {
@@ -678,7 +711,7 @@ void celv2_proj_add_kernel(
         int const gr = m0 + r;
         if (gr < M) {
             uint4 const pv = reinterpret_cast<uint4 const*>(sm.epi[r])[c8];
-            uint4 const sk = __ldg(reinterpret_cast<uint4 const*>(SKIP + static_cast<size_t>(gr) * 128) + c8);
+            uint4 const sk = ld_u4_cs(reinterpret_cast<uint4 const*>(SKIP + static_cast<size_t>(gr) * 128) + c8);
             __half2 const* ph = reinterpret_cast<__half2 const*>(&pv);
             __half2 const* sh = reinterpret_cast<__half2 const*>(&sk);
             uint4 ov;
@@ -688,7 +721,7 @@ void celv2_proj_add_kernel(
                 float2 fp = __half22float2(ph[i]), fs = __half22float2(sh[i]);
                 oh[i] = __floats2half2_rn(fp.x + fs.x, fp.y + fs.y);
             }
-            reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr) * 128)[c8] = ov;
+            st_u4_cs(reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr) * 128) + c8, ov);
         }
     }
 }

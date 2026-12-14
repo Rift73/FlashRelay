@@ -1234,7 +1234,7 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
             consumers.setdefault(inp, []).append(idx)
 
     skip: set[int] = set()
-    sb_add = sb_sub = 0
+    sb_add = sb_sub = sb_iet = 0
     for idx, n in enumerate(nodes):
         if idx in skip or n.op_type != "C31NormGemmK2_TRT":
             continue
@@ -1244,6 +1244,27 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
             continue
         bi_idx = c_q[0]
         bi = nodes[bi_idx]
+        if bi.op_type == "C31IETv2K2V_TRT" and bi.input[0] == qkvg:
+            near_shift = _s15_get_int_attr(bi, "near_shift", 0)
+            mode = _s15_get_int_attr(bi, "mode", 0)
+            emit_ids = _s15_get_int_attr(bi, "emit_ids", 1)
+            hwc8 = _s15_get_int_attr(bi, "hwc8", 1)
+            inps = list(n.input[:5]) + list(bi.input[1:])
+            nodes[bi_idx] = oh.make_node(
+                "C31SuperIETBlock_TRT",
+                inps,
+                list(bi.output),
+                name=f"{n.name}__superiet",
+                near_shift=near_shift,
+                mode=mode,
+                emit_ids=emit_ids,
+                pack_qk=1,
+                v_perm=1,
+                hwc8=hwc8,
+            )
+            skip.add(idx)
+            sb_iet += 1
+            continue
         if bi.op_type != "C31BifocalK2V_TRT" or bi.input[0] != qkvg:
             continue
         o_out = bi.output[0]
@@ -1310,7 +1331,7 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
     del g.node[:]
     g.node.extend(new_nodes)
     del g.value_info[:]
-    return {"superblock_add": sb_add, "superblock_sub": sb_sub, "pingpong_rev": rev_count}
+    return {"superblock_add": sb_add, "superblock_sub": sb_sub, "superblock_iet": sb_iet, "pingpong_rev": rev_count}
 
 
 def _file_sha256(path: Path) -> str:

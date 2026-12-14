@@ -26,6 +26,14 @@ int launch_norm_gemm_k2_s15(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
     int pack_qk, cudaStream_t stream) noexcept;
+int launch_norm_gemm_near_any_s15(
+    int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
+    __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
+int launch_norm_gemm_near2_s15(
+    int shift, __half const* X, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
+    __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
 }  // namespace c31_ng_host
 
 namespace c16_nc_host {
@@ -413,6 +421,7 @@ class C31SuperBlockPlugin final : public IPluginV3,
     PluginFieldCollection fc_{8, f_};
 
     int l2_bytes_{64 * 1024 * 1024};
+    int sm_major_{0};
     cudaStream_t aux_stream_{nullptr};
     cudaEvent_t ev_start_{nullptr};
     cudaEvent_t ev_done_{nullptr};
@@ -511,6 +520,7 @@ public:
     int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn,
                           PluginTensorDesc const*, int32_t) noexcept override {
         l2_bytes_ = query_l2_bytes();
+        { int dev = 0, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) sm_major_ = maj; }
         if (c31_ng_host::init_norm_gemm_k2_s15() != 0) return 1;
         if (c31_super_ffn::init_super_ffn_s15() != 0) return 1;
         if (n_near_ < 4 && !aux_stream_) {
@@ -604,6 +614,20 @@ public:
             int const M_band = E * W;
             int const eff_pack = (pack_qk_ && ((M_band & 7) == 0)) ? 1 : 0;
 
+            bool const use_ng_near = (B == 1) && (plan_.o_ring_mask < 0) && (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) &&
+                                     (n_near_ == 1 || n_near_ == 2 || n_near_ == 4) && eff_pack && v_perm_ && half_qk_;
+            if (use_ng_near) {
+                if (c31_ng_host::launch_norm_gemm_near_any_s15(
+                        n_near_, nsh, X, ng_lw, ng_lb, ng_W, ng_B, pq_n, pk_n, ws_shared, ws_o, H, W, stream) != 0) {
+                    return 1;
+                }
+                if (nf > 0 && bs.far_cnt > 0) {
+                    c16_fg_host::launch_w32_band_s15(
+                        nf, fsh_flag, half_qk_, eff_pack, v_perm_,
+                        ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
+                        H, W, 0, M_band, -1, stream);
+                }
+            } else {
             if (c31_ng_host::launch_norm_gemm_k2_s15(
                     X + static_cast<size_t>(bs.p0) * W * 128u,
                     ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream) != 0) {
@@ -643,6 +667,7 @@ public:
                     nsh, half_qk_, eff_pack, v_perm_,
                     ws_shared, pq_n, pk_n, ws_o, H, W,
                     bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
+            }
             }
 
             if (bs.ffn_r1 > bs.ffn_r0) {

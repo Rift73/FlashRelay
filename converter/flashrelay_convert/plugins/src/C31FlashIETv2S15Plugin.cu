@@ -21,6 +21,18 @@ void launch_near_any_s15(
     __half* out, int H, int W, cudaStream_t stream);
 }  // namespace c16_nc_host
 
+namespace c31_ng_host {
+int init_norm_gemm_k2_s15() noexcept;
+int launch_norm_gemm_k2_s15(
+    __half const* X, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half* O, int M,
+    int pack_qk, cudaStream_t stream) noexcept;
+int launch_norm_gemm_near2_s15(
+    int shift, __half const* X, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
+    __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
+}  // namespace c31_ng_host
+
 namespace c24_iet {
 
 static inline size_t align256(size_t n) noexcept { return (n + 255u) & ~static_cast<size_t>(255u); }
@@ -85,6 +97,34 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 #endif
 }
+
+__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y));
+#else
+    *reinterpret_cast<uint2*>(ptr) = v;
+#endif
+}
+__device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
+    uint2 v;
+    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n"
+                 : "=r"(v.x), "=r"(v.y) : "l"(ptr));
+    return v;
+#else
+    return __ldg(reinterpret_cast<uint2 const*>(ptr));
+#endif
+}
+
 __device__ __forceinline__ int swz32_v2(int r, int c8) { return c8 ^ ((r >> 1) & 3); }
 __device__ __forceinline__ uint4 quad_transpose_4x4(unsigned v0, unsigned v1, unsigned v2, unsigned v3, int t) {
     unsigned p0 = (t & 1) ? v0 : v1;
@@ -229,10 +269,12 @@ __global__ __launch_bounds__(256, 4) void iet_v2_pool_desc_kernel(
 }
 
 template <int MODE, bool PACK_QK, bool V_PERM>
-#if __CUDA_ARCH__ == 750
-__global__ __launch_bounds__(512, 1)
-#else
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+__global__ __launch_bounds__(512, (V_PERM && (MODE != 0 || PACK_QK)) ? 2 : 1)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
 __global__ __launch_bounds__(512, (V_PERM && MODE != 0) ? 2 : 1)
+#else
+__global__ __launch_bounds__(512, 1)
 #endif
 void iet_far_v2_kernel(
     __half const* __restrict__ qkvg,
@@ -302,7 +344,7 @@ void iet_far_v2_kernel(
                 if (valid) {
                     float const* k_ptr = k_base + cid * 24;
                     float dot = 0.f;
-                    #pragma unroll
+                    #pragma unroll 4
                     for (int d = 0; d < 24; ++d) dot = fmaf(__ldg(q_ptr + d), __ldg(k_ptr + d), dot);
                     int const cy = cid / tw, cx = cid - cy * tw;
                     float dy = static_cast<float>(cy - qy), dx = static_cast<float>(cx - qx);
@@ -315,7 +357,7 @@ void iet_far_v2_kernel(
             if (lane == 0) {
                 float s0 = -1e30f, s1 = -1e30f, s2 = -1e30f;
                 int i0 = q_tile, i1 = q_tile, i2 = q_tile;
-                #pragma unroll
+                #pragma unroll 1
                 for (int c = 0; c < 16; ++c) {
                     float sc = sm_cand_sc[c];
                     if (sc > -1e29f) insert_top3(sc, sm_cand_id[c], s0, i0, s1, i1, s2, i2);
@@ -435,39 +477,40 @@ void iet_far_v2_kernel(
         int const kt = iter_idx >> 2;
         int const slab = iter_idx & 3;
 
-        #pragma unroll
-        for (int i = tid; i < BN * 8; i += BM * 2) {
-            int const flag = i >> 8;
-            int const u = i & 255;
-            int const r = u >> 2, c = u & 3;
+        if (tid >= 256) {
+            int const u = tid - 256, r = u >> 2, c = u & 3;
             int const loc_k = slab * 64 + r;
             int const mp = sm_kpy[kt][loc_k >> 4] + sm_kpx[kt][loc_k & 15];
-            if (flag == 1) {
-                cp_async_16(&kv[slot][1][r][swz32_v2(r, c) * 8],
-                            PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + ghead * 32 + c * 8))
-                                    : (qkvg + mp * 448 + 192 + ghead * 32 + c * 8));
-            } else if (c < 3) {
-                cp_async_16(&kv[slot][0][r][swz32_v2(r, c) * 8],
-                            PACK_QK ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + c * 8))
-                                    : (qkvg + mp * 448 + 96 + ghead * 24 + c * 8));
-            } else {
-                float const* pk_p = pk_loc + (fhead * 256 + loc_k) * 8;
-                float4 const cl4 = __ldg(reinterpret_cast<float4 const*>(pk_p + 0));
-                float4 const sl4 = __ldg(reinterpret_cast<float4 const*>(pk_p + 4));
-                float4 const rc4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][0]);
-                float4 const rs4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][4]);
-                __half2 h_out[4];
-                h_out[0] = __floats2half2_rn(fmaf(cl4.x, rc4.x, -sl4.x * rs4.x), fmaf(cl4.y, rc4.y, -sl4.y * rs4.y));
-                h_out[1] = __floats2half2_rn(fmaf(cl4.z, rc4.z, -sl4.z * rs4.z), fmaf(cl4.w, rc4.w, -sl4.w * rs4.w));
-                h_out[2] = __floats2half2_rn(fmaf(sl4.x, rc4.x,  cl4.x * rs4.x), fmaf(sl4.y, rc4.y,  cl4.y * rs4.y));
-                h_out[3] = __floats2half2_rn(fmaf(sl4.z, rc4.z,  cl4.z * rs4.z), fmaf(sl4.w, rc4.w,  cl4.w * rs4.w));
-                *reinterpret_cast<uint4*>(&kv[slot][0][r][swz32_v2(r, 3) * 8]) = *reinterpret_cast<uint4*>(h_out);
-            }
+            cp_async_16(&kv[slot][1][r][swz32_v2(r, c) * 8],
+                        PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + ghead * 32 + c * 8))
+                                : (qkvg + mp * 448 + 192 + ghead * 32 + c * 8));
+        } else if (tid < 192) {
+            int const c = tid >> 6, r = tid & 63;
+            int const loc_k = slab * 64 + r;
+            int const mp = sm_kpy[kt][loc_k >> 4] + sm_kpx[kt][loc_k & 15];
+            cp_async_16(&kv[slot][0][r][swz32_v2(r, c) * 8],
+                        PACK_QK ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + c * 8))
+                                : (qkvg + mp * 448 + 96 + ghead * 24 + c * 8));
+        } else {
+            int const r = tid - 192;
+            int const loc_k = slab * 64 + r;
+            float const* pk_p = pk_loc + (fhead * 256 + loc_k) * 8;
+            float4 const cl4 = __ldg(reinterpret_cast<float4 const*>(pk_p + 0));
+            float4 const sl4 = __ldg(reinterpret_cast<float4 const*>(pk_p + 4));
+            float4 const rc4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][0]);
+            float4 const rs4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][4]);
+            __half2 h_out[4];
+            h_out[0] = __floats2half2_rn(fmaf(cl4.x, rc4.x, -sl4.x * rs4.x), fmaf(cl4.y, rc4.y, -sl4.y * rs4.y));
+            h_out[1] = __floats2half2_rn(fmaf(cl4.z, rc4.z, -sl4.z * rs4.z), fmaf(cl4.w, rc4.w, -sl4.w * rs4.w));
+            h_out[2] = __floats2half2_rn(fmaf(sl4.x, rc4.x,  cl4.x * rs4.x), fmaf(sl4.y, rc4.y,  cl4.y * rs4.y));
+            h_out[3] = __floats2half2_rn(fmaf(sl4.z, rc4.z,  cl4.z * rs4.z), fmaf(sl4.w, rc4.w,  cl4.w * rs4.w));
+            *reinterpret_cast<uint4*>(&kv[slot][0][r][swz32_v2(r, 3) * 8]) = *reinterpret_cast<uint4*>(h_out);
         }
         cp_async_commit();
     };
 
     float maxlog0 = -1e30f, maxlog1 = -1e30f, denom0 = 0.f, denom1 = 0.f;
+    float smass0 = 0.f, smass1 = 0.f;
     float acc[4][4] = {};
 
     stage(0, 0);
@@ -589,19 +632,13 @@ void iet_far_v2_kernel(
         }
 
         if constexpr (IS_SEED) {
-            if (t4 == 0) {
-                int const ra = warp * 16 + (lane >> 2);
-                int const rb = ra + 8;
-                int const kt = iter >> 2;
-                if (corr0 != 1.0f) { for (int p = 0; p < kt; ++p) tsum[p][ra] *= corr0; }
-                if (corr1 != 1.0f) { for (int p = 0; p < kt; ++p) tsum[p][rb] *= corr1; }
-                if ((iter & 3) == 0) {
-                    tsum[kt][ra] = sum0;
-                    tsum[kt][rb] = sum1;
-                } else {
-                    tsum[kt][ra] = fmaf(tsum[kt][ra], corr0, sum0);
-                    tsum[kt][rb] = fmaf(tsum[kt][rb], corr1, sum1);
-                }
+            int const kt = iter >> 2;
+            if (kt == t4) {
+                smass0 = fmaf(smass0, corr0, sum0);
+                smass1 = fmaf(smass1, corr1, sum1);
+            } else if (kt > t4) {
+                smass0 *= corr0;
+                smass1 *= corr1;
             }
         }
 
@@ -631,7 +668,7 @@ void iet_far_v2_kernel(
             float2 yf = __half22float2(yh[k]), gf = __half22float2(gh[k]);
             yh[k] = __floats2half2_rn(yf.x / (1.0f + __expf(-gf.x)), yf.y / (1.0f + __expf(-gf.y)));
         }
-        *reinterpret_cast<uint4*>(out + mp * 128 + ghead * 32 + t4 * 8) = yq;
+        st_u4_cs(out + mp * 128 + ghead * 32 + t4 * 8, yq);
     };
     if constexpr (V_PERM) {
         unsigned o0[4];
@@ -662,13 +699,8 @@ void iet_far_v2_kernel(
     }
 
     if constexpr (IS_SEED) {
-        if (t4 == 0) {
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                tsum[p][r0] *= inv0;
-                tsum[p][r1] *= inv1;
-            }
-        }
+        tsum[t4][r0] = smass0 * inv0;
+        tsum[t4][r1] = smass1 * inv1;
         __syncthreads();
         if (warp < 4) {
             float tot = 0.f;
@@ -945,17 +977,265 @@ static C31IETv2S15Creator<1, 0> g_iet_k2_creator;
 static C31IETv2S15Creator<0, 1> g_iet_v_creator;
 static C31IETv2S15Creator<1, 1> g_iet_k2v_creator;
 
+
+// Fused NormGemm + IETv2 Bifocal plugin (C31SuperIETBlock_TRT):
+//   - On low-L2 SM80+ (e.g. RTX 3080): runs norm_gemm_near2_fused_kernel (writes Far QKVG + Near O)
+//     followed directly by IET descriptor pool + iet_far_v2 on a single stream!
+//   - On large-L2 (RTX 4080/5090), SM75, or unpacked-QK (M%8!=0): runs exact NormGemm + aux_stream IET Far + Near!
+class C31SuperIETBlockPlugin final : public IPluginV3,
+                                     public IPluginV3OneCore,
+                                     public IPluginV3OneBuild,
+                                     public IPluginV3OneRuntime {
+    int near_shift_, mode_, emit_ids_, pack_qk_{1}, v_perm_{1}, hwc8_{1};
+    int l2_bytes_{64 * 1024 * 1024}, sm_major_{0};
+    PluginField f_[6];
+    PluginFieldCollection fc_{6, f_};
+    cudaStream_t aux_stream_{nullptr};
+    cudaEvent_t ev_start_{nullptr}, ev_done_{nullptr};
+
+public:
+    C31SuperIETBlockPlugin(int near_shift, int mode, int emit_ids, int pqk = 1, int vp = 1, int hwc8 = 1)
+        : near_shift_(near_shift), mode_(mode), emit_ids_(emit_ids), pack_qk_(pqk), v_perm_(vp), hwc8_(hwc8) {
+        f_[0] = {"near_shift", &near_shift_, PluginFieldType::kINT32, 1};
+        f_[1] = {"mode",       &mode_,       PluginFieldType::kINT32, 1};
+        f_[2] = {"emit_ids",   &emit_ids_,   PluginFieldType::kINT32, 1};
+        f_[3] = {"pack_qk",    &pack_qk_,    PluginFieldType::kINT32, 1};
+        f_[4] = {"v_perm",     &v_perm_,     PluginFieldType::kINT32, 1};
+        f_[5] = {"hwc8",       &hwc8_,       PluginFieldType::kINT32, 1};
+    }
+    ~C31SuperIETBlockPlugin() noexcept override {
+        if (aux_stream_) cudaStreamDestroy(aux_stream_);
+        if (ev_start_)   cudaEventDestroy(ev_start_);
+        if (ev_done_)    cudaEventDestroy(ev_done_);
+    }
+    IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
+        if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
+        if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
+        if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
+        return nullptr;
+    }
+    IPluginV3* clone() noexcept override {
+        return new (std::nothrow) C31SuperIETBlockPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_, hwc8_);
+    }
+    char const* getPluginName() const noexcept override { return "C31SuperIETBlock_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+
+    int32_t getNbOutputs() const noexcept override {
+        if (mode_ == 0) return 3;
+        if (mode_ == 1) return emit_ids_ ? 2 : 1;
+        return 1;
+    }
+    int32_t getOutputDataTypes(DataType* out, int32_t nb, DataType const*, int32_t) const noexcept override {
+        int32_t need = getNbOutputs();
+        if (nb < need) return 1;
+        out[0] = DataType::kHALF;
+        if (mode_ == 0) {
+            out[1] = DataType::kINT32;
+            out[2] = DataType::kFLOAT;
+        } else if (mode_ == 1 && emit_ids_) {
+            out[1] = DataType::kINT32;
+        }
+        return 0;
+    }
+    int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t,
+                            DimsExprs* out, int32_t, IExprBuilder& eb) noexcept override {
+        out[0] = in[0];
+        if (mode_ == 0 || (mode_ == 1 && emit_ids_)) {
+            auto const* th_e = eb.operation(DimensionOperation::kCEIL_DIV, *in[0].d[hwc8_ ? 2 : 1], *eb.constant(16));
+            auto const* tw_e = eb.operation(DimensionOperation::kCEIL_DIV, *in[0].d[hwc8_ ? 3 : 2], *eb.constant(16));
+            auto const* nt_e = eb.operation(DimensionOperation::kPROD, *th_e, *tw_e);
+            out[1].nbDims = 3;
+            out[1].d[0] = eb.constant(2);
+            out[1].d[1] = nt_e;
+            out[1].d[2] = eb.constant(4);
+            if (mode_ == 0) {
+                out[2].nbDims = 3;
+                out[2].d[0] = eb.constant(2);
+                out[2].d[1] = nt_e;
+                out[2].d[2] = eb.constant(4);
+            }
+        }
+        return 0;
+    }
+    bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t) noexcept override {
+        auto const req = (hwc8_ && (pos == 0 || pos == nbIn)) ? TensorFormat::kHWC8 : TensorFormat::kLINEAR;
+        if (io[pos].desc.format != req) return false;
+        if (pos < nbIn) {
+            if (pos <= 7) return io[pos].desc.type == DataType::kHALF;
+            if (pos == 8 || pos == 9) return io[pos].desc.type == DataType::kFLOAT;
+            if (pos == 10) return io[pos].desc.type == DataType::kINT32;
+            if (pos == 11) return io[pos].desc.type == DataType::kFLOAT;
+            return false;
+        }
+        int const opos = pos - nbIn;
+        if (opos == 0) return io[pos].desc.type == DataType::kHALF;
+        if (opos == 1) return io[pos].desc.type == DataType::kINT32;
+        if (opos == 2) return io[pos].desc.type == DataType::kFLOAT;
+        return false;
+    }
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t nbIn, DynamicPluginTensorDesc const*, int32_t nbOut) noexcept override {
+        int const req_in = (mode_ == 0) ? 10 : (mode_ == 1 ? 12 : 11);
+        if (!in || nbIn != req_in || nbOut != getNbOutputs()) return 1;
+        if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[hwc8_ ? 1 : 3] != 128) return 1;
+        return 0;
+    }
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override {
+        int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+        int64_t maxH = in[0].max.d[hd] > 0 ? in[0].max.d[hd] : in[0].desc.dims.d[hd];
+        int64_t maxW = in[0].max.d[wd] > 0 ? in[0].max.d[wd] : in[0].desc.dims.d[wd];
+        if (maxH <= 0 || maxW <= 0) return 0;
+        size_t const qkvg_bytes = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 448u * sizeof(__half));
+        size_t desc_bytes = 0;
+        if (mode_ != 2) {
+            size_t const max_nt = static_cast<size_t>((maxH + 15) / 16) * static_cast<size_t>((maxW + 15) / 16);
+            desc_bytes = align256(2 * 2 * max_nt * 24 * sizeof(float));
+        }
+        return qkvg_bytes + desc_bytes;
+    }
+    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
+        {
+            int dev = 0, l2 = 64 * 1024 * 1024, maj = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess) {
+                cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            }
+            l2_bytes_ = (l2 > 0) ? l2 : (64 * 1024 * 1024);
+            sm_major_ = maj;
+        }
+        if (c31_ng_host::init_norm_gemm_k2_s15() != 0) return 1;
+        static int siet_carve_done = 0;
+        if (!siet_carve_done) {
+            cudaFuncSetAttribute(iet_far_v2_kernel<0, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(iet_far_v2_kernel<1, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(iet_far_v2_kernel<2, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            siet_carve_done = 1;
+        }
+        if (!aux_stream_) {
+            cudaStream_t st = nullptr;
+            cudaEvent_t es = nullptr, ed = nullptr;
+            if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&es, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ed, cudaEventDisableTiming) != cudaSuccess) {
+                if (ed) cudaEventDestroy(ed);
+                if (es) cudaEventDestroy(es);
+                if (st) cudaStreamDestroy(st);
+                return 1;
+            }
+            aux_stream_ = st;
+            ev_start_ = es;
+            ev_done_ = ed;
+        }
+        return 0;
+    }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+
+    int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
+                    void* const* out, void* workspace, cudaStream_t stream) noexcept override {
+        int const H = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 2 : 1]);
+        int const W = static_cast<int>(inDesc[0].dims.d[hwc8_ ? 3 : 2]);
+        int const th = (H + 15) / 16, tw = (W + 15) / 16;
+        int const M = H * W;
+        int const eff_pack_qk = (pack_qk_ && ((M & 7) == 0)) ? 1 : 0;
+
+        auto const* X       = static_cast<__half const*>(in[0]);
+        auto const* ng_lw   = static_cast<__half const*>(in[1]);
+        auto const* ng_lb   = static_cast<__half const*>(in[2]);
+        auto const* ng_W    = static_cast<__half const*>(in[3]);
+        auto const* ng_B    = static_cast<__half const*>(in[4]);
+        auto const* pqn     = static_cast<__half const*>(in[5]);
+        auto const* pkn     = static_cast<__half const*>(in[6]);
+        auto const* pq_loc  = static_cast<__half const*>(in[7]);
+        auto const* pk_loc  = static_cast<float  const*>(in[8]);
+        auto const* freq_in = static_cast<float  const*>(in[9]);
+        auto* yo = static_cast<__half*>(out[0]);
+
+        size_t const qkvg_bytes = align256(static_cast<size_t>(M) * 448u * sizeof(__half));
+        auto* qkvg_ws = static_cast<__half*>(workspace);
+        void* desc_ws = static_cast<char*>(workspace) + qkvg_bytes;
+
+        void const* iet_in[8] = {
+            qkvg_ws, in[5], in[6], in[7], in[8], in[9],
+            (mode_ != 0) ? in[10] : nullptr,
+            (mode_ == 1) ? in[11] : nullptr
+        };
+
+        bool const use_ng_near2 = (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) && eff_pack_qk && v_perm_;
+        if (use_ng_near2) {
+            if (c31_ng_host::launch_norm_gemm_near2_s15(
+                    near_shift_ ? 4 : 0, X, ng_lw, ng_lb, ng_W, ng_B, pqn, pkn, qkvg_ws, yo, H, W, stream) != 0) {
+                return 1;
+            }
+            launch_iet_far<true, true>(mode_, emit_ids_, H, W, th, tw, qkvg_ws, pq_loc, pk_loc, freq_in, desc_ws, iet_in, out, yo, stream);
+            return cudaGetLastError() == cudaSuccess ? 0 : 1;
+        }
+
+        if (c31_ng_host::launch_norm_gemm_k2_s15(X, ng_lw, ng_lb, ng_W, ng_B, qkvg_ws, M, eff_pack_qk, stream) != 0) {
+            return 1;
+        }
+        if (cudaEventRecord(ev_start_, stream) != cudaSuccess) return 1;
+        if (cudaStreamWaitEvent(aux_stream_, ev_start_, 0) != cudaSuccess) return 1;
+
+        if (eff_pack_qk && v_perm_)      launch_iet_far<true,  true >(mode_, emit_ids_, H, W, th, tw, qkvg_ws, pq_loc, pk_loc, freq_in, desc_ws, iet_in, out, yo, aux_stream_);
+        else if (eff_pack_qk)            launch_iet_far<true,  false>(mode_, emit_ids_, H, W, th, tw, qkvg_ws, pq_loc, pk_loc, freq_in, desc_ws, iet_in, out, yo, aux_stream_);
+        else if (v_perm_)                launch_iet_far<false, true >(mode_, emit_ids_, H, W, th, tw, qkvg_ws, pq_loc, pk_loc, freq_in, desc_ws, iet_in, out, yo, aux_stream_);
+        else                             launch_iet_far<false, false>(mode_, emit_ids_, H, W, th, tw, qkvg_ws, pq_loc, pk_loc, freq_in, desc_ws, iet_in, out, yo, aux_stream_);
+        c16_nc_host::launch_near_any_s15(2, near_shift_ ? 4 : 0, eff_pack_qk, v_perm_, qkvg_ws, pqn, pkn, yo, H, W, stream);
+
+        if (cudaEventRecord(ev_done_, aux_stream_) != cudaSuccess) return 1;
+        if (cudaStreamWaitEvent(stream, ev_done_, 0) != cudaSuccess) return 1;
+        return cudaGetLastError() == cudaSuccess ? 0 : 1;
+    }
+};
+
+class C31SuperIETBlockCreator final : public IPluginCreatorV3One {
+    PluginField f_[6];
+    PluginFieldCollection fc_{6, f_};
+public:
+    C31SuperIETBlockCreator() {
+        f_[0] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
+        f_[1] = {"mode",       nullptr, PluginFieldType::kINT32, 1};
+        f_[2] = {"emit_ids",   nullptr, PluginFieldType::kINT32, 1};
+        f_[3] = {"pack_qk",    nullptr, PluginFieldType::kINT32, 1};
+        f_[4] = {"v_perm",     nullptr, PluginFieldType::kINT32, 1};
+        f_[5] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
+    }
+    char const* getPluginName() const noexcept override { return "C31SuperIETBlock_TRT"; }
+    char const* getPluginVersion() const noexcept override { return "1"; }
+    char const* getPluginNamespace() const noexcept override { return ""; }
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
+        int ns = 0, md = 0, em = 1, pqk = 1, vp = 1, hwc8 = 1;
+        if (fc) {
+            for (int32_t i = 0; i < fc->nbFields; ++i) {
+                int v = *static_cast<int const*>(fc->fields[i].data);
+                if (!std::strcmp(fc->fields[i].name, "near_shift")) ns = v;
+                else if (!std::strcmp(fc->fields[i].name, "mode")) md = v;
+                else if (!std::strcmp(fc->fields[i].name, "emit_ids")) em = v;
+                else if (!std::strcmp(fc->fields[i].name, "pack_qk")) pqk = v;
+                else if (!std::strcmp(fc->fields[i].name, "v_perm")) vp = v;
+                else if (!std::strcmp(fc->fields[i].name, "hwc8")) hwc8 = v;
+            }
+        }
+        return new (std::nothrow) C31SuperIETBlockPlugin(ns, md, em, pqk, vp, hwc8);
+    }
+};
+
+static C31SuperIETBlockCreator g_super_iet_creator;
+
 void collect_creators(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx) noexcept {
     dst[idx++] = &g_iet_v2_creator;
     dst[idx++] = &g_iet_k2_creator;
     dst[idx++] = &g_iet_v_creator;
     dst[idx++] = &g_iet_k2v_creator;
+    dst[idx++] = &g_super_iet_creator;
 }
 }  // namespace c24_iet
 
 #ifndef RD_UNIFIED_PLUGIN_LIB
 extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    static nvinfer1::IPluginCreatorInterface* cs[4];
+    static nvinfer1::IPluginCreatorInterface* cs[5];
     int32_t idx = 0;
     c24_iet::collect_creators(cs, idx);
     nb = idx;
