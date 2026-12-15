@@ -64,7 +64,19 @@ def _selective_checkpoint_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -
     return CheckpointPolicy.PREFER_RECOMPUTE
 
 
-def _run_selective_ckpt(fn: Any, *args: Any) -> Any:
+def _private_checkpoint_policy(ctx: Any, op: Any, *args: Any, **kwargs: Any) -> CheckpointPolicy:
+    # The first detail block consumes a mix of two normalized feature maps.
+    # Compiled recomputation can round that mix differently. Keep its QKVG
+    # projection paired with the saved attention output and logsumexp, or
+    # sharp attention can overflow in backward even with a finite loss.
+    if op is torch.ops.aten.addmm.default and len(args) >= 3 and args[2].shape[1] == 448:
+        return CheckpointPolicy.MUST_SAVE
+    if op is torch.ops.aten.mm.default and len(args) >= 2 and args[1].shape[1] == 448:
+        return CheckpointPolicy.MUST_SAVE
+    return _selective_checkpoint_policy(ctx, op, *args, **kwargs)
+
+
+def _run_selective_ckpt(fn: Any, *args: Any, policy: Any = _selective_checkpoint_policy) -> Any:
     first = args[0]
     ctx_mgr: Any = nullcontext()
     if not torch.compiler.is_compiling() and torch.is_autocast_enabled(first.device.type):
@@ -78,7 +90,7 @@ def _run_selective_ckpt(fn: Any, *args: Any) -> Any:
             fn,
             *args,
             use_reentrant=False,
-            context_fn=partial(create_selective_checkpoint_contexts, _selective_checkpoint_policy),
+            context_fn=partial(create_selective_checkpoint_contexts, policy),
         )
 
 
@@ -856,7 +868,11 @@ def forward_train(model: Any, x: Tensor, check: bool, helpers: Any) -> Tensor:
     src = (helpers._SQRT_7_8 * ng + helpers._SQRT_1_8 * pi_nh).to(g_state.dtype)
 
     if check:
-        p1 = _run_selective_ckpt(partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound, helpers=helpers), src)
+        p1 = _run_selective_ckpt(
+            partial(_fast_bifocal_block, model.priv_block, amp_bound=amp_bound, helpers=helpers),
+            src,
+            policy=_private_checkpoint_policy if torch.compiler.is_compiling() else _selective_checkpoint_policy,
+        )
         p_out = _run_selective_ckpt(partial(_fast_bifocal_block, model.priv_block_2, amp_bound=amp_bound, helpers=helpers), p1)
     else:
         z1, f1 = _fast_bifocal_block_body(
