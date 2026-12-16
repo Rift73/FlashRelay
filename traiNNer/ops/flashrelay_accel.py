@@ -152,34 +152,51 @@ def _sm_major(dev: torch.device) -> int:
     return val
 
 
-def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, scale: float) -> Tensor:
+def _packed_sdpa(q: Tensor, k: Tensor, v: Tensor, blk: Any) -> Tensor:
     """Flatten multi-head SDPA [N, H, L, D] -> [N*H, 1, L, D] and pick optimal backend."""
     n, h, lq, d = q.shape
     lk = k.shape[2]
+    scale = float(blk.scale)
+
+    v_mean: Tensor | None = None
+    if blk.training:
+        # Center K and V per head in higher precision to eliminate shared-offset cancellation
+        # roundoff in attention backward across all backends (FA2, cuDNN, CUTLASS, W8 CUDA).
+        calc_dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
+        k_mean = k.mean(dim=-2, keepdim=True, dtype=calc_dtype)
+        v_mean = v.mean(dim=-2, keepdim=True, dtype=calc_dtype)
+        k = (k - k_mean).to(k.dtype)
+        v = (v - v_mean).to(v.dtype)
+
     if q.is_cuda and lq == 64 and lk == 64 and d == 32 and q.dtype in (torch.bfloat16, torch.float16):
         major = _sm_major(q.device)
         if 8 <= major < 10:
             # Custom FlashAttention-style 64x64x32 mma.m16n8k16 fwd+bwd (zero atomics, ~2.2-3.4x faster than CUTLASS/FA2!)
             out = fops.w8_flash_attn(
-                q.reshape(n * h, 64, 32), k.reshape(n * h, 64, 32), v.reshape(n * h, 64, 32), float(scale)
-            )
-            return out.reshape(n, h, 64, 32)
+                q.reshape(n * h, 64, 32), k.reshape(n * h, 64, 32), v.reshape(n * h, 64, 32), scale
+            ).reshape(n, h, 64, 32)
+            return (out + v_mean).to(out.dtype) if v_mean is not None else out
         if major < 8:
             # Turing (SM75): CUTLASS EFFICIENT_ATTENTION avoids FA2 unavailability / slow fallback
             if h == 1 or (n * h) > 65535:
                 with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-                    return F.scaled_dot_product_attention(q, k, v, scale=scale)
-            q2 = q.reshape(n * h, 1, lq, d)
-            k2 = k.reshape(n * h, 1, lk, d)
-            v2 = v.reshape(n * h, 1, lk, d)
-            with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
-                return F.scaled_dot_product_attention(q2, k2, v2, scale=scale).reshape(n, h, lq, d)
+                    out = F.scaled_dot_product_attention(q, k, v, scale=scale)
+            else:
+                q2 = q.reshape(n * h, 1, lq, d)
+                k2 = k.reshape(n * h, 1, lk, d)
+                v2 = v.reshape(n * h, 1, lk, d)
+                with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+                    out = F.scaled_dot_product_attention(q2, k2, v2, scale=scale).reshape(n, h, lq, d)
+            return (out + v_mean).to(out.dtype) if v_mean is not None else out
+
     if h == 1 or (n * h) > 65535:
-        return F.scaled_dot_product_attention(q, k, v, scale=scale)
-    q2 = q.reshape(n * h, 1, lq, d)
-    k2 = k.reshape(n * h, 1, lk, d)
-    v2 = v.reshape(n * h, 1, lk, d)
-    return F.scaled_dot_product_attention(q2, k2, v2, scale=scale).reshape(n, h, lq, d)
+        out = F.scaled_dot_product_attention(q, k, v, scale=scale)
+    else:
+        q2 = q.reshape(n * h, 1, lq, d)
+        k2 = k.reshape(n * h, 1, lk, d)
+        v2 = v.reshape(n * h, 1, lk, d)
+        out = F.scaled_dot_product_attention(q2, k2, v2, scale=scale).reshape(n, h, lq, d)
+    return (out + v_mean).to(out.dtype) if v_mean is not None else out
 
 
 def _fast_conv2d_nhwc(conv: nn.Conv2d, x_nhwc: Tensor) -> Tensor:
@@ -374,7 +391,7 @@ def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, h
         q_n, k_n, v_n, q_f, _kf, _vf, gate = fops.bifocal_pack_std(
             qkvg, pq_n, pk_n, empty, empty, blk.n_near, blk.near_shift, 0
         )
-        o_n = _packed_sdpa(q_n, k_n, v_n, blk.scale)
+        o_n = _packed_sdpa(q_n, k_n, v_n, blk)
         o_gated = fops.bifocal_unpack_gate_std(o_n, q_f, gate, blk.n_near, blk.near_shift, 0)
     else:
         pq_f, pk_f = _fast_factors_rect(blk.far_pos, 32, 32, amp_bound)
@@ -383,18 +400,18 @@ def _fast_bifocal_block_body(blk: Any, x: Tensor, y: Tensor, amp_bound: float, h
             q_n, k_n, v_n, q_c, k_c, v_c, q_e, k_e, v_e, q_i, k_i, v_i, gate = fops.bifocal_pack_w32compact(
                 qkvg, pq_n, pk_n, pq_f, pk_f, blk.n_near, blk.near_shift
             )
-            o_n = _packed_sdpa(q_n, k_n, v_n, blk.scale)
-            o_c = _packed_sdpa(q_c, k_c, v_c, blk.scale)
-            o_e = _packed_sdpa(q_e, k_e, v_e, blk.scale)
-            o_i = _packed_sdpa(q_i, k_i, v_i, blk.scale)
+            o_n = _packed_sdpa(q_n, k_n, v_n, blk)
+            o_c = _packed_sdpa(q_c, k_c, v_c, blk)
+            o_e = _packed_sdpa(q_e, k_e, v_e, blk)
+            o_i = _packed_sdpa(q_i, k_i, v_i, blk)
             o_gated = fops.bifocal_unpack_gate_w32compact(o_n, o_c, o_e, o_i, gate, blk.n_near, blk.near_shift)
         else:
             fsh = 16 if blk.far_shift else 0
             q_n, k_n, v_n, q_f, k_f, v_f, gate = fops.bifocal_pack_std(
                 qkvg, pq_n, pk_n, pq_f, pk_f, blk.n_near, blk.near_shift, fsh
             )
-            o_n = _packed_sdpa(q_n, k_n, v_n, blk.scale)
-            o_f = _packed_sdpa(q_f, k_f, v_f, blk.scale)
+            o_n = _packed_sdpa(q_n, k_n, v_n, blk)
+            o_f = _packed_sdpa(q_f, k_f, v_f, blk)
             o_gated = fops.bifocal_unpack_gate_std(o_n, o_f, gate, blk.n_near, blk.near_shift, fsh)
 
     proj_out = _fast_linear(o_gated, blk.proj.weight, blk.proj.bias)
@@ -445,17 +462,18 @@ def _fast_route_seed_tiles(dq: Tensor, dk: Tensor, th: int, tw: int, helpers: An
 
 
 @torch.no_grad()
-def _fast_compute_tile_masses(q_full: Tensor, k_full: Tensor, scale: float, chunk_tiles: int = 256) -> Tensor:
-    del chunk_tiles
-    if q_full.is_cuda and q_full.dtype in (torch.bfloat16, torch.float16):
-        return fops.iet_qk_to_masses(q_full, k_full, float(scale))
+def _fast_compute_tile_masses(q_full: Tensor, k_full: Tensor, scale: float, chunk_tiles: int = 128) -> Tensor:
     m_tot = q_full.shape[0]
     masses = torch.empty((m_tot, 4), device=q_full.device, dtype=torch.float32)
-    for s in range(0, m_tot, 256):
-        e = min(s + 256, m_tot)
-        qc = q_full[s:e] * scale
-        kc = k_full[s:e]
-        scores = torch.bmm(qc, kc.transpose(1, 2)).view(e - s, 256, 4, 256)
+    for s in range(0, m_tot, chunk_tiles):
+        e = min(s + chunk_tiles, m_tot)
+        # All four donor tiles compete in one softmax. A reduced-precision
+        # score matrix can erase their differences or overflow before logsumexp.
+        with torch.autocast(device_type=q_full.device.type, enabled=False):
+            qc = q_full[s:e].float() * scale
+            kc = k_full[s:e].float()
+            kc = kc - kc.mean(dim=1, keepdim=True)
+            scores = torch.bmm(qc, kc.transpose(1, 2)).view(e - s, 256, 4, 256)
         masses[s:e] = fops.iet_scores_to_masses(scores)
     return masses
 
@@ -471,8 +489,8 @@ def _fast_iet_block_inner(blk: Any, x: Tensor, tile_ids: Tensor, amp_bound: floa
     q_n, k_n, v_n, q_iet, k_iet, v_iet, gate = fops.iet_pack_rot(
         qkvg, tile_ids, pq_n, pk_n, pq_loc, pk_loc, cy, sy, cx, sx, blk.n_near, blk.near_shift
     )
-    o_n = _packed_sdpa(q_n, k_n, v_n, blk.scale)
-    o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk.scale)
+    o_n = _packed_sdpa(q_n, k_n, v_n, blk)
+    o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk)
     o_gated = fops.iet_unpack_gate(o_n, o_i, gate, blk.n_near, blk.near_shift)
     proj_out = _fast_linear(o_gated, blk.proj.weight, blk.proj.bias)
     w2, w_gain2 = _ln_weight_and_gain(blk.norm2)
@@ -515,8 +533,8 @@ def _fast_iet_block_body(
     q_n, k_n, v_n, q_iet, k_iet, v_iet, gate = fops.iet_pack_rot(
         qkvg, tile_ids, pq_n, pk_n, pq_loc, pk_loc, cy, sy, cx, sx, blk.n_near, blk.near_shift
     )
-    o_n = _packed_sdpa(q_n, k_n, v_n, blk.scale)
-    o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk.scale)
+    o_n = _packed_sdpa(q_n, k_n, v_n, blk)
+    o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk)
 
     out_seed_state = seed_state
     if role == "seed":
@@ -581,8 +599,8 @@ def _fast_iet_block(
                 q_n, k_n, v_n, q_iet, k_iet, v_iet, gate = fops.iet_pack_rot(
                     qkvg, t_ids, pq_n, pk_n, pq_loc, pk_loc, cy, sy, cx, sx, blk.n_near, blk.near_shift
                 )
-                o_n = _packed_sdpa(q_n, k_n, v_n, blk.scale)
-                o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk.scale)
+                o_n = _packed_sdpa(q_n, k_n, v_n, blk)
+                o_i = _packed_sdpa(q_iet, k_iet, v_iet, blk)
                 if role == "seed" and box[1] is seed_state:
                     with torch.no_grad():
                         masses = _fast_compute_tile_masses(q_iet.squeeze(1), k_iet.squeeze(1), blk.scale).reshape(

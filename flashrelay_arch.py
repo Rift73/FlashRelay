@@ -463,6 +463,21 @@ class BifocalBlock(nn.Module):
             qkvg = F.linear(y, w_eff, self.qkvg.bias)
         return _qk_bound_norm(qkvg) if self.qk_norm else qkvg
 
+    def attention(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        if not self.training:
+            return F.scaled_dot_product_attention(q, k, v, scale=self.scale)
+
+        # A shared key offset cancels in softmax. Large common K and V offsets
+        # amplify roundoff in SDPA backward, even with finite outputs. Center
+        # each head over its keys and restore the value mean after attention.
+        dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
+        k_mean = k.mean(dim=-2, keepdim=True, dtype=dtype)
+        v_mean = v.mean(dim=-2, keepdim=True, dtype=dtype)
+        centered = F.scaled_dot_product_attention(
+            q, (k - k_mean).to(k.dtype), (v - v_mean).to(v.dtype), scale=self.scale
+        )
+        return (centered + v_mean).to(centered.dtype)
+
     def _attend_near(self, q_c: Tensor, k_c: Tensor, v: Tensor, h: int, w: int) -> Tensor:
         bsz = q_c.shape[0]
         nn_h = self.n_near
@@ -482,8 +497,8 @@ class BifocalBlock(nn.Module):
         pq, pk = self.near_pos.factors_rect(8, 8)
         pq = pq.to(q_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
         pk = pk.to(k_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
-        out = F.scaled_dot_product_attention(
-            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w, scale=self.scale
+        out = self.attention(
+            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w
         )
         out = out.view(bsz, nh, nw, nn_h, 8, 8, 32).permute(0, 1, 4, 2, 5, 3, 6).reshape(bsz, hp, wp, nn_h * 32)
         if pt or pb or pl or pr:
@@ -511,8 +526,8 @@ class BifocalBlock(nn.Module):
         pq, pk = self.far_pos.factors_rect(32, 32)
         pq = pq.to(q_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
         pk = pk.to(k_w.dtype).unsqueeze(0).expand(nwin, -1, -1, -1)
-        out = F.scaled_dot_product_attention(
-            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w, scale=self.scale
+        out = self.attention(
+            torch.cat((q_w, pq), dim=-1), torch.cat((k_w, pk), dim=-1), v_w
         )
         out = out.view(bsz, nh, nw, nf_h, 32, 32, 32).permute(0, 1, 4, 2, 5, 3, 6).reshape(bsz, hp, wp, nf_h * 32)
         if pt or pb or pl or pr:
@@ -780,13 +795,21 @@ def _attend_far_iet(
     q_full = torch.cat((q_t, pq_exp), dim=-1).reshape(bn * nt, 1, 256, 32)
     k_full = torch.cat((k_sel, pk_rot), dim=-1).reshape(bn * nt, 1, 1024, 32)
     v_full = v_sel.reshape(bn * nt, 1, 1024, 32)
-    out = F.scaled_dot_product_attention(q_full, k_full, v_full, scale=blk.scale)
+    out = blk.attention(q_full, k_full, v_full)
 
     out_seed_state = seed_state
     if role == "seed":
-        masses = _compute_tile_masses(
-            q_full.squeeze(1), k_full.squeeze(1).view(bn * nt, 4, 256, 32), blk.scale
-        ).reshape(bsz, nf, nt, 4)
+        # Validation can inherit training AMP. Keep its route scores finite too.
+        stable = blk.training or torch.is_autocast_enabled(q_full.device.type)
+        with torch.autocast(device_type=q_full.device.type, enabled=False) if stable else nullcontext():
+            keys = k_full.squeeze(1)
+            if stable:
+                # Use one offset across all four donors to preserve their relative scores.
+                keys = keys.float()
+                keys = keys - keys.mean(dim=1, keepdim=True)
+            masses = _compute_tile_masses(
+                q_full.squeeze(1), keys.view(bn * nt, 4, 256, 32), blk.scale
+            ).reshape(bsz, nf, nt, 4)
         out_seed_state = (tile_ids, masses)
 
     out = out.view(bsz, nf, th, tw, 16, 16, 32).permute(0, 2, 4, 3, 5, 1, 6).reshape(bsz, hp, wp, nf * 32)
