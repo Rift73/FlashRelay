@@ -31,6 +31,7 @@ SOURCES = (
     "C31FlashATDSwizzlePlugin.cu",
     "C31FlashIETv2S15Plugin.cu",
     "C31RMSCondPlugin.cu",
+    "C31SmoothQueryW32Plugin.cu",
     "C31SpatialFFNS15_K5Plugin.cu",
     "C31SuperBlockS15Plugin.cu",
     "C31SuperBifocalS15Plugin.cu",

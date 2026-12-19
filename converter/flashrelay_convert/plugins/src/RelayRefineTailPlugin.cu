@@ -276,12 +276,19 @@ void rr_tail_out_kernel(
     st_u4_cs(reinterpret_cast<uint4*>(in_conv_in + pix * 64) + g, out_v);
 }
 
+__device__ __forceinline__ float rr_tail_act(float x, float linear_blend) {
+    float const gx = exact_gelu(x);
+    return (linear_blend == 0.0f) ? gx : fmaf(1.0f - linear_blend, gx, linear_blend * x);
+}
+
+template <bool HAS_V3>
 __global__ __launch_bounds__(256, 4)
 void rr_tail_out_source_kernel(
     __half const* __restrict__ raw_t, __half const* __restrict__ full,
     __half const* __restrict__ sp0, __half const* __restrict__ sp1, __half const* __restrict__ G,
+    float const* __restrict__ origin_bias,
     __half* __restrict__ t_act, __half* __restrict__ p_bar, __half* __restrict__ src_out, int H, int W,
-    float tail_scale = 1.0f) {
+    float tail_scale = 1.0f, float linear_blend = 0.0f) {
     constexpr int NUM_WARPS = 8;
     __shared__ __half sm_p[NUM_WARPS][4][16];
     __shared__ float sm_k[NUM_WARPS][4][32];
@@ -326,9 +333,21 @@ void rr_tail_out_source_kernel(
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             float2 const a = __half22float2(h0[k]), b = __half22float2(h1[k]);
-            __half2 const hv = __floats2half2_rn(
-                0.5f * (exact_gelu(a.x * tail_scale) + exact_gelu(b.x * tail_scale)),
-                0.5f * (exact_gelu(a.y * tail_scale) + exact_gelu(b.y * tail_scale)));
+            __half2 hv;
+            if constexpr (HAS_V3) {
+                int const c0 = g * 8 + k * 2;
+                float const b0x = origin_bias ? __ldg(origin_bias + c0) : 0.0f;
+                float const b0y = origin_bias ? __ldg(origin_bias + c0 + 1) : 0.0f;
+                float const b1x = origin_bias ? __ldg(origin_bias + 32 + c0) : 0.0f;
+                float const b1y = origin_bias ? __ldg(origin_bias + 32 + c0 + 1) : 0.0f;
+                hv = __floats2half2_rn(
+                    0.5f * (rr_tail_act(fmaf(a.x, tail_scale, b0x), linear_blend) + rr_tail_act(fmaf(b.x, tail_scale, b1x), linear_blend)),
+                    0.5f * (rr_tail_act(fmaf(a.y, tail_scale, b0y), linear_blend) + rr_tail_act(fmaf(b.y, tail_scale, b1y), linear_blend)));
+            } else {
+                hv = __floats2half2_rn(
+                    0.5f * (exact_gelu(a.x * tail_scale) + exact_gelu(b.x * tail_scale)),
+                    0.5f * (exact_gelu(a.y * tail_scale) + exact_gelu(b.y * tail_scale)));
+            }
             ho[k] = hv;
             if (g < 2) {
                 float2 const fv = __half22float2(hv);
@@ -401,13 +420,14 @@ void rr_tail_out_source_kernel(
     st_u2_cs(reinterpret_cast<uint2*>(src_out + tile * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&lo), *reinterpret_cast<unsigned const*>(&hi)));
 }
 
-template <bool RAW_NHWC>
+template <bool RAW_NHWC, bool HAS_V3>
 __global__ __launch_bounds__(256, 4)
 void rr_tail_out_source_fp32_kernel(
     float const* __restrict__ raw_t, __half const* __restrict__ full,
     __half const* __restrict__ sp0, __half const* __restrict__ sp1, __half const* __restrict__ G,
+    float const* __restrict__ origin_bias,
     __half* __restrict__ t_act, __half* __restrict__ p_bar, __half* __restrict__ src_out, int H, int W,
-    float tail_scale = 1.0f) {
+    float tail_scale = 1.0f, float linear_blend = 0.0f) {
     constexpr int NUM_WARPS = 8;
     __shared__ __half sm_p[NUM_WARPS][4][16];
     __shared__ float sm_k[NUM_WARPS][4][32];
@@ -451,20 +471,42 @@ void rr_tail_out_source_fp32_kernel(
             float4 const a1 = __ldg(reinterpret_cast<float4 const*>(raw_t + static_cast<size_t>(pix) * 32) + g * 2 + 1);
             float4 const b0 = __ldg(reinterpret_cast<float4 const*>(raw_t + (hw_sz + static_cast<size_t>(pix)) * 32) + g * 2 + 0);
             float4 const b1 = __ldg(reinterpret_cast<float4 const*>(raw_t + (hw_sz + static_cast<size_t>(pix)) * 32) + g * 2 + 1);
-            ho[0] = __floats2half2_rn(0.5f * (exact_gelu(a0.x * tail_scale) + exact_gelu(b0.x * tail_scale)), 0.5f * (exact_gelu(a0.y * tail_scale) + exact_gelu(b0.y * tail_scale)));
-            ho[1] = __floats2half2_rn(0.5f * (exact_gelu(a0.z * tail_scale) + exact_gelu(b0.z * tail_scale)), 0.5f * (exact_gelu(a0.w * tail_scale) + exact_gelu(b0.w * tail_scale)));
-            ho[2] = __floats2half2_rn(0.5f * (exact_gelu(a1.x * tail_scale) + exact_gelu(b1.x * tail_scale)), 0.5f * (exact_gelu(a1.y * tail_scale) + exact_gelu(b1.y * tail_scale)));
-            ho[3] = __floats2half2_rn(0.5f * (exact_gelu(a1.z * tail_scale) + exact_gelu(b1.z * tail_scale)), 0.5f * (exact_gelu(a1.w * tail_scale) + exact_gelu(b1.w * tail_scale)));
+            if constexpr (HAS_V3) {
+                int const c = g * 8;
+                float4 const ob0a = origin_bias ? __ldg(reinterpret_cast<float4 const*>(origin_bias + c)) : make_float4(0,0,0,0);
+                float4 const ob0b = origin_bias ? __ldg(reinterpret_cast<float4 const*>(origin_bias + c + 4)) : make_float4(0,0,0,0);
+                float4 const ob1a = origin_bias ? __ldg(reinterpret_cast<float4 const*>(origin_bias + 32 + c)) : make_float4(0,0,0,0);
+                float4 const ob1b = origin_bias ? __ldg(reinterpret_cast<float4 const*>(origin_bias + 32 + c + 4)) : make_float4(0,0,0,0);
+                ho[0] = __floats2half2_rn(0.5f * (rr_tail_act(fmaf(a0.x, tail_scale, ob0a.x), linear_blend) + rr_tail_act(fmaf(b0.x, tail_scale, ob1a.x), linear_blend)), 0.5f * (rr_tail_act(fmaf(a0.y, tail_scale, ob0a.y), linear_blend) + rr_tail_act(fmaf(b0.y, tail_scale, ob1a.y), linear_blend)));
+                ho[1] = __floats2half2_rn(0.5f * (rr_tail_act(fmaf(a0.z, tail_scale, ob0a.z), linear_blend) + rr_tail_act(fmaf(b0.z, tail_scale, ob1a.z), linear_blend)), 0.5f * (rr_tail_act(fmaf(a0.w, tail_scale, ob0a.w), linear_blend) + rr_tail_act(fmaf(b0.w, tail_scale, ob1a.w), linear_blend)));
+                ho[2] = __floats2half2_rn(0.5f * (rr_tail_act(fmaf(a1.x, tail_scale, ob0b.x), linear_blend) + rr_tail_act(fmaf(b1.x, tail_scale, ob1b.x), linear_blend)), 0.5f * (rr_tail_act(fmaf(a1.y, tail_scale, ob0b.y), linear_blend) + rr_tail_act(fmaf(b1.y, tail_scale, ob1b.y), linear_blend)));
+                ho[3] = __floats2half2_rn(0.5f * (rr_tail_act(fmaf(a1.z, tail_scale, ob0b.z), linear_blend) + rr_tail_act(fmaf(b1.z, tail_scale, ob1b.z), linear_blend)), 0.5f * (rr_tail_act(fmaf(a1.w, tail_scale, ob0b.w), linear_blend) + rr_tail_act(fmaf(b1.w, tail_scale, ob1b.w), linear_blend)));
+            } else {
+                ho[0] = __floats2half2_rn(0.5f * (exact_gelu(a0.x * tail_scale) + exact_gelu(b0.x * tail_scale)), 0.5f * (exact_gelu(a0.y * tail_scale) + exact_gelu(b0.y * tail_scale)));
+                ho[1] = __floats2half2_rn(0.5f * (exact_gelu(a0.z * tail_scale) + exact_gelu(b0.z * tail_scale)), 0.5f * (exact_gelu(a0.w * tail_scale) + exact_gelu(b0.w * tail_scale)));
+                ho[2] = __floats2half2_rn(0.5f * (exact_gelu(a1.x * tail_scale) + exact_gelu(b1.x * tail_scale)), 0.5f * (exact_gelu(a1.y * tail_scale) + exact_gelu(b1.y * tail_scale)));
+                ho[3] = __floats2half2_rn(0.5f * (exact_gelu(a1.z * tail_scale) + exact_gelu(b1.z * tail_scale)), 0.5f * (exact_gelu(a1.w * tail_scale) + exact_gelu(b1.w * tail_scale)));
+            }
         } else {
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 int const c0 = g * 8 + k * 2;
                 int const c1 = c0 + 1;
-                float const a0 = __ldg(raw_t + static_cast<size_t>(c0) * hw_sz + pix) * tail_scale;
-                float const b0 = __ldg(raw_t + static_cast<size_t>(32 + c0) * hw_sz + pix) * tail_scale;
-                float const a1 = __ldg(raw_t + static_cast<size_t>(c1) * hw_sz + pix) * tail_scale;
-                float const b1 = __ldg(raw_t + static_cast<size_t>(32 + c1) * hw_sz + pix) * tail_scale;
-                ho[k] = __floats2half2_rn(0.5f * (exact_gelu(a0) + exact_gelu(b0)), 0.5f * (exact_gelu(a1) + exact_gelu(b1)));
+                float a0 = __ldg(raw_t + static_cast<size_t>(c0) * hw_sz + pix) * tail_scale;
+                float b0 = __ldg(raw_t + static_cast<size_t>(32 + c0) * hw_sz + pix) * tail_scale;
+                float a1 = __ldg(raw_t + static_cast<size_t>(c1) * hw_sz + pix) * tail_scale;
+                float b1 = __ldg(raw_t + static_cast<size_t>(32 + c1) * hw_sz + pix) * tail_scale;
+                if constexpr (HAS_V3) {
+                    if (origin_bias) {
+                        a0 += __ldg(origin_bias + c0);
+                        b0 += __ldg(origin_bias + 32 + c0);
+                        a1 += __ldg(origin_bias + c1);
+                        b1 += __ldg(origin_bias + 32 + c1);
+                    }
+                    ho[k] = __floats2half2_rn(0.5f * (rr_tail_act(a0, linear_blend) + rr_tail_act(b0, linear_blend)), 0.5f * (rr_tail_act(a1, linear_blend) + rr_tail_act(b1, linear_blend)));
+                } else {
+                    ho[k] = __floats2half2_rn(0.5f * (exact_gelu(a0) + exact_gelu(b0)), 0.5f * (exact_gelu(a1) + exact_gelu(b1)));
+                }
             }
         }
         if (g < 2) {
@@ -729,26 +771,32 @@ public:
 class RRTailOutSourcePlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
     int32_t hwc8_{0};
     float tail_scale_{1.0f};
-    PluginField f_[2];
-    PluginFieldCollection fc_{2, f_};
+    float tail_linear_blend_{0.0f};
+    int32_t has_bias_{0};
+    PluginField f_[4];
+    PluginFieldCollection fc_{4, f_};
     void init_f() noexcept {
-        f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
-        f_[1] = {"tail_scale", &tail_scale_, PluginFieldType::kFLOAT32, 1};
+        f_[0] = {"hwc8",              &hwc8_,              PluginFieldType::kINT32,   1};
+        f_[1] = {"tail_scale",        &tail_scale_,        PluginFieldType::kFLOAT32, 1};
+        f_[2] = {"tail_linear_blend", &tail_linear_blend_, PluginFieldType::kFLOAT32, 1};
+        f_[3] = {"has_bias",          &has_bias_,          PluginFieldType::kINT32,   1};
     }
+    int nb_in() const noexcept { return has_bias_ ? 6 : 5; }
 public:
-    explicit RRTailOutSourcePlugin(int32_t h = 0, float ts = 1.0f) : hwc8_(h), tail_scale_(ts) { init_f(); }
+    explicit RRTailOutSourcePlugin(int32_t h = 0, float ts = 1.0f, float tlb = 0.0f, int32_t hb = 0)
+        : hwc8_(h), tail_scale_(ts), tail_linear_blend_(tlb), has_bias_(hb) { init_f(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailOutSourcePlugin(hwc8_, tail_scale_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RRTailOutSourcePlugin(hwc8_, tail_scale_, tail_linear_blend_, has_bias_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override { return "RelayRefineTailOutSource_TRT"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 3; }
     int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
-        if (!out || no != 3 || ni != 5) return 1; out[0] = out[1] = out[2] = DataType::kHALF; return 0;
+        if (!out || no != 3 || ni != nb_in()) return 1; out[0] = out[1] = out[2] = DataType::kHALF; return 0;
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
-        if (!in || !out || ni != 5 || no != 3 || ns != 0) return 1;
+        if (!in || !out || ni != nb_in() || no != 3 || ns != 0) return 1;
         if (hwc8_) {
             out[0].nbDims = 4; out[0].d[0] = b.constant(1); out[0].d[1] = b.constant(32); out[0].d[2] = in[1].d[2]; out[0].d[3] = in[1].d[3];
             out[1].nbDims = 4; out[1].d[0] = b.constant(1); out[1].d[1] = b.constant(16); out[1].d[2] = in[1].d[2]; out[1].d[3] = in[1].d[3];
@@ -760,44 +808,77 @@ public:
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 5 || no != 3 || p < 0 || p >= 8) return false;
+        int const req_ni = nb_in();
+        if (!io || ni != req_ni || no != 3 || p < 0 || p >= req_ni + 3) return false;
         auto const fp32_fmt = hwc8_ ? (rd_use_hwc_format() ? TensorFormat::kHWC : TensorFormat::kLINEAR) : TensorFormat::kLINEAR;
         if (p == 0) {
             if (io[0].desc.type == DataType::kHALF && rd_match_nhwc_fmt(0, io, 0, hwc8_ != 0)) return true;
             if (io[0].desc.type == DataType::kFLOAT && io[0].desc.format == fp32_fmt) return true;
             return false;
         }
+        if (has_bias_ && p == 5) {
+            return io[5].desc.type == DataType::kFLOAT && io[5].desc.format == TensorFormat::kLINEAR;
+        }
         if (io[p].desc.type != DataType::kHALF) return false;
         return rd_match_nhwc_fmt(p, io, 1, hwc8_ != 0);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
         int const cd = hwc8_ ? 1 : 3;
-        return (ni == 5 && no == 3 && in[0].desc.dims.d[cd] == 32 && in[1].desc.dims.d[cd] == 16 && in[4].desc.dims.d[cd] == 128) ? 0 : 1;
+        if (!in || ni != nb_in() || no != 3) return 1;
+        if (in[0].desc.dims.d[cd] != 32 || in[1].desc.dims.d[cd] != 16 || in[4].desc.dims.d[cd] != 128) return 1;
+        if (has_bias_ && (in[5].desc.dims.nbDims != 2 || in[5].desc.dims.d[0] != 2 || in[5].desc.dims.d[1] != 32)) return 1;
+        return 0;
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
         int H = in[1].dims.d[hwc8_ ? 2 : 1], W = in[1].dims.d[hwc8_ ? 3 : 2], tiles = (H >> 1) * (W >> 1);
+        float const* ob = has_bias_ ? static_cast<float const*>(inputs[5]) : nullptr;
+        bool const use_v3 = (has_bias_ != 0) || (tail_linear_blend_ != 0.0f);
         if (in[0].type == DataType::kFLOAT) {
             if (!hwc8_ || in[0].format == TensorFormat::kHWC) {
-                rr_tail_out_source_fp32_kernel<true><<<(tiles + 7) / 8, 256, 0, stream>>>(
-                    static_cast<float const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
-                    static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
-                    static_cast<__half const*>(inputs[4]),
-                    static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_);
+                if (use_v3) {
+                    rr_tail_out_source_fp32_kernel<true, true><<<(tiles + 7) / 8, 256, 0, stream>>>(
+                        static_cast<float const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                        static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                        static_cast<__half const*>(inputs[4]), ob,
+                        static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_, tail_linear_blend_);
+                } else {
+                    rr_tail_out_source_fp32_kernel<true, false><<<(tiles + 7) / 8, 256, 0, stream>>>(
+                        static_cast<float const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                        static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                        static_cast<__half const*>(inputs[4]), nullptr,
+                        static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_, 0.0f);
+                }
             } else {
-                rr_tail_out_source_fp32_kernel<false><<<(tiles + 7) / 8, 256, 0, stream>>>(
-                    static_cast<float const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
-                    static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
-                    static_cast<__half const*>(inputs[4]),
-                    static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_);
+                if (use_v3) {
+                    rr_tail_out_source_fp32_kernel<false, true><<<(tiles + 7) / 8, 256, 0, stream>>>(
+                        static_cast<float const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                        static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                        static_cast<__half const*>(inputs[4]), ob,
+                        static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_, tail_linear_blend_);
+                } else {
+                    rr_tail_out_source_fp32_kernel<false, false><<<(tiles + 7) / 8, 256, 0, stream>>>(
+                        static_cast<float const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                        static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                        static_cast<__half const*>(inputs[4]), nullptr,
+                        static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_, 0.0f);
+                }
             }
         } else {
-            rr_tail_out_source_kernel<<<(tiles + 7) / 8, 256, 0, stream>>>(
-                static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
-                static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
-                static_cast<__half const*>(inputs[4]),
-                static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_);
+            if (use_v3) {
+                rr_tail_out_source_kernel<true><<<(tiles + 7) / 8, 256, 0, stream>>>(
+                    static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                    static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                    static_cast<__half const*>(inputs[4]), ob,
+                    static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_, tail_linear_blend_);
+            } else {
+                rr_tail_out_source_kernel<false><<<(tiles + 7) / 8, 256, 0, stream>>>(
+                    static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
+                    static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
+                    static_cast<__half const*>(inputs[4]), nullptr,
+                    static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), static_cast<__half*>(outputs[2]), H, W, tail_scale_, 0.0f);
+            }
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
@@ -972,24 +1053,28 @@ public:
 };
 
 class RRTailOutSourceCreator final : public IPluginCreatorV3One {
-    PluginField f_[2];
+    PluginField f_[4];
     PluginFieldCollection fc_;
 public:
     RRTailOutSourceCreator() {
-        f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
-        f_[1] = {"tail_scale", nullptr, PluginFieldType::kFLOAT32, 1};
-        fc_ = {2, f_};
+        f_[0] = {"hwc8",              nullptr, PluginFieldType::kINT32,   1};
+        f_[1] = {"tail_scale",        nullptr, PluginFieldType::kFLOAT32, 1};
+        f_[2] = {"tail_linear_blend", nullptr, PluginFieldType::kFLOAT32, 1};
+        f_[3] = {"has_bias",          nullptr, PluginFieldType::kINT32,   1};
+        fc_ = {4, f_};
     }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t h = 0; float ts = 1.0f;
+        int32_t h = 0, hb = 0; float ts = 1.0f, tlb = 0.0f;
         if (fc) {
             for (int i = 0; i < fc->nbFields; ++i) {
                 if (!fc->fields[i].data || fc->fields[i].length != 1) continue;
                 if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
                 else if (!std::strcmp(fc->fields[i].name, "tail_scale")) ts = *static_cast<float const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "tail_linear_blend")) tlb = *static_cast<float const*>(fc->fields[i].data);
+                else if (!std::strcmp(fc->fields[i].name, "has_bias")) hb = *static_cast<int32_t const*>(fc->fields[i].data);
             }
         }
-        return new (std::nothrow) RRTailOutSourcePlugin(h, ts);
+        return new (std::nothrow) RRTailOutSourcePlugin(h, ts, tlb, hb);
     }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     char const* getPluginName() const noexcept override { return "RelayRefineTailOutSource_TRT"; }

@@ -112,6 +112,20 @@ class _C31RMSCondOp(torch.autograd.Function):
         return g.op("C31RMSCond_TRT", x).setType(x.type())
 
 
+class _C31SmoothQueryW32Op(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, qkvg: Tensor, x: Tensor, lw: Tensor, lb: Tensor, sq_w: Tensor, sq_b: Tensor, head_idx: int
+    ) -> Tensor:
+        return torch.empty_like(qkvg)
+
+    @staticmethod
+    def symbolic(g, qkvg, x, lw, lb, sq_w, sq_b, head_idx):
+        return g.op(
+            "C31SmoothQueryW32_TRT", qkvg, x, lw, lb, sq_w, sq_b, head_idx_i=int(head_idx)
+        ).setType(qkvg.type())
+
+
 class _C10NormGemmOp(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -273,6 +287,44 @@ class _RelayRefineTailOutSourceOp(torch.autograd.Function):
             t, p, s = g.op("RelayRefineTailOutSource_TRT", raw_t, full, sp0, sp1, g_state, tail_scale_f=ts, outputs=3)
         else:
             t, p, s = g.op("RelayRefineTailOutSource_TRT", raw_t, full, sp0, sp1, g_state, outputs=3)
+        t.setType(full.type().with_sizes([1, sz[1], sz[2], 32]))
+        p.setType(full.type().with_sizes([1, sz[1], sz[2], 16]))
+        s.setType(g_state.type())
+        return t, p, s
+
+
+class _RelayRefineTailOutSourceV3Op(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        raw_t: Tensor,
+        full: Tensor,
+        sp0: Tensor,
+        sp1: Tensor,
+        g_state: Tensor,
+        origin_bias: Tensor,
+        tail_scale: float = 1.0,
+        tail_linear_blend: float = 0.25,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        return (
+            torch.empty(1, full.shape[1], full.shape[2], 32, device=full.device, dtype=full.dtype),
+            torch.empty(1, full.shape[1], full.shape[2], 16, device=full.device, dtype=full.dtype),
+            torch.empty_like(g_state),
+        )
+
+    @staticmethod
+    def symbolic(g, raw_t, full, sp0, sp1, g_state, origin_bias, tail_scale=1.0, tail_linear_blend=0.25):
+        sz = _sizes4(full)
+        attrs: dict[str, Any] = {
+            "has_bias_i": 1,
+            "tail_linear_blend_f": float(tail_linear_blend),
+        }
+        ts = float(tail_scale)
+        if ts != 1.0:
+            attrs["tail_scale_f"] = ts
+        t, p, s = g.op(
+            "RelayRefineTailOutSource_TRT", raw_t, full, sp0, sp1, g_state, origin_bias, outputs=3, **attrs
+        )
         t.setType(full.type().with_sizes([1, sz[1], sz[2], 32]))
         p.setType(full.type().with_sizes([1, sz[1], sz[2], 16]))
         s.setType(g_state.type())
@@ -459,6 +511,10 @@ def _run_chain_c11(blks: list[nn.Module], x: Tensor, capture_after: set[int] | N
             continue
         qn = 1 if getattr(mod, "qk_norm", False) else 0
         qkvg = _C10NormGemmOp.apply(x, mod.norm1.weight, mod.norm1.bias, mod.qkvg.weight, mod.qkvg.bias, 448, 0, qn)
+        if getattr(mod, "smooth_q_gate", None) is not None and getattr(mod, "smooth_q_far_head", None) is not None:
+            qkvg = _C31SmoothQueryW32Op.apply(
+                qkvg, x, mod.norm1.weight, mod.norm1.bias, mod.exp_sq_w, mod.exp_sq_b, mod.n_near + mod.smooth_q_far_head
+            )
         o = _run_bifocal_c11(mod, qkvg)
         h, z = _C10ProjFuseOp.apply(o, mod.proj.weight, mod.proj.bias, x, mod.norm2.weight, mod.norm2.bias, mod.ffn.fc1.weight, mod.ffn.fc1.bias, 256, 1)
         x = _C10SpatialFFNFc2AddOp.apply(h, mod.ffn.exp_ln_w, mod.ffn.exp_ln_b, mod.ffn.exp_dw_w, mod.ffn.exp_dw_b, mod.ffn.exp_fc2_wt, mod.ffn.fc2.bias, z)
@@ -674,9 +730,15 @@ def _flashrelay_trt_fwd(self: FlashRelay, x: Tensor) -> Tensor:
     raw_t01_nhwc = self.tail_mix(cat01_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
     sp1_nhwc = ph.side_tap(s_g2.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
-    t_act_nhwc, p_bar_nhwc, src_b = _RelayRefineTailOutSourceOp.apply(
-        raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state, tail_scale,
-    )
+    if getattr(self, "tail_origin_bias", None) is not None:
+        t_act_nhwc, p_bar_nhwc, src_b = _RelayRefineTailOutSourceV3Op.apply(
+            raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state,
+            self.exp_tail_origin_bias, tail_scale, float(getattr(self, "tail_linear_blend", 0.25)),
+        )
+    else:
+        t_act_nhwc, p_bar_nhwc, src_b = _RelayRefineTailOutSourceOp.apply(
+            raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state, tail_scale,
+        )
     ds = _run_two_priv_sub_c11(self.priv_block, self.priv_block_2, src_b)
     dv_pu = F.linear(ds, self.exp_v_perm)
     in_conv_nhwc = _RelayRefinePackPhaseInOp.apply(t_act_nhwc, dv_pu, full_nhwc, p_bar_nhwc, 0.125)
@@ -711,7 +773,9 @@ def _condition_tail_range(model: FlashRelay) -> dict[str, Any]:
     def _rec_tm(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
         t = out.detach().float()
         peaks["tm"] = max(peaks["tm"], float(t.abs().max().item()))
-        peaks["tact"] = max(peaks["tact"], float(F.gelu(t).abs().max().item()))
+        tlb = float(getattr(model, "tail_linear_blend", 0.0))
+        act = (1.0 - tlb) * F.gelu(t) + tlb * t if tlb != 0.0 else F.gelu(t)
+        peaks["tact"] = max(peaks["tact"], float(act.abs().max().item()))
 
     handles.append(model.conv_after.register_forward_hook(_rec_body))
     handles.append(model.tail_unpack.register_forward_hook(_rec_up))
@@ -831,6 +895,12 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
             m.exp_half_qk = hq
             hq_cnt += hq
             m.register_buffer("exp_proj_wt", m.proj.weight.t().half().contiguous().detach(), persistent=False)
+            if m.smooth_q_gate is not None:
+                m.register_buffer(
+                    "exp_sq_w", m.smooth_q_gate.weight.detach().squeeze(0).half().contiguous(), persistent=False
+                )
+                assert m.smooth_q_gate.bias is not None
+                m.register_buffer("exp_sq_b", m.smooth_q_gate.bias.detach().half().contiguous(), persistent=False)
             m.ffn.register_buffer("exp_ln_w", m.ffn.norm_g.weight.float().contiguous().detach(), persistent=False)
             m.ffn.register_buffer("exp_ln_b", m.ffn.norm_g.bias.float().contiguous().detach(), persistent=False)
             m.ffn.register_buffer("exp_dw_w", m.ffn.dw.weight.squeeze(1).permute(1, 2, 0).float().contiguous().detach(), persistent=False)
@@ -842,18 +912,14 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
             m.register_buffer("exp_w_ph", torch.stack([w[ph::4] for ph in range(4)], dim=0).contiguous(), persistent=False)
             m.register_buffer("exp_b_ph", torch.stack([b_[ph::4] for ph in range(4)], dim=0).contiguous(), persistent=False)
         elif isinstance(m, SideTappedPhaseHead):
+            w_dw, b_dw = m.effective_gate_dw()
+            w12, b12 = m.effective_haar_out()
             m.register_buffer("exp_ln_w", m.gate_norm.weight.float().contiguous().detach(), persistent=False)
             m.register_buffer("exp_ln_b", m.gate_norm.bias.float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_dw_w", m.gate_dw.weight.squeeze(1).permute(1, 2, 0).float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_dw_b", m.gate_dw.bias.float().contiguous().detach(), persistent=False)
-            w9 = m.out_conv.weight.float().view(3, 3, m.hid, 3, 3)
-            b9 = m.out_conv.bias.float().view(3, 3)
-            wH, wV, wD = w9[:, 0], w9[:, 1], w9[:, 2]
-            bH, bV, bD = b9[:, 0], b9[:, 1], b9[:, 2]
-            w12 = 0.5 * torch.stack((wH + wV + wD, -wH + wV - wD, wH - wV - wD, -wH - wV + wD), dim=1).reshape(12, m.hid, 3, 3)
-            b12 = 0.5 * torch.stack((bH + bV + bD, -bH + bV - bD, bH - bV - bD, -bH - bV + bD), dim=1).reshape(12)
-            m.register_buffer("exp_haar_w", w12.to(m.out_conv.weight.dtype).contiguous().detach(), persistent=False)
-            m.register_buffer("exp_haar_b", b12.to(m.out_conv.bias.dtype).contiguous().detach(), persistent=False)
+            m.register_buffer("exp_dw_w", w_dw.squeeze(1).permute(1, 2, 0).float().contiguous().detach(), persistent=False)
+            m.register_buffer("exp_dw_b", b_dw.float().contiguous().detach(), persistent=False)
+            m.register_buffer("exp_haar_w", w12.float().contiguous().detach(), persistent=False)
+            m.register_buffer("exp_haar_b", b12.float().contiguous().detach(), persistent=False)
 
     sf = model.side_ffn_g4
     sf.register_buffer("exp_ln_w", sf.norm_g.weight.float().contiguous().detach(), persistent=False)
@@ -870,6 +936,10 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
     b16[:12] = b12
     model.register_buffer("exp_merged16_w", w16, persistent=False)
     model.register_buffer("exp_merged16_b", b16, persistent=False)
+    if model.tail_origin_bias is not None:
+        model.register_buffer(
+            "exp_tail_origin_bias", model.tail_origin_bias.detach().float().contiguous(), persistent=False
+        )
 
     w0 = (0.5 * model.synth_0.weight.detach()).half().contiguous()
     w1 = (0.5 * model.synth_1.weight.detach()).half().contiguous()
@@ -1108,11 +1178,20 @@ def _pack_s15_graph(model: onnx.ModelProto, use_k2: bool = True, use_k1v: bool =
         if len(cs) != 1:
             continue
         cnode = cs[0]
+        sq_node: onnx.NodeProto | None = None
+        if cnode.op_type == "C31SmoothQueryW32_TRT":
+            sq_cs = consumers.get(cnode.output[0], [])
+            if len(sq_cs) != 1:
+                continue
+            sq_node = cnode
+            cnode = sq_cs[0]
         if cnode.op_type == "C11Bifocal_TRT":
             if _s15_get_int_attr(cnode, "far_ws", 32) == 32:
                 elig_ng_ids.add(id(n))
                 elig_cons_ids.add(id(cnode))
                 elig_qkn[id(n)] = bool(_s15_get_int_attr(n, "qk_norm", 0))
+                if sq_node is not None and use_k2:
+                    _set_int_attr(sq_node, "pack_qk", 1)
         elif cnode.op_type == "C24IETv2Bifocal_TRT":
             elig_ng_ids.add(id(n))
             elig_cons_ids.add(id(cnode))
@@ -1243,6 +1322,7 @@ _HWC8_PLUGIN_OPS = frozenset(
         "C10SpatialFFNFc2SubP32_TRT",
         "C10CrossNorm_TRT",
         "C31RMSCond_TRT",
+        "C31SmoothQueryW32_TRT",
         "CelV2ProjAdd_TRT",
         "C22AgentATD_TRT",
         "PhaseRelayChartIn_TRT",
@@ -1470,7 +1550,21 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
             skip.add(idx)
             sb_iet += 1
             continue
-        if bi.op_type != "C31BifocalK2V_TRT" or bi.input[0] != qkvg:
+        sq_idx: int | None = None
+        sq_head = -1
+        sq_inps: list[str] = []
+        if bi.op_type == "C31SmoothQueryW32_TRT" and bi.input[0] == qkvg:
+            c_sq = consumers.get(bi.output[0], [])
+            if len(c_sq) != 1:
+                continue
+            sq_idx = bi_idx
+            sq_head = _s15_get_int_attr(bi, "head_idx", 2)
+            sq_inps = [bi.input[4], bi.input[5]]
+            bi_idx = c_sq[0]
+            bi = nodes[bi_idx]
+            if bi.op_type != "C31BifocalK2V_TRT" or bi.input[0] != nodes[sq_idx].output[0]:
+                continue
+        elif bi.op_type != "C31BifocalK2V_TRT" or bi.input[0] != qkvg:
             continue
         o_out = bi.output[0]
         c_o = consumers.get(o_out, [])
@@ -1497,6 +1591,8 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
         inps += [ff.input[1], ff.input[2]] + list(ff.input[4:14])
         if is_sub:
             inps.append(ff.input[14])
+        if sq_head >= 0:
+            inps.extend(sq_inps)
 
         op = "C31SuperBlockSub_TRT" if is_sub else "C31SuperBlockAdd_TRT"
         sb_attrs: dict[str, int] = dict(
@@ -1511,6 +1607,8 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
         )
         if qk_norm:
             sb_attrs["qk_norm"] = 1
+        if sq_head >= 0:
+            sb_attrs["smooth_q_head"] = sq_head
         nodes[ff_idx] = oh.make_node(
             op,
             inps,
@@ -1520,6 +1618,8 @@ def _fuse_superblock_graph(model: onnx.ModelProto) -> dict[str, int]:
         )
         skip.add(idx)
         skip.add(bi_idx)
+        if sq_idx is not None:
+            skip.add(sq_idx)
         if is_sub:
             sb_sub += 1
         else:

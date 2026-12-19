@@ -76,6 +76,6 @@ def detect(state: dict[str, Any]) -> tuple[int, bool, bool, int]:
     if not ln_present:
         raise UserError("The file is missing FlashRelay LayerNorm weights.")
     arch_version, slow_gains_folded, wn_folded = detect_checkpoint_schema(state)
-    if arch_version not in (1, 2):
+    if arch_version not in (1, 2, 3):
         raise UserError(f"Unsupported FlashRelay checkpoint arch_version={arch_version}.")
     return 2, slow_gains_folded, wn_folded, arch_version

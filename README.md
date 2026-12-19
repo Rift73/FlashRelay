@@ -1,6 +1,6 @@
 # FlashRelay: Dual-Origin Bifocal Attention and Tile-Routed Context for Image Super-Resolution
 
-Rift73 | Technical report | 13 December 2026
+Rift73 | Technical report | Updated 20 December 2026
 
 [Typeset paper (PDF)](FlashRelay.pdf) · [Research compendium (PDF)](research.pdf) · [Architecture](flashrelay_arch.py) · [TensorRT converter](converter/README.md) · [License](LICENSE)
 
@@ -43,8 +43,8 @@ y = crop<sub>2H,2W</sub> [ R(x − μ) + Bicubic<sub>2×</sub>(x) ].   (1)
 | Attention heads | 4 heads (`d_qk = 24` + 8 Fourier lanes, `d_v = 32`) |
 | Trunk groups (`G0–G4`) | 5 groups, depths `(7, 6, 7, 6, 7)` — 33 blocks |
 | Synthesis stage (`G5`) | 13 blocks with 3-tap residual readout |
-| Exit tower | 2 refinement blocks + side-tapped Haar detail head |
-| Total depth / parameters | 48 active blocks / 8.765M folded parameters |
+| Exit tower | 2 refinement blocks + luma/chroma-separated side-tapped Haar detail head |
+| Total depth / parameters | 48 active blocks / 8.763M folded parameters (`8.765M` legacy v1) |
 
 *Table 1. FlashRelay architectural summary.*
 
@@ -61,7 +61,7 @@ Every block normalizes tokens in FP32, projects `Q`, `K`, `V`, and a sigmoid out
 - **Near heads (`8 × 8` windows, `16 × 16` input pixels):** capture fine edge structure, alternating shifts of `0` and `4` tokens across consecutive blocks.
 - **Far heads (`32 × 32` windows, `64 × 64` input pixels):** capture medium-range texture and structure, alternating shifts of `0` and `16` tokens.
 
-The first block (`G0.0`) allocates all four heads to near windows `(4, 0)`. Subsequent trunk blocks use `(2, 2)` splits, shifting to `(1, 3)` far-heavy splits in parts of `G4` and `G5`. Both scales encode relative position via stationary 2D Fourier factors (four learned 2D frequencies per head with bounded cosine and sine amplitudes) concatenated as 8 extra lanes onto the 24 content channels of `Q` and `K` [5]. Following attention, a 3 × 3 depthwise spatial-gated FFN with FP32 inner gate normalization updates each token.
+The first block (`G0.0`) allocates all four heads to near windows `(4, 0)`. Subsequent trunk blocks use `(2, 2)` splits, shifting to `(1, 3)` far-heavy splits in parts of `G4` and `G5`. Both scales apply bounded per-head Q/K content normalization (`√2 · x / √(1 + mean(x²))`) before concatenating stationary 2D Fourier factors (four learned 2D frequencies per head with bounded cosine and sine amplitudes) as 8 extra lanes onto the 24 content channels of `Q` and `K` [5]. On `G1.2`, far head `H2` applies a lightweight spatially gated smooth-query blend (`(1 − λ) Q + λ Q̄_W32` with `λ = σ(Linear(y))`) so fine halftone/grid contrast does not corrupt wide-window color aggregation. Following attention, a 3 × 3 depthwise spatial-gated FFN with FP32 inner gate normalization updates each token.
 
 ```mermaid
 flowchart LR
@@ -101,21 +101,19 @@ B(u, v + Δ) = Σ<sub>f</sub> [ a<sub>f</sub> cos(ω<sub>f</sub><sup>T</sup>(u �
 
 ### 3.1  Regional Flash-ATD
 
-At the end of `G4`, `RegionalFlashATD` refines the trunk with a 64-atom adaptive token dictionary [3] without token sorting. Normalized tokens in each `32 × 32` tile compute soft cosine affinities against 64 learned dictionary keys, accumulate weighted token sums and weights over a `3 × 3` neighborhood of tiles (`96 × 96` tokens, spanning `192 × 192` input pixels), add learned residual dictionary values, and broadcast the result back through a zero-initialized per-channel gate.
+At the end of `G4`, `RegionalFlashATD` refines the trunk with a 64-atom adaptive token dictionary [3] without token sorting. Normalized tokens in each `32 × 32` tile compute soft cosine affinities against 64 learned dictionary keys (with inverse-temperature headroom up to `16.0`, initialized at `4.0`), accumulate weighted token sums and weights over a `3 × 3` neighborhood of tiles (`96 × 96` tokens, spanning `192 × 192` input pixels), add learned residual dictionary values, and broadcast the result back through a zero-initialized bounded per-channel gate (`3 tanh(g / 3)`, folded on export).
 
 ### 3.2  Multi-tap synthesis and Haar exit tower
 
-Before `G5`, a feature-chart bridge combines the pixel-shuffled trunk state with the full-resolution stem map and repacks it to the PU2 grid. Thirteen blocks process this state in three segments, emitting taps at blocks 4, 8, 12, and 13 that combine into a three-tap difference residual with a learnable blending scalar.
+Before `G5`, a feature-chart bridge combines the pixel-shuffled trunk state with the full-resolution stem map (`chart_e`, Schatten-8 spectrally capped at `ρ = 8.0`) and repacks it to the PU2 grid. Thirteen blocks process this state in three segments, emitting taps at blocks 4, 8, 12, and 13 that combine into a three-tap difference residual with a learnable blending scalar. Residual and bridge convolutions are preceded by affine-free FP32 RMS conditioning (`x / √(1 + mean(x²))`) and training-time Schatten-8 spectral caps (`ρ = 2.0` on trunk/synthesis convs, `ρ = 4.0` on tail convs).
 
-In the reconstruction tail, the `(0, 0)` and `(1, 1)` streams unpack to full LR resolution, concatenate with the stem map, pass through a shared 3 × 3 mixer, and average. A 2 × 2 Haar transform summarizes the averaged tail, mid-trunk dual-origin side taps, and stem map into a signed-permuted feedback tensor that drives two dedicated exit blocks (`priv_block`, `priv_block_2`). Their residual feeds `SideTappedPhaseHead`, which predicts zero-DC horizontal, vertical, and diagonal Haar detail sub-bands added to the main RGB head before `PixelShuffle(2)` and the bicubic skip.
+In the reconstruction tail, the `(0, 0)` and `(1, 1)` streams unpack to full LR resolution, concatenate with the stem map, pass through a shared 3 × 3 mixer with per-origin bias (`tail_origin_bias`) and non-dying activation `0.75 · GELU(z) + 0.25 · z` (global minimum slope `> 0.153`, preventing origin-`(0, 0)` unit starvation), and average. A 2 × 2 Haar transform summarizes the averaged tail, mid-trunk dual-origin side taps, and stem map into a signed-permuted feedback tensor that drives two dedicated exit blocks (`priv_block`, `priv_block_2`). Their residual feeds `SideTappedPhaseHead`, which partitions its 48 hidden channels into three algebraically foldable branches—32 luminance Haar AC channels (learned 3 × 3 depthwise gate), 8 binomial-smoothed zero-luma chroma DC channels, and 8 smooth-gated zero-luma chroma Haar AC channels (both mapped through a fixed BT.601 zero-luma chroma basis and binomial-smoothed depthwise gates). At export, all three branches fold losslessly into a single `(12, 48, 3, 3)` output convolution merged with `tail_last` at zero extra TensorRT latency before `PixelShuffle(2)` and the bicubic skip.
 
-## 4  Inference-folded SlowGain conditioning
+## 4  Training conditioning, folding, and backward compatibility
 
-Under a uniform AdamW learning rate, low-fan-in structural parameters evolve much more slowly than bulk linear projections. During training, FlashRelay wraps five structural parameter classes—all 3 × 3 depthwise convolutions, Q/K/Gate weight-norm gains, LayerNorm weights, far Fourier amplitudes, and boundary convolutions (`stem_full`, `tail_mix`, `chart_e`)—plus the linear Flash-ATD output gate using power-of-two scale reparameterization with g = 4:
+Under a uniform AdamW learning rate, low-fan-in structural parameters evolve more slowly than bulk linear projections, while unbounded normalization gains and spectral norms can amplify gradient variance over long training runs. FlashRelay pairs safe `SlowGain ×4` reparameterization (`W_eff = 4 · W_opt`, `W_opt^(0) = W^(0) / 4`) on 3 × 3 depthwise convolutions, far Fourier amplitudes, and `stem_full` with strictly positive smooth gain bounds in `(0.1, 2.5)` (`f(1) = 1`, `f'(1) = 1`) on LayerNorm weights and Q/K/Gate weight norms, plus training-time Schatten-8 spectral caps on residual/bridge/tail projections. Calling `prepare_for_export()` folds all gain factors, smooth bounds, spectral caps, and per-row weight norms losslessly into plain tensors with zero inference overhead.
 
-W<sub>eff</sub> = g · W<sub>opt</sub>,   W<sub>opt</sub><sup>(0)</sup> = W<sup>(0)</sup> / g.   (3)
-
-At initialization, W<sub>eff</sub> = W<sup>(0)</sup> is an exact identity; under AdamW, effective updates scale by g. Parameters inside exponentials (Flash-ATD dictionary keys and inverse temperatures) remain at g = 1 to preserve dictionary rank. Calling `prepare_for_export()` multiplies all gain factors and per-row weight norms back into plain weights with zero inference overhead.
+**Strict backward compatibility:** The public factory remains `flashrelay(scale=2)` (new models default to internal schema `v3`). Loading any released legacy `v1` checkpoint (raw, SlowGain-folded, weight-norm-folded, or fully folded) or `v2` checkpoint via `flashrelay().load_state_dict(..., strict=True)`, `flashrelay(arch_version=1).load_state_dict(...)`, or `FlashRelay.from_state_dict(...)` automatically aligns module structure and fold state with `0.0` bit-identical FP32 output parity.
 
 ## 5  Usage and deployment
 
@@ -150,7 +148,7 @@ To use in `traiNNer-redux`: copy `flashrelay_arch.py` into `traiNNer/archs/`, an
 python traiNNer/csrc/flashrelay/build.py --audit
 ```
 
-When available, `FlashRelay` dispatches to the compiled kernels automatically during CUDA BF16/FP16 training and falls back to pure PyTorch otherwise (CPU, FP32 eval, ONNX/TensorRT export, or environments without `nvcc`). Setting `use_check=True` enables non-reentrant selective activation checkpointing across all 48 blocks while retaining SDPA outputs, cutting peak activation VRAM by **~78%** (`13.89 → 3.09 GiB` at `B=16`, `6.14 GiB` at `B=32`) for **~13–15%** compute overhead.
+When available, `FlashRelay` dispatches to the compiled kernels automatically during CUDA BF16/FP16 training and falls back to pure PyTorch otherwise (CPU, FP32 eval, ONNX/TensorRT export, or environments without `nvcc`). Setting `use_check=True` enables non-reentrant selective activation checkpointing across all 48 blocks (recomputing SDPA inside backward for exact compiled `Q/K/V/O/LSE` consistency), cutting peak activation VRAM by **~78%** (`13.89 → 3.09 GiB` at `B=16`, `6.14 GiB` at `B=32`) for **~13–15%** compute overhead.
 
 | Scenario (`128×128 → 256×256`, BF16, RTX 5090) | `eager` + graph (`~3s` startup) | `default` + graph | `max-autotune-no-cudagraphs` + graph | `max-autotune` (native) |
 |---|---:|---:|---:|---:|
@@ -183,13 +181,22 @@ When available, `FlashRelay` dispatches to the compiled kernels automatically du
 
 ### TensorRT deployment
 
-The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports trained checkpoints into self-contained `.engine` files with FlashRelay's CUDA kernels embedded directly inside the engine, so any application using the same TensorRT version can load the engine with no external plugin library:
+The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports trained checkpoints (current `v3`, `v2`, and legacy `v1`) into self-contained `.engine` files with FlashRelay's 5-SM zero-spill CUDA plugins (`SM75, SM80, SM86, SM89, SM120 + PTX`; `985` audited kernel entries, `0` spills, `0` `LDL`/`STL`, `0` PTX `.local`) embedded directly inside the engine, so any application using the same TensorRT version can load the engine with no external plugin library:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
 flashrelay-convert model.safetensors --min 256x256 --opt 576x576 --max 1280x720
 flashrelay-convert model.safetensors --size 576x576 --test photo.png
 ```
+
+Verified RTX 5090 FP32-I/O CUDA-graph replay performance (all 48 blocks fused):
+
+| Build / Platform | Input → Output | Latency | PSNR vs PyTorch FP32 | Relative L2 |
+|---|---|---:|---:|---:|
+| Fixed `576×576` (Windows TRT 10.15) | `576×576 → 1152×1152` | **`12.58 ms`** median | `79.76 dB` | `0.00022` |
+| Fixed `576×576` (WSL2 TRT 11.4) | `576×576 → 1152×1152` | **`12.48 ms`** `p10` (`13.00 ms` sustained 588 W) | `72.07 dB` | `0.00045` |
+| Fixed `720×540` unaligned (WSL2 TRT 11.4) | `720×540 → 1440×1080` | `18.76 ms` (dynamic: `16.84 ms`) | `72.20 dB` | `0.00044` |
+| Legacy `v1 800K` fixed (WSL2 TRT 11.4) | `576×576 → 1152×1152` | `12.28 ms` `p10` | `65.41 dB` | `0.00114` |
 
 ## 6  Terminology
 

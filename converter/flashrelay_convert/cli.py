@@ -405,7 +405,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             fold_note = ", weight-norms folded"
         else:
             fold_note = ""
-        legacy_note = ", legacy v1" if arch_version == 1 else ""
+        legacy_note = ", legacy v1" if arch_version == 1 else (f", v{arch_version}" if arch_version == 2 else "")
         print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note}{fold_note}{legacy_note})")
 
     if args.test is not None:

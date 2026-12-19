@@ -55,6 +55,7 @@ nvinfer1::IPluginCreatorInterface* const* rd_get_creators_spatialffn(int32_t& nb
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superffn(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superblock(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* rd_get_creators_rmscond(int32_t& nb) noexcept;
+nvinfer1::IPluginCreatorInterface* const* rd_get_creators_smoothq(int32_t& nb) noexcept;
 
 namespace {
 
@@ -94,6 +95,7 @@ struct CreatorRegistry {
         append_group(creators, idx, rd_get_creators_superffn);
         append_group(creators, idx, rd_get_creators_superblock);
         append_group(creators, idx, rd_get_creators_rmscond);
+        append_group(creators, idx, rd_get_creators_smoothq);
         count = idx;
     }
 };
