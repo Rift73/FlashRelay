@@ -1,21 +1,21 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
 
-// Unified All-Resolution 8x8 Near Attention (HALF_QK, Stage 1.5 K2+K1V, SM75..SM120 Zero-Spill)
+// Unified All-Resolution 8x8 Near Attention (HALF_QK, Packed QK+V Layout, SM75..SM120 Zero-Spill)
 // - Full 3 CTAs/SM occupancy for EVERY input resolution (n_near in {1, 2, 4})
 // - Tiny per-unit 64B shared coordinate LUT removes mirror-padding branches from staging & Q loads
-namespace c16_near {
+namespace fr_attn_near {
 
-__device__ __forceinline__ int qk_off_k2(int r, int c) {
+__device__ __forceinline__ int qk_off_packed(int r, int c) {
     return ((r >> 3) * 1536)
          + ((c >> 3) * 64)
          + ((r & 7) * 8)
          + (c & 7);
 }
-__device__ __forceinline__ int vg_off_k2(int M, int r, int c) {
+__device__ __forceinline__ int vg_off_packed(int M, int r, int c) {
     return M * 192 + r * 256 + (c - 192);
 }
 
@@ -184,16 +184,16 @@ void near_compact(
     __shared__ int sm_px[UNITS][8];
 
     if (lt < 8) {
-        sm_py[lhead][lt] = (rd_mirror_idx_pad(origin_y + lt, H, SHIFT, pb) - p0) * W;
-        sm_px[lhead][lt] = rd_mirror_idx_pad(origin_x + lt, W, SHIFT, pr);
+        sm_py[lhead][lt] = (fr_mirror_idx_pad(origin_y + lt, H, SHIFT, pb) - p0) * W;
+        sm_px[lhead][lt] = fr_mirror_idx_pad(origin_x + lt, W, SHIFT, pr);
     }
     __syncthreads();
 
-    auto phys = [&](int r) RD_LAMBDA_INLINE {
+    auto phys = [&](int r) FR_LAMBDA_INLINE {
         return sm_py[lhead][r >> 3] + sm_px[lhead][r & 7];
     };
 
-    auto stage = [&](bool kval, bool vval) RD_LAMBDA_INLINE {
+    auto stage = [&](bool kval, bool vval) FR_LAMBDA_INLINE {
         int const c = lt & 3;
         #pragma unroll
         for (int p = 0; p < 2; p++) {
@@ -201,7 +201,7 @@ void near_compact(
             if (kval) {
                 auto src = (c == 3)
                     ? (pk + (gh * 64 + r) * 8)
-                    : (PACK_QK ? (qkvg + qk_off_k2(mp, 96 + gh * 24 + c * 8))
+                    : (PACK_QK ? (qkvg + qk_off_packed(mp, 96 + gh * 24 + c * 8))
                                : (qkvg + static_cast<size_t>(mp) * 448 + 96 + gh * 24 + c * 8));
                 cp_async_16_ca(&sm_k[lhead][r][sc], src);
             }
@@ -209,7 +209,7 @@ void near_compact(
                 __half* dst;
                 if constexpr (USE_ALIAS) dst = &sm_k[lhead][r][sc];
                 else dst = &sm_v[lhead][r][sc];
-                auto vsrc = PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + gh * 32 + c * 8))
+                auto vsrc = PACK_QK ? (qkvg + vg_off_packed(M_tot, mp, 192 + gh * 32 + c * 8))
                                     : (qkvg + static_cast<size_t>(mp) * 448 + 192 + gh * 32 + c * 8);
                 cp_async_16_ca(dst, vsrc);
             }
@@ -225,7 +225,7 @@ void near_compact(
     for (int r = 0; r < 2; r++) {
         int const p = rr + 8 * r, mp = phys(p);
         if constexpr (PACK_QK) {
-            const __half* q = qkvg + qk_off_k2(mp, gh * 24) + (lane & 3) * 2;
+            const __half* q = qkvg + qk_off_packed(mp, gh * 24) + (lane & 3) * 2;
             q_reg[0][r]     = __ldg(reinterpret_cast<unsigned const*>(q));
             q_reg[0][2 + r] = __ldg(reinterpret_cast<unsigned const*>(q + 64));
             q_reg[1][r]     = __ldg(reinterpret_cast<unsigned const*>(q + 128));
@@ -326,12 +326,12 @@ void near_compact(
 
     int const r0_loc = m_base + (lane >> 2);
     int const r1_loc = r0_loc + 8;
-    auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+    auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
         int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
         if (logical < nwin && ry >= 0 && ry < H && rx >= 0 && rx < W) {
             int const mp = (ry - p0) * W + rx;
             uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
-                PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 320 + gh * 32 + t4 * 8))
+                PACK_QK ? (qkvg + vg_off_packed(M_tot, mp, 320 + gh * 32 + t4 * 8))
                         : (qkvg + static_cast<size_t>(mp) * 448 + 320 + gh * 32 + t4 * 8)));
             __half2* yh = reinterpret_cast<__half2*>(&yq);
             __half2 const* gh2 = reinterpret_cast<__half2 const*>(&gq);
@@ -349,9 +349,9 @@ void near_compact(
     gate_store(r1_loc, u1);
 }
 
-}  // namespace c16_near
+}  // namespace fr_attn_near
 
-namespace c16_nc_host {
+namespace fr_attn_near_host {
 
 template <bool PACK_QK, bool V_PERM>
 static inline void launch_nc_any_impl(int n_near, int shift, const __half* qkvg, const __half* pq, const __half* pk, __half* out,
@@ -361,18 +361,18 @@ static inline void launch_nc_any_impl(int n_near, int shift, const __half* qkvg,
     int const nwin = (nwin_band > 0) ? nwin_band : (nh * nw);
     if (n_near == 1) {
         int const g = (nwin + 1) >> 1;
-        if (shift == 0) c16_near::near_compact<1, 0, false, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
-        else            c16_near::near_compact<1, 4, false, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        if (shift == 0) fr_attn_near::near_compact<1, 0, false, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        else            fr_attn_near::near_compact<1, 4, false, true,  PACK_QK, V_PERM><<<dim3(g, 1),    256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
     } else if (n_near == 2) {
-        if (shift == 0) c16_near::near_compact<2, 0, false, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
-        else            c16_near::near_compact<2, 4, false, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        if (shift == 0) fr_attn_near::near_compact<2, 0, false, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        else            fr_attn_near::near_compact<2, 4, false, false, PACK_QK, V_PERM><<<dim3(nwin, 1), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
     } else {
-        if (shift == 0) c16_near::near_compact<2, 0, false, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
-        else            c16_near::near_compact<2, 4, false, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        if (shift == 0) fr_attn_near::near_compact<2, 0, false, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
+        else            fr_attn_near::near_compact<2, 4, false, false, PACK_QK, V_PERM><<<dim3(nwin, 2), 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, nwin, p0, M_band, o_ring_mask);
     }
 }
 
-void launch_near_band_s15(int n_near, int shift, int pack_qk, int v_perm,
+void launch_near_band(int n_near, int shift, int pack_qk, int v_perm,
                           const __half* qkvg, const __half* pq, const __half* pk,
                           __half* out, int H, int W,
                           int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask, cudaStream_t stream) {
@@ -382,10 +382,10 @@ void launch_near_band_s15(int n_near, int shift, int pack_qk, int v_perm,
     else                        launch_nc_any_impl<false, false>(n_near, shift, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
 }
 
-void launch_near_any_s15(int n_near, int shift, int pack_qk, int v_perm,
+void launch_near_any(int n_near, int shift, int pack_qk, int v_perm,
                          const __half* qkvg, const __half* pq, const __half* pk,
                          __half* out, int H, int W, cudaStream_t stream) {
-    launch_near_band_s15(n_near, shift, pack_qk, v_perm, qkvg, pq, pk, out, H, W, 0, -1, 0, -1, -1, stream);
+    launch_near_band(n_near, shift, pack_qk, v_perm, qkvg, pq, pk, out, H, W, 0, -1, 0, -1, -1, stream);
 }
 
-}  // namespace c16_nc_host
+}  // namespace fr_attn_near_host

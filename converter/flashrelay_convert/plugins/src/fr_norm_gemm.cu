@@ -1,5 +1,5 @@
-#include "rd_plugin_common.h"
-// Cycle-14 100% Pure-CUDA Multi-Arch (SM75..SM120) Double-Buffered SMEM Fused LN+GEMM & Proj+Skip+LN+GEMM:
+#include "fr_plugin_common.h"
+// Multi-Arch (SM75..SM120) Pure-CUDA Double-Buffered SMEM Fused LN+GEMM & Proj+Skip+LN+GEMM:
 //   - L1-cached cp.async.ca for weights W/W1/W2, streaming cp.async.cg for activations X
 //   - Eliminates smSkip in ProjFuse (coalesced __ldg(SKIP) in Phase 2), overlapping W2[0] prefetch
 //     across BOTH Phase-1 epilogue AND Phase-2 LN (-1 CTA barrier, zero cold-weight stall!)
@@ -12,11 +12,11 @@
 #include <cstring>
 #include <new>
 
-namespace c10_fuse_gemm {
+namespace fr_norm_gemm {
 using namespace nvinfer1;
 
 __device__ __forceinline__ float exact_gelu(float x) {
-    // Astra C14 One-EX2 GELU (max abs err 3.11e-7, 1 MUFU.EX2, 0 reciprocal; A&S on sm_80/86/89 to guarantee 0 spill at REG:64!)
+    // Single-EX2 GELU approximation (max abs err 3.11e-7, 1 MUFU.EX2, 0 reciprocal; A&S on sm_80/86/89 for 0 spill at REG:64)
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     float const z = x * 0.7071067811865475f;
     float const az = fabsf(z);
@@ -85,13 +85,13 @@ __device__ __forceinline__ void cp_async_wait() {
 }
 __device__ __forceinline__ int swz128(int r, int c8) { return c8 ^ (r & 7); }
 __device__ __forceinline__ int proj_inter_col(int row, int col) { return col ^ ((row & 1) << 5); }
-__device__ __forceinline__ size_t qk_off_k2(int r, int c) {
+__device__ __forceinline__ size_t qk_off_packed(int r, int c) {
     return (static_cast<size_t>(r >> 3) * 1536)
          + (static_cast<size_t>(c >> 3) * 64)
          + ((r & 7) * 8)
          + (c & 7);
 }
-__device__ __forceinline__ size_t vg_off_k2(int M, int r, int c) {
+__device__ __forceinline__ size_t vg_off_packed(int M, int r, int c) {
     return static_cast<size_t>(M) * 192 + static_cast<size_t>(r) * 256 + (c - 192);
 }
 
@@ -179,7 +179,7 @@ __device__ __forceinline__ void matmul_smY_shfl(
     int const gr0 = m0 + wm * 16 + group;
     int const gr1 = gr0 + 8;
 
-    auto load_w = [&](int nt_idx, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w = [&](int nt_idx, int ks, int st) FR_LAMBDA_INLINE {
         int const n_base = nt_idx * 64;
         int const k_off = ks * 64;
         #pragma unroll
@@ -301,7 +301,7 @@ __device__ __forceinline__ void matmul_smY_shfl(
 
         if constexpr (QK_NORM) {
             if (nt < 4) {
-                auto norm_row = [&](unsigned const (&acc)[4]) RD_LAMBDA_INLINE -> uint4 {
+                auto norm_row = [&](unsigned const (&acc)[4]) FR_LAMBDA_INLINE -> uint4 {
                     float2 const f0 = __half22float2(h2bits(acc[0]));
                     float2 const f1 = __half22float2(h2bits(acc[1]));
                     float2 const f2 = __half22float2(h2bits(acc[2]));
@@ -335,15 +335,15 @@ __device__ __forceinline__ void matmul_smY_shfl(
                     st_u4_cs(qkn_dst0 + static_cast<size_t>(nt) * qkn_dn + qkn_dr, u1);
                 } else {
                     int const head = nt * 2 + wn;
-                    auto store_row = [&](uint4 const u, int gr) RD_LAMBDA_INLINE {
+                    auto store_row = [&](uint4 const u, int gr) FR_LAMBDA_INLINE {
                         if (FULL_TILE || gr < M) {
                             if (!is_gate) {
                                 int const qk_col = head * 24 + t4 * 8;
-                                if constexpr (PACK_QK) st_u4_cs(OUT + qk_off_k2(gr, qk_col), u);
+                                if constexpr (PACK_QK) st_u4_cs(OUT + qk_off_packed(gr, qk_col), u);
                                 else *reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr) * N_OUT + qk_col) = u;
                             } else {
                                 int const g_col = 320 + head * 8;
-                                if constexpr (PACK_QK) st_u4_cs(OUT + vg_off_k2(M, gr, g_col), u);
+                                if constexpr (PACK_QK) st_u4_cs(OUT + vg_off_packed(M, gr, g_col), u);
                                 else *reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr) * N_OUT + g_col) = u;
                             }
                         }
@@ -356,8 +356,8 @@ __device__ __forceinline__ void matmul_smY_shfl(
                 uint4 const u1 = make_uint4(acc1[0], acc1[1], acc1[2], acc1[3]);
                 int const dst_col = ((nt < 6) ? (n_col - 64) : n_col) + t4 * 8;
                 if constexpr (PACK_QK) {
-                    if (FULL_TILE || gr0 < M) st_u4_cs(OUT + vg_off_k2(M, gr0, dst_col), u0);
-                    if (FULL_TILE || gr1 < M) st_u4_cs(OUT + vg_off_k2(M, gr1, dst_col), u1);
+                    if (FULL_TILE || gr0 < M) st_u4_cs(OUT + vg_off_packed(M, gr0, dst_col), u0);
+                    if (FULL_TILE || gr1 < M) st_u4_cs(OUT + vg_off_packed(M, gr1, dst_col), u1);
                 } else {
                     if (FULL_TILE || gr0 < M) *reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr0) * N_OUT + dst_col) = u0;
                     if (FULL_TILE || gr1 < M) *reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr1) * N_OUT + dst_col) = u1;
@@ -369,11 +369,11 @@ __device__ __forceinline__ void matmul_smY_shfl(
             int const out_col = n_col + t4 * 8;
             if constexpr (PACK_QK) {
                 if (nt < 3) {
-                    if (FULL_TILE || gr0 < M) st_u4_cs(OUT + qk_off_k2(gr0, out_col), u0);
-                    if (FULL_TILE || gr1 < M) st_u4_cs(OUT + qk_off_k2(gr1, out_col), u1);
+                    if (FULL_TILE || gr0 < M) st_u4_cs(OUT + qk_off_packed(gr0, out_col), u0);
+                    if (FULL_TILE || gr1 < M) st_u4_cs(OUT + qk_off_packed(gr1, out_col), u1);
                 } else {
-                    if (FULL_TILE || gr0 < M) st_u4_cs(OUT + vg_off_k2(M, gr0, out_col), u0);
-                    if (FULL_TILE || gr1 < M) st_u4_cs(OUT + vg_off_k2(M, gr1, out_col), u1);
+                    if (FULL_TILE || gr0 < M) st_u4_cs(OUT + vg_off_packed(M, gr0, out_col), u0);
+                    if (FULL_TILE || gr1 < M) st_u4_cs(OUT + vg_off_packed(M, gr1, out_col), u1);
                 }
             } else {
                 if (FULL_TILE || gr0 < M) *reinterpret_cast<uint4*>(OUT + static_cast<size_t>(gr0) * N_OUT + out_col) = u0;
@@ -457,11 +457,11 @@ void norm_gemm_near2_fused_kernel(
         int const nh = (H + SHIFT + 7) >> 3;
         int const pb = nh * 8 - H - SHIFT;
         int const pr = nw * 8 - W_img - SHIFT;
-        sm_py[tid] = rd_mirror_idx_pad(origin_y + tid, H, SHIFT, pb) * W_img;
-        sm_px[tid] = rd_mirror_idx_pad(origin_x + tid, W_img, SHIFT, pr);
+        sm_py[tid] = fr_mirror_idx_pad(origin_y + tid, H, SHIFT, pb) * W_img;
+        sm_px[tid] = fr_mirror_idx_pad(origin_x + tid, W_img, SHIFT, pr);
     }
 
-    auto load_w128 = [&](int n0, int n1, int n2, int n3, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w128 = [&](int n0, int n1, int n2, int n3, int ks, int st) FR_LAMBDA_INLINE {
         int const r0w = tid >> 2, c8 = tid & 3;
         int const src0 = (r0w < 32) ? (n0 + r0w) : (n1 + r0w - 32);
         int const src1 = (r0w < 32) ? (n2 + r0w) : (n3 + r0w - 32);
@@ -471,7 +471,7 @@ void norm_gemm_near2_fused_kernel(
                        W + static_cast<size_t>(src1) * 128 + ks * 32 + c8 * 8);
         cp_async_commit();
     };
-    auto load_w64 = [&](int n0, int n1, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w64 = [&](int n0, int n1, int ks, int st) FR_LAMBDA_INLINE {
         int const r = tid >> 3, c8 = tid & 7;
         cp_async_16_cg(&sm.p1.w.w64[st][r][swz64(r, c8) * 8],
                        W + static_cast<size_t>(n0 + r) * 128 + ks * 64 + c8 * 8);
@@ -525,7 +525,7 @@ void norm_gemm_near2_fused_kernel(
     cp_async_wait<1>();
     __syncthreads();
 
-    auto mma_n128_step = [&](unsigned acc0[8], unsigned acc1[8], int ks, int st) RD_LAMBDA_INLINE {
+    auto mma_n128_step = [&](unsigned acc0[8], unsigned acc1[8], int ks, int st) FR_LAMBDA_INLINE {
         #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
             unsigned a0[2], a1[2], a2[2], a3[2];
@@ -579,8 +579,8 @@ void norm_gemm_near2_fused_kernel(
             uint4 const u1 = make_uint4(apply_bias_act_h2<false>(acc1[mi*4+0], h2bits(bv.x)), apply_bias_act_h2<false>(acc1[mi*4+1], h2bits(bv.y)),
                                         apply_bias_act_h2<false>(acc1[mi*4+2], h2bits(bv.z)), apply_bias_act_h2<false>(acc1[mi*4+3], h2bits(bv.w)));
             int const M_c0 = H * W_img;
-            if (interior || (ry0 >= 0 && ry0 < H && rx0 >= 0 && rx0 < W_img)) st_u4_cs(QKVG_far + vg_off_k2(M_c0, ry0 * W_img + rx0, out_col), u0);
-            if (interior || (ry1 >= 0 && ry1 < H && rx1 >= 0 && rx1 < W_img)) st_u4_cs(QKVG_far + vg_off_k2(M_c0, ry1 * W_img + rx1, out_col), u1);
+            if (interior || (ry0 >= 0 && ry0 < H && rx0 >= 0 && rx0 < W_img)) st_u4_cs(QKVG_far + vg_off_packed(M_c0, ry0 * W_img + rx0, out_col), u0);
+            if (interior || (ry1 >= 0 && ry1 < H && rx1 >= 0 && rx1 < W_img)) st_u4_cs(QKVG_far + vg_off_packed(M_c0, ry1 * W_img + rx1, out_col), u1);
         }
         cp_async_wait<0>(); __syncthreads();
         load_w64(64, 160, 1, 1);
@@ -590,7 +590,7 @@ void norm_gemm_near2_fused_kernel(
     {
         int const wm2 = warp >> 1, wn2 = warp & 1;
         unsigned a0[4] = {}, a1[4] = {};
-        auto mma_n64_half = [&](int st) RD_LAMBDA_INLINE {
+        auto mma_n64_half = [&](int st) FR_LAMBDA_INLINE {
             #pragma unroll
             for (int kh = 0; kh < 4; ++kh) {
                 unsigned ma0, ma1, ma2, ma3;
@@ -624,8 +624,8 @@ void norm_gemm_near2_fused_kernel(
                                     apply_bias_act_h2<false>(a0[2], h2bits(bv.z)), apply_bias_act_h2<false>(a0[3], h2bits(bv.w)));
         uint4 const u1 = make_uint4(apply_bias_act_h2<false>(a1[0], h2bits(bv.x)), apply_bias_act_h2<false>(a1[1], h2bits(bv.y)),
                                     apply_bias_act_h2<false>(a1[2], h2bits(bv.z)), apply_bias_act_h2<false>(a1[3], h2bits(bv.w)));
-        if (interior || (ry0 >= 0 && ry0 < H && rx0 >= 0 && rx0 < W_img)) st_u4_cs(QKVG_far + qk_off_k2(ry0 * W_img + rx0, out_col), u0);
-        if (interior || (ry1 >= 0 && ry1 < H && rx1 >= 0 && rx1 < W_img)) st_u4_cs(QKVG_far + qk_off_k2(ry1 * W_img + rx1, out_col), u1);
+        if (interior || (ry0 >= 0 && ry0 < H && rx0 >= 0 && rx0 < W_img)) st_u4_cs(QKVG_far + qk_off_packed(ry0 * W_img + rx0, out_col), u0);
+        if (interior || (ry1 >= 0 && ry1 < H && rx1 >= 0 && rx1 < W_img)) st_u4_cs(QKVG_far + qk_off_packed(ry1 * W_img + rx1, out_col), u1);
         cp_async_wait<0>(); __syncthreads();
         load_w128(0, 32, 96, 128, 1, 1);
     }
@@ -650,8 +650,8 @@ void norm_gemm_near2_fused_kernel(
                 int const r0 = wm * 32 + mi * 16 + group, r1 = r0 + 8;
                 int const ry0 = origin_y + (r0 >> 3), rx0 = origin_x + (r0 & 7);
                 int const ry1 = origin_y + (r1 >> 3), rx1 = origin_x + (r1 & 7);
-                if (interior || (ry0 >= 0 && ry0 < H && rx0 >= 0 && rx0 < W_img)) st_u4_cs(QKVG_far + qk_off_k2(ry0 * W_img + rx0, out_col), qk_h[mi*2+0]);
-                if (interior || (ry1 >= 0 && ry1 < H && rx1 >= 0 && rx1 < W_img)) st_u4_cs(QKVG_far + qk_off_k2(ry1 * W_img + rx1, out_col), qk_h[mi*2+1]);
+                if (interior || (ry0 >= 0 && ry0 < H && rx0 >= 0 && rx0 < W_img)) st_u4_cs(QKVG_far + qk_off_packed(ry0 * W_img + rx0, out_col), qk_h[mi*2+0]);
+                if (interior || (ry1 >= 0 && ry1 < H && rx1 >= 0 && rx1 < W_img)) st_u4_cs(QKVG_far + qk_off_packed(ry1 * W_img + rx1, out_col), qk_h[mi*2+1]);
             }
         }
         cp_async_wait<0>(); __syncthreads();
@@ -660,7 +660,7 @@ void norm_gemm_near2_fused_kernel(
 
     // Contraction 3: N128 {192, 224, 320, 352} -> Near V & Near G (write directly to sm.p2 without extra vg_h[4]!)
     {
-        auto mma_n128_c3 = [&](unsigned acc0[8], unsigned acc1[8], int ks, int st) RD_LAMBDA_INLINE {
+        auto mma_n128_c3 = [&](unsigned acc0[8], unsigned acc1[8], int ks, int st) FR_LAMBDA_INLINE {
             #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
                 #pragma unroll
@@ -806,7 +806,7 @@ void norm_gemm_near2_fused_kernel(
         pv1[vj] = *reinterpret_cast<unsigned*>(&hv);
     }
 
-    auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+    auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
         int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
         if (interior || (ry >= 0 && ry < H && rx >= 0 && rx < W_img)) {
             uint4 const gq = *reinterpret_cast<uint4 const*>(&sm.p2.sm_g[lhead][r_loc][t4 * 8]);
@@ -872,11 +872,11 @@ void norm_gemm_near1_fused_kernel(
     int const origin_x = (bid % nw) * 8 - SHIFT;
 
     if (tid < 8) {
-        sm_py[tid] = rd_mirror_idx_pad(origin_y + tid, H, SHIFT, pb) * W_img;
-        sm_px[tid] = rd_mirror_idx_pad(origin_x + tid, W_img, SHIFT, pr);
+        sm_py[tid] = fr_mirror_idx_pad(origin_y + tid, H, SHIFT, pb) * W_img;
+        sm_px[tid] = fr_mirror_idx_pad(origin_x + tid, W_img, SHIFT, pr);
     }
 
-    auto load_w_pair = [&](int n0, int n1, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w_pair = [&](int n0, int n1, int ks, int st) FR_LAMBDA_INLINE {
         int const r = tid >> 3, c8 = tid & 7;
         cp_async_16_cg(&sm.p1.smW[st][r][swz64(r, c8) * 8],
                        W + static_cast<size_t>(n0 + r) * 128 + ks * 64 + c8 * 8);
@@ -987,26 +987,26 @@ void norm_gemm_near1_fused_kernel(
         uint4 const u1 = make_uint4(apply_bias_act_h2<false>(a1[0], bh0), apply_bias_act_h2<false>(a1[1], bh1), apply_bias_act_h2<false>(a1[2], bh2), apply_bias_act_h2<false>(a1[3], bh3));
 
         if (gp <= 1) {
-            if (v0_in) st_u4_cs(QKVG_far + qk_off_k2(mp0, out_col), u0);
-            if (v1_in) st_u4_cs(QKVG_far + qk_off_k2(mp1, out_col), u1);
+            if (v0_in) st_u4_cs(QKVG_far + qk_off_packed(mp0, out_col), u0);
+            if (v1_in) st_u4_cs(QKVG_far + qk_off_packed(mp1, out_col), u1);
         } else if (gp <= 3) {
-            if (v0_in) st_u4_cs(QKVG_far + vg_off_k2(M, mp0, out_col), u0);
-            if (v1_in) st_u4_cs(QKVG_far + vg_off_k2(M, mp1, out_col), u1);
+            if (v0_in) st_u4_cs(QKVG_far + vg_off_packed(M, mp0, out_col), u0);
+            if (v1_in) st_u4_cs(QKVG_far + vg_off_packed(M, mp1, out_col), u1);
         } else if (gp == 4) {
             if (t4 == 3) {
-                if (v0_in) st_u4_cs(QKVG_far + qk_off_k2(mp0, out_col), u0);
-                if (v1_in) st_u4_cs(QKVG_far + qk_off_k2(mp1, out_col), u1);
+                if (v0_in) st_u4_cs(QKVG_far + qk_off_packed(mp0, out_col), u0);
+                if (v1_in) st_u4_cs(QKVG_far + qk_off_packed(mp1, out_col), u1);
             }
             qk_h0 = u0; qk_h1 = u1;
         } else if (gp == 5) {
             if (wn == 1) {
-                if (v0_in) st_u4_cs(QKVG_far + vg_off_k2(M, mp0, out_col), u0);
-                if (v1_in) st_u4_cs(QKVG_far + vg_off_k2(M, mp1, out_col), u1);
+                if (v0_in) st_u4_cs(QKVG_far + vg_off_packed(M, mp0, out_col), u0);
+                if (v1_in) st_u4_cs(QKVG_far + vg_off_packed(M, mp1, out_col), u1);
             } else { v_h0 = u0; v_h1 = u1; }
         } else {
             if (wn == 1) {
-                if (v0_in) st_u4_cs(QKVG_far + vg_off_k2(M, mp0, out_col), u0);
-                if (v1_in) st_u4_cs(QKVG_far + vg_off_k2(M, mp1, out_col), u1);
+                if (v0_in) st_u4_cs(QKVG_far + vg_off_packed(M, mp0, out_col), u0);
+                if (v1_in) st_u4_cs(QKVG_far + vg_off_packed(M, mp1, out_col), u1);
             } else { g_h0 = u0; g_h1 = u1; }
         }
 
@@ -1114,7 +1114,7 @@ void norm_gemm_near1_fused_kernel(
             pv0[vj] = *reinterpret_cast<unsigned*>(&hu);
             pv1[vj] = *reinterpret_cast<unsigned*>(&hv);
         }
-        auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+        auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
             int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
             if (ry >= 0 && ry < H && rx >= 0 && rx < W_img) {
                 uint4 const gq = *reinterpret_cast<uint4 const*>(&sm.p2.sm_g[r_loc][t4 * 8]);
@@ -1180,8 +1180,8 @@ void norm_gemm_near4_fused_kernel(
     int const origin_x = (bid % nw) * 8 - SHIFT;
 
     if (tid < 8) {
-        sm_py[tid] = rd_mirror_idx_pad(origin_y + tid, H, SHIFT, pb) * W_img;
-        sm_px[tid] = rd_mirror_idx_pad(origin_x + tid, W_img, SHIFT, pr);
+        sm_py[tid] = fr_mirror_idx_pad(origin_y + tid, H, SHIFT, pb) * W_img;
+        sm_px[tid] = fr_mirror_idx_pad(origin_x + tid, W_img, SHIFT, pr);
     }
     __syncthreads();
 
@@ -1225,7 +1225,7 @@ void norm_gemm_near4_fused_kernel(
     }
     __syncthreads();
 
-    auto load_w_pair = [&](int n0, int n1, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w_pair = [&](int n0, int n1, int ks, int st) FR_LAMBDA_INLINE {
         int const r = tid >> 3, c8 = tid & 7;
         cp_async_16_cg(&tail.smW[st][r][swz64(r, c8) * 8],
                        W + static_cast<size_t>(n0 + r) * 128 + ks * 64 + c8 * 8);
@@ -1400,7 +1400,7 @@ void norm_gemm_near4_fused_kernel(
             pv0[vj] = *reinterpret_cast<unsigned*>(&hu);
             pv1[vj] = *reinterpret_cast<unsigned*>(&hv);
         }
-        auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+        auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
             int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
             if (ry >= 0 && ry < H && rx >= 0 && rx < W_img) {
                 uint4 const gq = *reinterpret_cast<uint4 const*>(&tail.p2.sm_g[lhead][r_loc][t4 * 8]);
@@ -1429,7 +1429,7 @@ __global__ __launch_bounds__(512, 2)
 #else
 __global__ __launch_bounds__(512, 1)
 #endif
-void c10_norm_gemm_448_bn128_kernel(
+void norm_gemm_448_bn128_kernel(
     __half const* __restrict__ X,
     __half const* __restrict__ ln_w,
     __half const* __restrict__ ln_b,
@@ -1448,13 +1448,13 @@ void c10_norm_gemm_448_bn128_kernel(
     if (!FULL_TILE && m0 >= M) return;
     bool const full_cta = FULL_TILE || (m0 + 128 <= M);
 
-    auto load_w128 = [&](int n_base, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w128 = [&](int n_base, int ks, int st) FR_LAMBDA_INLINE {
         int const r = tid >> 2, c8 = tid & 3;
         cp_async_16_cg(&smW128[st][r][swz32_ng(r, c8) * 8],
                        W + static_cast<size_t>(n_base + r) * 128 + ks * 32 + c8 * 8);
         cp_async_commit();
     };
-    auto load_w64 = [&](int n_base, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w64 = [&](int n_base, int ks, int st) FR_LAMBDA_INLINE {
         int const r = tid >> 3, c8 = tid & 7;
         cp_async_16_cg(&smW64[st][r][swz64(r, c8) * 8],
                        W + static_cast<size_t>(n_base + r) * 128 + ks * 64 + c8 * 8);
@@ -1515,7 +1515,7 @@ void c10_norm_gemm_448_bn128_kernel(
     int const group = lane >> 2, t4 = lane & 3;
     int const wy = warp >> 2, wx = warp & 3;
 
-    auto st_out = [&](__half* dst, uint4 v) RD_LAMBDA_INLINE {
+    auto st_out = [&](__half* dst, uint4 v) FR_LAMBDA_INLINE {
         st_u4_cs(dst, v);
     };
 
@@ -1568,27 +1568,27 @@ void c10_norm_gemm_448_bn128_kernel(
         int const gr0 = m0 + wy * 32 + group;
         if (t_idx == 0) {
             if (full_cta) {
-                st_out(OUT + qk_off_k2(gr0,      out_col), u00);
-                st_out(OUT + qk_off_k2(gr0 + 8,  out_col), u01);
-                st_out(OUT + qk_off_k2(gr0 + 16, out_col), u10);
-                st_out(OUT + qk_off_k2(gr0 + 24, out_col), u11);
+                st_out(OUT + qk_off_packed(gr0,      out_col), u00);
+                st_out(OUT + qk_off_packed(gr0 + 8,  out_col), u01);
+                st_out(OUT + qk_off_packed(gr0 + 16, out_col), u10);
+                st_out(OUT + qk_off_packed(gr0 + 24, out_col), u11);
             } else {
-                if (gr0      < M) st_out(OUT + qk_off_k2(gr0,      out_col), u00);
-                if (gr0 + 8  < M) st_out(OUT + qk_off_k2(gr0 + 8,  out_col), u01);
-                if (gr0 + 16 < M) st_out(OUT + qk_off_k2(gr0 + 16, out_col), u10);
-                if (gr0 + 24 < M) st_out(OUT + qk_off_k2(gr0 + 24, out_col), u11);
+                if (gr0      < M) st_out(OUT + qk_off_packed(gr0,      out_col), u00);
+                if (gr0 + 8  < M) st_out(OUT + qk_off_packed(gr0 + 8,  out_col), u01);
+                if (gr0 + 16 < M) st_out(OUT + qk_off_packed(gr0 + 16, out_col), u10);
+                if (gr0 + 24 < M) st_out(OUT + qk_off_packed(gr0 + 24, out_col), u11);
             }
         } else {
             if (full_cta) {
-                st_out(OUT + vg_off_k2(M, gr0,      out_col), u00);
-                st_out(OUT + vg_off_k2(M, gr0 + 8,  out_col), u01);
-                st_out(OUT + vg_off_k2(M, gr0 + 16, out_col), u10);
-                st_out(OUT + vg_off_k2(M, gr0 + 24, out_col), u11);
+                st_out(OUT + vg_off_packed(M, gr0,      out_col), u00);
+                st_out(OUT + vg_off_packed(M, gr0 + 8,  out_col), u01);
+                st_out(OUT + vg_off_packed(M, gr0 + 16, out_col), u10);
+                st_out(OUT + vg_off_packed(M, gr0 + 24, out_col), u11);
             } else {
-                if (gr0      < M) st_out(OUT + vg_off_k2(M, gr0,      out_col), u00);
-                if (gr0 + 8  < M) st_out(OUT + vg_off_k2(M, gr0 + 8,  out_col), u01);
-                if (gr0 + 16 < M) st_out(OUT + vg_off_k2(M, gr0 + 16, out_col), u10);
-                if (gr0 + 24 < M) st_out(OUT + vg_off_k2(M, gr0 + 24, out_col), u11);
+                if (gr0      < M) st_out(OUT + vg_off_packed(M, gr0,      out_col), u00);
+                if (gr0 + 8  < M) st_out(OUT + vg_off_packed(M, gr0 + 8,  out_col), u01);
+                if (gr0 + 16 < M) st_out(OUT + vg_off_packed(M, gr0 + 16, out_col), u10);
+                if (gr0 + 24 < M) st_out(OUT + vg_off_packed(M, gr0 + 24, out_col), u11);
             }
         }
         cp_async_wait<0>();
@@ -1636,14 +1636,14 @@ void c10_norm_gemm_448_bn128_kernel(
     uint4 const u0 = make_uint4(apply_bias_act_h2<false>(acc0[0], bh0), apply_bias_act_h2<false>(acc0[1], bh1), apply_bias_act_h2<false>(acc0[2], bh2), apply_bias_act_h2<false>(acc0[3], bh3));
     uint4 const u1 = make_uint4(apply_bias_act_h2<false>(acc1[0], bh0), apply_bias_act_h2<false>(acc1[1], bh1), apply_bias_act_h2<false>(acc1[2], bh2), apply_bias_act_h2<false>(acc1[3], bh3));
     int const gr0 = m0 + wm * 16 + group, gr1 = gr0 + 8;
-    if (full_cta || gr0 < M) st_out(OUT + qk_off_k2(gr0, out_col), u0);
-    if (full_cta || gr1 < M) st_out(OUT + qk_off_k2(gr1, out_col), u1);
+    if (full_cta || gr0 < M) st_out(OUT + qk_off_packed(gr0, out_col), u0);
+    if (full_cta || gr1 < M) st_out(OUT + qk_off_packed(gr1, out_col), u1);
 #endif
 }
 
 template<int N_OUT, bool DO_GELU, bool FULL_TILE, bool PACK_QK = false, bool QK_NORM = false>
 __global__ __launch_bounds__(512, 2)
-void c10_norm_gemm_kernel(
+void norm_gemm_kernel(
     __half const* __restrict__ X,
     __half const* __restrict__ ln_w,
     __half const* __restrict__ ln_b,
@@ -1736,7 +1736,7 @@ void c10_norm_gemm_kernel(
 
 template<int N_OUT, bool DO_GELU, bool FULL_TILE>
 __global__ __launch_bounds__(512, 2)
-void c10_proj_fuse_kernel(
+void proj_fuse_kernel(
     __half const* __restrict__ X,
     __half const* __restrict__ W1,
     __half const* __restrict__ B1,
@@ -1765,7 +1765,7 @@ void c10_proj_fuse_kernel(
         if (FULL_TILE || gr < M) cp_async_16_cg(&smY[r][swz128(r, c8) * 8], X + static_cast<size_t>(gr) * 128 + c8 * 8);
         else        reinterpret_cast<uint4*>(smY[r])[swz128(r, c8)] = make_uint4(0, 0, 0, 0);
     }
-    auto load_w1 = [&](int n_base, int ks, int st) RD_LAMBDA_INLINE {
+    auto load_w1 = [&](int n_base, int ks, int st) FR_LAMBDA_INLINE {
         int const k_off = ks * 64;
         #pragma unroll
         for (int it = 0; it < 1; ++it) {
@@ -1782,7 +1782,7 @@ void c10_proj_fuse_kernel(
 
     unsigned acc0[8] = {0u,0u,0u,0u,0u,0u,0u,0u};
     unsigned acc1[8] = {0u,0u,0u,0u,0u,0u,0u,0u};
-    auto mma_half = [&](int nh, int ks, int st) RD_LAMBDA_INLINE {
+    auto mma_half = [&](int nh, int ks, int st) FR_LAMBDA_INLINE {
         int const ac_off = ks * 8;
         int const ni_off = nh * 4;
         #pragma unroll
@@ -1997,7 +1997,7 @@ void c10_proj_fuse_kernel(
     matmul_smY_shfl<N_OUT, DO_GELU, FULL_TILE>(smY, smB, W2, B2, OUT, m0, M, tid, wm, wn, lane);
 }
 
-class C10NormGemmPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+class NormGemmPackedPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
     int32_t n_out_{448}, do_gelu_{0}, hwc8_{0};
     PluginField f_[3]; PluginFieldCollection fc_{3, f_};
     void init_f() noexcept {
@@ -2006,16 +2006,16 @@ class C10NormGemmPlugin final : public IPluginV3, public IPluginV3OneCore, publi
         f_[2] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
     }
 public:
-    C10NormGemmPlugin(int32_t n, int32_t g, int32_t h = 0) : n_out_(n), do_gelu_(g), hwc8_(h) { init_f(); }
+    NormGemmPackedPlugin(int32_t n, int32_t g, int32_t h = 0) : n_out_(n), do_gelu_(g), hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10NormGemmPlugin(n_out_, do_gelu_, hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) NormGemmPackedPlugin(n_out_, do_gelu_, hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C10NormGemmP32_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_NormGemmPacked"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
@@ -2029,7 +2029,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 5 || no != 1 || p < 0 || p > 5) return false;
         bool const is_act = (p == 0 || p == 5);
-        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -2037,14 +2037,14 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        if (cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<128, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<128, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+        if (cudaFuncSetAttribute(norm_gemm_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<128, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<128, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
             return 1;
         }
         return 0;
@@ -2059,16 +2059,16 @@ public:
         auto* B  = static_cast<__half const*>(in[4]);
         auto* O  = static_cast<__half*>(out[0]);
         if ((M & 127) == 0) {
-            if (n_out_ == 448)                  c10_norm_gemm_kernel<448, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if (n_out_ == 256 && do_gelu_) c10_norm_gemm_kernel<256, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if (n_out_ == 256)             c10_norm_gemm_kernel<256, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if (n_out_ == 128)             c10_norm_gemm_kernel<128, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            if (n_out_ == 448)                  norm_gemm_kernel<448, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if (n_out_ == 256 && do_gelu_) norm_gemm_kernel<256, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if (n_out_ == 256)             norm_gemm_kernel<256, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if (n_out_ == 128)             norm_gemm_kernel<128, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
             else return 1;
         } else {
-            if (n_out_ == 448)                  c10_norm_gemm_kernel<448, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if (n_out_ == 256 && do_gelu_) c10_norm_gemm_kernel<256, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if (n_out_ == 256)             c10_norm_gemm_kernel<256, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if (n_out_ == 128)             c10_norm_gemm_kernel<128, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            if (n_out_ == 448)                  norm_gemm_kernel<448, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if (n_out_ == 256 && do_gelu_) norm_gemm_kernel<256, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if (n_out_ == 256)             norm_gemm_kernel<256, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if (n_out_ == 128)             norm_gemm_kernel<128, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
             else return 1;
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
@@ -2076,7 +2076,7 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C10ProjFusePlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+class ProjFusePackedPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
     int32_t n_out_{256}, do_gelu_{1};
     PluginField f_[2]; PluginFieldCollection fc_{2, f_};
     void init_f() noexcept {
@@ -2084,16 +2084,16 @@ class C10ProjFusePlugin final : public IPluginV3, public IPluginV3OneCore, publi
         f_[1] = {"do_gelu", &do_gelu_, PluginFieldType::kINT32, 1};
     }
 public:
-    C10ProjFusePlugin(int32_t n, int32_t g) : n_out_(n), do_gelu_(g) { init_f(); }
+    ProjFusePackedPlugin(int32_t n, int32_t g) : n_out_(n), do_gelu_(g) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10ProjFusePlugin(n_out_, do_gelu_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) ProjFusePackedPlugin(n_out_, do_gelu_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C10ProjFuseP32_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_ProjFusePacked"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 2; }
@@ -2113,12 +2113,12 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        if (cudaFuncSetAttribute(c10_proj_fuse_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_proj_fuse_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_proj_fuse_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+        if (cudaFuncSetAttribute(proj_fuse_kernel<448, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(proj_fuse_kernel<256, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(proj_fuse_kernel<256, false, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(proj_fuse_kernel<448, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(proj_fuse_kernel<256, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(proj_fuse_kernel<256, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
             return 1;
         }
         return 0;
@@ -2137,14 +2137,14 @@ public:
         auto* O  = static_cast<__half*>(out[0]);
         auto* S  = static_cast<__half*>(out[1]);
         if ((M & 127) == 0) {
-            if (n_out_ == 448)                  c10_proj_fuse_kernel<448, false, true><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
-            else if (n_out_ == 256 && do_gelu_) c10_proj_fuse_kernel<256, true,  true><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
-            else if (n_out_ == 256)             c10_proj_fuse_kernel<256, false, true><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
+            if (n_out_ == 448)                  proj_fuse_kernel<448, false, true><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
+            else if (n_out_ == 256 && do_gelu_) proj_fuse_kernel<256, true,  true><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
+            else if (n_out_ == 256)             proj_fuse_kernel<256, false, true><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
             else return 1;
         } else {
-            if (n_out_ == 448)                  c10_proj_fuse_kernel<448, false, false><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
-            else if (n_out_ == 256 && do_gelu_) c10_proj_fuse_kernel<256, true,  false><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
-            else if (n_out_ == 256)             c10_proj_fuse_kernel<256, false, false><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
+            if (n_out_ == 448)                  proj_fuse_kernel<448, false, false><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
+            else if (n_out_ == 256 && do_gelu_) proj_fuse_kernel<256, true,  false><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
+            else if (n_out_ == 256)             proj_fuse_kernel<256, false, false><<<grid, 512, 49152, stream>>>(X, W1, B1, SK, lw, lb, W2, B2, O, S, M);
             else return 1;
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
@@ -2152,15 +2152,15 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C10NormGemmCreator final : public IPluginCreatorV3One {
+class NormGemmPackedCreator final : public IPluginCreatorV3One {
     PluginField f_[3]; PluginFieldCollection fc_{3, f_};
 public:
-    C10NormGemmCreator() {
+    NormGemmPackedCreator() {
         f_[0] = {"n_out", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C10NormGemmP32_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_NormGemmPacked"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -2171,17 +2171,17 @@ public:
             else if (!std::strcmp(fc->fields[i].name, "do_gelu")) g = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C10NormGemmPlugin(n, g, h);
+        return new (std::nothrow) NormGemmPackedPlugin(n, g, h);
     }
 };
-class C10ProjFuseCreator final : public IPluginCreatorV3One {
+class ProjFusePackedCreator final : public IPluginCreatorV3One {
     PluginField f_[2]; PluginFieldCollection fc_{2, f_};
 public:
-    C10ProjFuseCreator() {
+    ProjFusePackedCreator() {
         f_[0] = {"n_out", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C10ProjFuseP32_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_ProjFusePacked"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -2191,10 +2191,10 @@ public:
             if (!std::strcmp(fc->fields[i].name, "n_out")) n = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "do_gelu")) g = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C10ProjFusePlugin(n, g);
+        return new (std::nothrow) ProjFusePackedPlugin(n, g);
     }
 };
-class C31NormGemmK2Plugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+class NormGemmAttnPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
     int32_t n_out_{448}, do_gelu_{0}, hwc8_{0}, qk_norm_{0};
     bool use_bn128_{false};
     PluginField f_[4]; PluginFieldCollection fc_{4, f_};
@@ -2205,16 +2205,16 @@ class C31NormGemmK2Plugin final : public IPluginV3, public IPluginV3OneCore, pub
         f_[3] = {"qk_norm", &qk_norm_, PluginFieldType::kINT32, 1};
     }
 public:
-    C31NormGemmK2Plugin(int32_t n, int32_t g, int32_t h = 0, int32_t qn = 0) : n_out_(n), do_gelu_(g), hwc8_(h), qk_norm_(qn) { init_f(); }
+    NormGemmAttnPlugin(int32_t n, int32_t g, int32_t h = 0, int32_t qn = 0) : n_out_(n), do_gelu_(g), hwc8_(h), qk_norm_(qn) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C31NormGemmK2Plugin(n_out_, do_gelu_, hwc8_, qk_norm_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) NormGemmAttnPlugin(n_out_, do_gelu_, hwc8_, qk_norm_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C31NormGemmK2_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_NormGemmAttn"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
@@ -2228,7 +2228,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 5 || no != 1 || p < 0 || p > 5) return false;
         bool const is_act = (p == 0 || p == 5);
-        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -2244,14 +2244,14 @@ public:
             }
             use_bn128_ = (l2 > 0 && l2 < 16 * 1024 * 1024 && maj >= 8);
         }
-        if (cudaFuncSetAttribute(c10_norm_gemm_448_bn128_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_448_bn128_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, true,  true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(c10_norm_gemm_kernel<448, false, false, false, true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+        if (cudaFuncSetAttribute(norm_gemm_448_bn128_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_448_bn128_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, true,  true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, false, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+            cudaFuncSetAttribute(norm_gemm_kernel<448, false, false, false, true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
             return 1;
         }
         return 0;
@@ -2266,29 +2266,29 @@ public:
         auto* B  = static_cast<__half const*>(in[4]);
         auto* O  = static_cast<__half*>(out[0]);
         if (qk_norm_) {
-            if ((M & 127) == 0)    c10_norm_gemm_kernel<448, false, true,  true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else if ((M & 7) == 0) c10_norm_gemm_kernel<448, false, false, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-            else                   c10_norm_gemm_kernel<448, false, false, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-        } else if (use_bn128_ && (M & 127) == 0) c10_norm_gemm_448_bn128_kernel<true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-        else if (use_bn128_ && (M & 7) == 0)     c10_norm_gemm_448_bn128_kernel<false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-        else if ((M & 127) == 0)                 c10_norm_gemm_kernel<448, false, true,  true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-        else if ((M & 7) == 0)                   c10_norm_gemm_kernel<448, false, false, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-        else                                     c10_norm_gemm_kernel<448, false, false, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            if ((M & 127) == 0)    norm_gemm_kernel<448, false, true,  true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else if ((M & 7) == 0) norm_gemm_kernel<448, false, false, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            else                   norm_gemm_kernel<448, false, false, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        } else if (use_bn128_ && (M & 127) == 0) norm_gemm_448_bn128_kernel<true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        else if (use_bn128_ && (M & 7) == 0)     norm_gemm_448_bn128_kernel<false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        else if ((M & 127) == 0)                 norm_gemm_kernel<448, false, true,  true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        else if ((M & 7) == 0)                   norm_gemm_kernel<448, false, false, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        else                                     norm_gemm_kernel<448, false, false, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C31NormGemmK2Creator final : public IPluginCreatorV3One {
+class NormGemmAttnCreator final : public IPluginCreatorV3One {
     PluginField f_[4]; PluginFieldCollection fc_{4, f_};
 public:
-    C31NormGemmK2Creator() {
+    NormGemmAttnCreator() {
         f_[0] = {"n_out", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"do_gelu", nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
         f_[3] = {"qk_norm", nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C31NormGemmK2_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_NormGemmAttn"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -2300,99 +2300,99 @@ public:
             else if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "qk_norm")) qn = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C31NormGemmK2Plugin(n, g, h, qn);
+        return new (std::nothrow) NormGemmAttnPlugin(n, g, h, qn);
     }
 };
 
-static C10NormGemmCreator g_ng;
-static C10ProjFuseCreator g_pf;
-static C31NormGemmK2Creator g_ng_k2;
-} // namespace c10_fuse_gemm
+static NormGemmPackedCreator g_ng;
+static ProjFusePackedCreator g_pf;
+static NormGemmAttnCreator g_ng_attn;
+} // namespace fr_norm_gemm
 
-namespace c31_ng_host {
+namespace fr_norm_gemm_host {
 static bool g_ng_use_bn128 = false;
-int init_norm_gemm_k2_s15() noexcept {
+int init_norm_gemm_attn() noexcept {
     { int dev = 0, l2 = 64*1024*1024, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess) { cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev); cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev); } g_ng_use_bn128 = (l2 > 0 && l2 < 16*1024*1024 && maj >= 8); }
-    if (cudaFuncSetAttribute(c10_fuse_gemm::norm_gemm_near4_fused_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::norm_gemm_near4_fused_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_448_bn128_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_448_bn128_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, true,  true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-        cudaFuncSetAttribute(c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, false, true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+    if (cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_near4_fused_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_near4_fused_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_448_bn128_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_448_bn128_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_kernel<448, false, true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_kernel<448, false, false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_kernel<448, false, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_kernel<448, false, true,  true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_kernel<448, false, false, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_kernel<448, false, false, false, true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
         return 1;
     }
     return 0;
 }
-int launch_norm_gemm_k2_s15(
+int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
     int pack_qk, cudaStream_t stream, int qk_norm) noexcept {
     int const grid = (M + 127) / 128;
     if (qk_norm) {
         if (pack_qk && (M & 127) == 0)
-            c10_fuse_gemm::c10_norm_gemm_kernel<448, false, true,  true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            fr_norm_gemm::norm_gemm_kernel<448, false, true,  true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         else if (pack_qk && (M & 7) == 0)
-            c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            fr_norm_gemm::norm_gemm_kernel<448, false, false, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         else
-            c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+            fr_norm_gemm::norm_gemm_kernel<448, false, false, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     } else if (g_ng_use_bn128 && pack_qk && (M & 127) == 0)
-        c10_fuse_gemm::c10_norm_gemm_448_bn128_kernel<true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        fr_norm_gemm::norm_gemm_448_bn128_kernel<true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     else if (g_ng_use_bn128 && pack_qk && (M & 7) == 0)
-        c10_fuse_gemm::c10_norm_gemm_448_bn128_kernel<false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        fr_norm_gemm::norm_gemm_448_bn128_kernel<false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     else if (pack_qk && (M & 127) == 0)
-        c10_fuse_gemm::c10_norm_gemm_kernel<448, false, true,  true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        fr_norm_gemm::norm_gemm_kernel<448, false, true,  true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     else if (pack_qk && (M & 7) == 0)
-        c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        fr_norm_gemm::norm_gemm_kernel<448, false, false, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     else
-        c10_fuse_gemm::c10_norm_gemm_kernel<448, false, false, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+        fr_norm_gemm::norm_gemm_kernel<448, false, false, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
-int launch_norm_gemm_near2_s15(
+int launch_norm_gemm_near2(
     int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept {
     int const sh = shift ? 4 : 0;
     int const nwin = ((H + sh + 7) >> 3) * ((W_img + sh + 7) >> 3);
-    if (sh == 0) c10_fuse_gemm::norm_gemm_near2_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-    else         c10_fuse_gemm::norm_gemm_near2_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
+    if (sh == 0) fr_norm_gemm::norm_gemm_near2_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
+    else         fr_norm_gemm::norm_gemm_near2_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
 
-int launch_norm_gemm_near_any_s15(
+int launch_norm_gemm_near_any(
     int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept {
     int const sh = shift ? 4 : 0;
     int const nwin = ((H + sh + 7) >> 3) * ((W_img + sh + 7) >> 3);
     if (n_near == 2) {
-        if (sh == 0) c10_fuse_gemm::norm_gemm_near2_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-        else         c10_fuse_gemm::norm_gemm_near2_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
+        if (sh == 0) fr_norm_gemm::norm_gemm_near2_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
+        else         fr_norm_gemm::norm_gemm_near2_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
     } else if (n_near == 1) {
-        if (sh == 0) c10_fuse_gemm::norm_gemm_near1_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-        else         c10_fuse_gemm::norm_gemm_near1_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
+        if (sh == 0) fr_norm_gemm::norm_gemm_near1_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
+        else         fr_norm_gemm::norm_gemm_near1_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
     } else if (n_near == 4) {
-        if (sh == 0) c10_fuse_gemm::norm_gemm_near4_fused_kernel<0><<<nwin, 256, 49152, stream>>>(X, lw, lb, W, B, pq_n, pk_n, O_out, H, W_img);
-        else         c10_fuse_gemm::norm_gemm_near4_fused_kernel<4><<<nwin, 256, 49152, stream>>>(X, lw, lb, W, B, pq_n, pk_n, O_out, H, W_img);
+        if (sh == 0) fr_norm_gemm::norm_gemm_near4_fused_kernel<0><<<nwin, 256, 49152, stream>>>(X, lw, lb, W, B, pq_n, pk_n, O_out, H, W_img);
+        else         fr_norm_gemm::norm_gemm_near4_fused_kernel<4><<<nwin, 256, 49152, stream>>>(X, lw, lb, W, B, pq_n, pk_n, O_out, H, W_img);
     } else return 1;
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
-}  // namespace c31_ng_host
+}  // namespace fr_norm_gemm_host
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_fusegemm(int32_t& nb) noexcept {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = { &c10_fuse_gemm::g_ng, &c10_fuse_gemm::g_pf, &c10_fuse_gemm::g_ng_k2 };
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_norm_gemm(int32_t& nb) noexcept {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = { &fr_norm_gemm::g_ng, &fr_norm_gemm::g_pf, &fr_norm_gemm::g_ng_attn };
     nb = 3; return cs;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_fusegemm(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_norm_gemm(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

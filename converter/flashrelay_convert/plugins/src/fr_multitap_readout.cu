@@ -1,5 +1,5 @@
-#include "rd_plugin_common.h"
-// Cycle-9 Multi-Arch (SM75..SM120) Fused CatDiff + GEMM + Residual Y_state TRT IPluginV3
+#include "fr_plugin_common.h"
+// Multi-Arch (SM75..SM120) Fused Multi-Tap Residual Difference Readout TRT IPluginV3 (FR_MultiTapReadout)
 // Eliminates 85-170 MB cat_d intermediate + both Myelin Reshape copies with exact FP16-rounded diff math!
 // Inputs:
 //   0: y_state [1, H2, W2, 128] FP16
@@ -19,11 +19,11 @@
 #include <cstring>
 #include <new>
 
-namespace c31_rms_cond {
+namespace fr_rms_condition {
 int launch_rms_cond_fp16(__half const* X, __half* Y, int M, cudaStream_t stream) noexcept;
-}  // namespace c31_rms_cond
+}  // namespace fr_rms_condition
 
-namespace relaydual_catdiff_gemm {
+namespace fr_multitap_readout {
 __device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
@@ -172,7 +172,7 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
         for (int ni = 0; ni < 8; ++ni)
             acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
 
-    auto load_slice = [&](int ks, int st) RD_LAMBDA_INLINE {
+    auto load_slice = [&](int ks, int st) FR_LAMBDA_INLINE {
         int const term = ks >> 2;
         int const k_off = (ks & 3) * BK; // 0, 32, 64, 96
         // 256 threads load 512 uint4s of A (128x32) and 512 uint4s of B (128x32)
@@ -225,7 +225,7 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
         }
     };
 
-    auto compute_slice = [&](int st) RD_LAMBDA_INLINE {
+    auto compute_slice = [&](int st) FR_LAMBDA_INLINE {
         #pragma unroll
         for (int kh = 0; kh < 2; ++kh) { // two k=16 steps inside BK=32
             unsigned a_frag[2][4];
@@ -360,7 +360,7 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override { return new (std::nothrow) CatDiffGemmPlugin(n_extra_, alpha_u_, sub_mode_, hwc8_, out_rms_); }
-    char const* getPluginName() const noexcept override { return "RelayDualCatDiffGemm_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_MultiTapReadout"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return nb_out(); }
@@ -370,7 +370,7 @@ public:
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || no != nb_out() || pos < 0 || pos >= ni + no) return false;
         bool const is_act = (pos != 5);
-        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         return io[pos].desc.type == DataType::kHALF;
     }
     int32_t getOutputDataTypes(DataType* dt, int32_t no, DataType const*, int32_t) const noexcept override {
@@ -417,7 +417,7 @@ public:
             if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<2, 1, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
             else                catdiff_gemm_bm128_bn128_bk32_kernel<2, 0, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
         }
-        if (o_rms != nullptr) return c31_rms_cond::launch_rms_cond_fp16(o, o_rms, M, stream);
+        if (o_rms != nullptr) return fr_rms_condition::launch_rms_cond_fp16(o, o_rms, M, stream);
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
@@ -450,22 +450,22 @@ public:
         return new (std::nothrow) CatDiffGemmPlugin(ne, au, sm, h, orms);
     }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    char const* getPluginName() const noexcept override { return "RelayDualCatDiffGemm_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_MultiTapReadout"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 };
-} // namespace relaydual_catdiff_gemm
+} // namespace fr_multitap_readout
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_catdiff(int32_t& count) noexcept {
-    static relaydual_catdiff_gemm::Creator c1;
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_multitap_readout(int32_t& count) noexcept {
+    static fr_multitap_readout::Creator c1;
     static nvinfer1::IPluginCreatorInterface* const list[] = {&c1};
     count = 1;
     return list;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_catdiff(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_multitap_readout(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

@@ -1,29 +1,33 @@
 # flashrelay-convert
 
-`flashrelay-convert` converts a trained FlashRelay checkpoint (`.safetensors` or `.pth`) for NVIDIA TensorRT:
+`flashrelay-convert` turns any trained FlashRelay checkpoint (`.safetensors` or `.pth`) into a fast, ready-to-run **NVIDIA TensorRT** engine:
 
-- **TensorRT-only ONNX** (`--onnx`): the exported graph with FlashRelay's TensorRT plugin nodes (read only by this tool's engine builder);
-- **Self-contained TensorRT engine** (`--engine`): an `.engine` file with FlashRelay's CUDA kernels built in, ready to load in any program using the same TensorRT version with no external plugin library;
-- **Both** in one command (the default).
+- **TensorRT-only ONNX** (`--onnx`): an intermediate ONNX graph containing FlashRelay's custom fused `FR_*` TensorRT plugin nodes (intended for this tool's engine builder);
+- **Self-contained TensorRT engine** (`--engine`): a compiled `.engine` file with FlashRelay's CUDA kernels embedded directly inside it — ready to load in any app using the same TensorRT version with **no external `.dll` or `.so` required**;
+- **Both** in a single command (the default).
 
-After each build from a checkpoint, the engine is loaded in a fresh process with no external plugin library, run on a seeded test image, and verified against the PyTorch FP32 model on CPU.
+After every checkpoint build, the converter automatically loads the finished `.engine` in a clean process (without loading any external plugin library), runs it on a seeded test image, and verifies its output against CPU PyTorch FP32 before marking the engine ready.
 
-## What you need
+---
+
+## Requirements
 
 - **OS:** Windows 10/11 (64-bit, Visual C++ 2015–2022 Redistributable) or Linux / WSL2 (`x86_64`, `glibc >= 2.34`).
 - **GPU:** NVIDIA RTX 20 series or newer (`SM75+`) with a current NVIDIA driver.
 - **Python:** 64-bit Python 3.12, 3.13, or 3.14.
-- **No compiler required:** prebuilt CUDA plugin libraries for Windows and Linux are bundled. Visual Studio, GCC, and the CUDA Toolkit are not needed to convert models.
+- **No compiler needed:** prebuilt 5-architecture CUDA plugin libraries (`SM75, SM80, SM86, SM89, SM120 + PTX`) for Windows and Linux are bundled. You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
+
+---
 
 ## Install
 
 ### Windows
 
-1. Unpack the repository and open its `converter` folder.
-2. Double-click `install venv.bat` and choose the TensorRT version matching the application that will load your engines (default `11.4.0.106`; also `11.3.0.99` or `11.2.1.2`).
+1. Unpack the repository and open the `converter` folder.
+2. Double-click `install venv.bat` and select the TensorRT version matching the app that will load your engines (default `11.4.0.106`; also supports `11.3.0.99` and `11.2.1.2`).
 3. Double-click `run.bat` to open a command prompt where `flashrelay-convert` works from any folder.
 
-To install non-interactively, run `"install venv.bat" 11.4.0.106`.
+For non-interactive installation, run `"install venv.bat" 11.4.0.106`.
 
 ### Linux / WSL2
 
@@ -33,11 +37,13 @@ chmod +x install_venv.sh
 source venv/bin/activate
 ```
 
-Running the installer again with another version switches the TensorRT version of the existing `venv`.
+Running the installer again with another version switches the TensorRT version inside the existing `venv`.
 
-**Note:** A TensorRT engine only loads in the TensorRT version and on the GPU model that built it.
+> **Note:** A compiled TensorRT `.engine` file is specific to the GPU model and TensorRT version that built it.
 
-## Use
+---
+
+## Usage
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
@@ -47,58 +53,85 @@ flashrelay-convert model_dynamic.onnx --min 256x256 --opt 960x540 --max 1920x108
 flashrelay-convert -help
 ```
 
-### Sizes (required)
+### Choosing sizes (required)
 
-Sizes are written `WIDTHxHEIGHT` in pixels; both dimensions must be at least 32 and multiples of 4.
+Sizes are written `WIDTHxHEIGHT` in pixels; both dimensions must be at least `32` and multiples of `4`.
 
-- `--size WxH`: a **fixed** engine for one input resolution.
-- `--min WxH --opt WxH --max WxH`: a dynamic ONNX and a **size-range** engine accepting any aligned resolution from `--min` to `--max`, tuned for `--opt`.
-- From an `.onnx` file: a fixed ONNX carries its own size; a dynamic ONNX requires `--min --opt --max`.
+- **`--size WxH`** — builds a **fixed-size** engine tuned exclusively for one resolution (fastest).
+- **`--min WxH --opt WxH --max WxH`** — builds a **size-range** (dynamic) engine that accepts any 4-aligned resolution from `--min` to `--max`, optimized around `--opt`.
+- **From an `.onnx` file:** a fixed ONNX carries its own size; a dynamic ONNX requires `--min --opt --max`.
 
-### Options
+### All options
 
-| Option | Meaning |
+| Option | Purpose |
 |---|---|
-| `<input>` | Checkpoint (`.safetensors` or `.pth`) or an `.onnx` file written by this tool |
-| `--onnx` | Write the TensorRT-only ONNX |
-| `--engine` | Build the self-contained TensorRT engine (neither flag: both) |
-| `--size WxH` | One fixed input size |
-| `--min`, `--opt`, `--max WxH` | Smallest, optimal, and largest size of a size range |
-| `--state-key KEY` | Entry of a `.pth` file holding the weights (default: `params_ema`, else `params`) |
-| `--out FOLDER` | Output directory (default: input file's directory) |
-| `--test IMAGE` | Upscale `IMAGE` with the new engine, save a PNG beside it, and print time per image |
-| `--no-verify` | Skip the post-build PyTorch FP32 self-check |
-| `--overwrite` | Replace existing outputs from this run |
+| `<input>` | Checkpoint (`.safetensors` or `.pth`) or an `.onnx` file exported by this tool |
+| `--onnx` | Write only the TensorRT-only `.onnx` graph |
+| `--engine` | Build only the self-contained `.engine` file (omit both flags to write both) |
+| `--size WxH` | Single fixed input size |
+| `--min`, `--opt`, `--max WxH` | Smallest, optimal, and largest input sizes for a dynamic engine |
+| `--state-key KEY` | Dictionary key inside a `.pth` file (default: `params_ema`, else `params`) |
+| `--out FOLDER` | Output folder (default: same folder as `<input>`) |
+| `--test IMAGE` | Upscale `IMAGE` with the new engine, save a PNG beside it, and print inference time |
+| `--no-verify` | Skip the post-build PyTorch FP32 accuracy check |
+| `--overwrite` | Overwrite existing outputs from a previous run |
 | `--gpu INDEX` | NVIDIA GPU index (default `0`) |
 | `--plugin-lib LIB` | Override the bundled plugin library (`.dll` / `.so`) |
-| `--verbose` | Print TensorRT warnings and info logs |
-| `-h`, `-help`, `--help` | Show full help |
+| `--verbose` | Show TensorRT warnings and builder info logs |
+| `-h`, `-help`, `--help` | Show full CLI help |
 
-### Output names
+### Output files
 
-Outputs are written as `<model>_<size>.onnx`, `<model>_<size or range>_trt<version>.engine`, and `<model>_<size or range>_trt<version>.json`. Existing files are never overwritten unless `--overwrite` is passed. During verification, the engine is held as `.engine.unchecked` and renamed to `.engine` only after passing (or `.engine.failed` if verification fails).
+Outputs are saved as `<model>_<size>.onnx`, `<model>_<size_or_range>_trt<version>.engine`, and `<model>_<size_or_range>_trt<version>.json`. Existing files are never overwritten unless `--overwrite` is passed. During verification, the engine is staged as `.engine.unchecked` and renamed to `.engine` only after passing (or `.engine.failed` if verification fails).
 
-## Using an engine in your own program
+---
 
-The `.json` sidecar beside each engine records its exact interface:
+## Loading an Engine in Your Own App
 
-- **Input:** `input_aligned_4`, FP32, NCHW, batch 1, RGB in `[0, 1]`. For exact border parity with PyTorch, feed multiples of 4 (`>= 32`); unaligned inputs can be reflect/edge-padded to multiples of 4 and cropped after inference.
+Each engine writes a matching `.json` sidecar describing its exact I/O contract:
+
+- **Input:** `input_aligned_4`, FP32, NCHW, batch `1`, RGB in `[0, 1]`. For exact border parity with PyTorch, pass multiples of `4` (`>= 32`); pad unaligned images with reflect/edge padding to multiples of `4` and crop the 2× output afterward.
 - **Output:** `output`, FP32, NCHW, RGB, `2×` input width and height. Clip to `[0, 1]` before converting to 8-bit.
-- **No plugin library required (trusted engines):** enable embedded host code on your TensorRT runtime (`runtime.engine_host_code_allowed = True` in Python, or `IRuntime::setEngineHostCodeAllowed(true)` in C++) before calling `deserializeCudaEngine` in the matching TensorRT version. Because embedded plugins execute native code, enable this only for trusted engines you built yourself.
-- **Use CUDA graphs:** capture one `enqueueV3` / `execute_async_v3` call per execution context and shape (after one uncaptured warm-up call for that shape), then replay the graph for subsequent frames.
+- **Zero external plugin dependencies (trusted engines):** enable embedded host code on your TensorRT runtime (`runtime.engine_host_code_allowed = True` in Python, or `IRuntime::setEngineHostCodeAllowed(true)` in C++) before calling `deserializeCudaEngine` in the matching TensorRT version. Because embedded plugins execute native code, enable this only for engines you trust.
+- **Capture CUDA graphs for peak speed:** run one uncaptured warm-up call per execution context and shape, capture one `enqueueV3` / `execute_async_v3` call into a CUDA graph, and replay that graph on every subsequent frame.
 
-## Limits
+---
 
-- Supports the FlashRelay ×2 architecture (batch 1, FP16 Tensor Core trunk, FP32 I/O) only.
-- The largest input size must keep `448 × (W / 2) × (H / 2) < 2^31` and both dimensions `<= 262,140` px for 32-bit indexing and CUDA grid launch bounds.
+## Inside the Custom CUDA Plugin Library
 
-## Rebuilding the CUDA plugins (optional)
+All FlashRelay TensorRT plugins live in [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/) and compile into one unified multi-architecture library (`915` audited kernels, `0` register spills across `SM75–SM120 + PTX`):
 
-Source files and the build script live in [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/). Rebuilding the full default target set (`SM75, SM80, SM86, SM89, SM120 + PTX`) requires NVCC (CUDA 12.8+ or 13.x), TensorRT 11.x headers (`NvInfer.h`), and GCC (Linux) or an MSVC x64 Developer Command Prompt (Windows):
+| Source file | TensorRT Op(s) | Role in the network |
+|---|---|---|
+| `fr_stem_pack.cu` | `FR_StemPack` | Dual-origin `(0,0)` + `(1,1)` stem GELU and 80-ch aligned packing |
+| `fr_transformer_block.cu` | `FR_TransformerBlockAdd`, `FR_TransformerBlockSub` | Whole-block L2-resident fused Transformer block (NormGemm + Bifocal + FFN) |
+| `fr_tile_routed_attn.cu` | `FR_TileRoutedBlock`, `FR_TileRoutedAttn*` | 16×16 tile-routed sparse attention (Flash-IET) & fused routed block |
+| `fr_bifocal_attn.cu`, `fr_attn_near_w8.cu`, `fr_attn_far_w32.cu` | `FR_BifocalAttn*` | Split-head W8 near + W32 far FlashAttention kernels |
+| `fr_norm_gemm.cu` | `FR_NormGemmAttn`, `FR_NormGemmPacked`, `FR_ProjFusePacked` | Fused LayerNorm + Tensor Core GEMM (with optional bounded Q/K norm) |
+| `fr_smooth_query.cu` | `FR_SmoothQuery` | Spatially gated W32 smooth-query blending (`G1.2` far head) |
+| `fr_fused_ffn.cu`, `fr_spatial_ffn.cu` | `FR_FusedFFNAdd/Sub`, `FR_SpatialFFNAdd/SubPacked` | L2-resident fused attention projection + `3×3` depthwise spatial-gated FFN |
+| `fr_phase_crossing.cu`, `fr_reverse_proj.cu` | `FR_PhaseCrossing`, `FR_ReverseProjAdd` | Synchronization bridges between `(0,0)` primary and `(1,1)` companion grids |
+| `fr_regional_atd.cu` | `FR_RegionalATD` | Zero-sort 64-slot regional adaptive token dictionary (`G4` exit) |
+| `fr_rms_condition.cu` | `FR_RMSCondition` | Affine-free FP32 bounded RMS conditioning |
+| `fr_chart_bridge.cu`, `fr_multitap_readout.cu` | `FR_ChartBridge`, `FR_MultiTapReadout` | `G5` full-res feature-chart bridge and 3-tap residual difference readout |
+| `fr_tail_fusion.cu`, `fr_detail_head_gate.cu` | `FR_TailPackInputs`, `FR_TailFuseAndHaar`, `FR_DetailHeadPack`, `FR_DetailHeadGate` | Dual-origin tail fusion, Haar feedback packing, and detail-head spatial gate |
+| `fr_bicubic_output.cu` | `FR_BicubicOutput` | Fused 2× FP32 bicubic base skip + FP16 residual epilogue → FP32 output |
+| `fr_plugin_registry.cu`, `fr_plugin_common.h` | — | Unified TensorRT `IPluginV3` creator registry and cross-version format helpers |
+
+### Rebuilding the CUDA plugins (optional)
+
+Rebuilding the full default 5-architecture fatbin (`SM75, SM80, SM86, SM89, SM120 + PTX`) requires `nvcc` (CUDA 12.8+ or 13.x), TensorRT 11.x headers (`NvInfer.h`), and GCC (Linux) or an MSVC x64 Developer Command Prompt (Windows):
 
 ```bash
 python flashrelay_convert/plugins/src/build_plugins.py --audit
 ```
+
+---
+
+## Limits
+
+- Supports the FlashRelay 2× architecture (batch 1, FP16 Tensor Core trunk, FP32 I/O) only.
+- The largest input size must keep `448 × (W / 2) × (H / 2) < 2^31` and both dimensions `<= 262,140` px for 32-bit indexing and CUDA grid bounds.
 
 ## License
 

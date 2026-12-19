@@ -1,4 +1,4 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <NvInferRuntime.h>
@@ -10,7 +10,7 @@
 
 // Dual-origin (0,0) + (1,1) NHWC80 stem pack with exact GELU + 4 zero-padded channels.
 // Unified all-resolution kernel supporting any even (H, W) >= 4.
-namespace c15 {
+namespace fr_stem_pack_kern {
 
 __global__ __launch_bounds__(256, 2) void stem80_any(
     const __half* __restrict__ rgb,
@@ -78,12 +78,12 @@ __global__ __launch_bounds__(256, 2) void stem80_any(
     }
 }
 
-}  // namespace c15
+}  // namespace fr_stem_pack_kern
 
-namespace c15_stem80_plugin {
+namespace fr_stem_pack {
 using namespace nvinfer1;
 
-class C15Stem80Plugin final : public IPluginV3,
+class StemPackPlugin final : public IPluginV3,
                               public IPluginV3OneCore,
                               public IPluginV3OneBuild,
                               public IPluginV3OneRuntime {
@@ -93,16 +93,16 @@ class C15Stem80Plugin final : public IPluginV3,
     void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 
 public:
-    explicit C15Stem80Plugin(int32_t hwc8 = 0) : hwc8_(hwc8) { init_f(); }
+    explicit StemPackPlugin(int32_t hwc8 = 0) : hwc8_(hwc8) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C15Stem80Plugin(hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) StemPackPlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C15Stem80_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_StemPack"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 3; }
@@ -133,7 +133,7 @@ public:
         if (!io || ni != 2 || no != 3 || p < 0 || p >= ni + no) return false;
         if (io[p].desc.type != DataType::kHALF) return false;
         if (p == 0) return io[p].desc.format == TensorFormat::kLINEAR;
-        return rd_match_nhwc_fmt(p, io, 1, hwc8_ != 0);
+        return fr_match_nhwc_fmt(p, io, 1, hwc8_ != 0);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -148,7 +148,7 @@ public:
         int const W = static_cast<int>(inDesc[0].dims.d[3]);
         if ((H & 1) != 0 || (W & 1) != 0 || H < 2 || W < 2) return 1;
         int const Ht = H >> 1, Wt = W >> 1;
-        c15::stem80_any<<<dim3((Wt + 7) / 8, (Ht + 7) / 8, 1), 256, 0, stream>>>(
+        fr_stem_pack_kern::stem80_any<<<dim3((Wt + 7) / 8, (Ht + 7) / 8, 1), 256, 0, stream>>>(
             static_cast<__half const*>(in[0]), static_cast<__half const*>(in[1]),
             static_cast<__half*>(out[0]), static_cast<__half*>(out[1]), static_cast<__half*>(out[2]), H, W);
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
@@ -156,13 +156,13 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C15Stem80Creator final : public IPluginCreatorV3One {
+class StemPackCreator final : public IPluginCreatorV3One {
     PluginField f_[1];
     PluginFieldCollection fc_{1, f_};
 
 public:
-    C15Stem80Creator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
-    char const* getPluginName() const noexcept override { return "C15Stem80_TRT"; }
+    StemPackCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    char const* getPluginName() const noexcept override { return "FR_StemPack"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -170,19 +170,19 @@ public:
         int32_t h = 0;
         if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
             if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
-        return new (std::nothrow) C15Stem80Plugin(h);
+        return new (std::nothrow) StemPackPlugin(h);
     }
 };
-static C15Stem80Creator g_stem80_creator;
+static StemPackCreator g_stem80_creator;
 
 nvinfer1::IPluginCreatorInterface* get_creator() noexcept { return &g_stem80_creator; }
-}  // namespace c15_stem80_plugin
+}  // namespace fr_stem_pack
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {c15_stem80_plugin::get_creator()};
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = {fr_stem_pack::get_creator()};
     nb = 1;
     return cs;
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

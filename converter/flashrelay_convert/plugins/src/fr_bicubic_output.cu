@@ -1,4 +1,4 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <NvInferRuntime.h>
@@ -8,11 +8,11 @@
 
 // Fused FP32 bicubic x2 skip + NHWC16 FP16 residual epilogue -> FP32 NCHW output.
 // Supports arbitrary (H, W) (including non-multiples of 16 via bounds guards after barriers).
-__device__ __forceinline__ float2 rd_output_round(float x, float y) {
+__device__ __forceinline__ float2 fr_output_round(float x, float y) {
     return make_float2(x, y);
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void c16_bicubic_cast_output(
+extern "C" __global__ __launch_bounds__(256, 4) void fr_bicubic_output_kernel(
     float const* __restrict__ x_lr,
     __half const* __restrict__ res1_nhwc16,
     float* __restrict__ y_hr,
@@ -54,15 +54,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void c16_bicubic_cast_output(
     size_t const WHR = static_cast<size_t>(W) << 1;
     float* yc = y_hr + static_cast<size_t>(c) * (static_cast<size_t>(H) << 1) * WHR;
     *reinterpret_cast<float2*>(yc + (static_cast<size_t>(gy) * 2 + 0) * WHR + static_cast<size_t>(gx) * 2) =
-        rd_output_round((W0 * e0 + W1 * e1 + W2 * e2 + W3 * e3) + r00, (W0 * o0 + W1 * o1 + W2 * o2 + W3 * o3) + r01);
+        fr_output_round((W0 * e0 + W1 * e1 + W2 * e2 + W3 * e3) + r00, (W0 * o0 + W1 * o1 + W2 * o2 + W3 * o3) + r01);
     *reinterpret_cast<float2*>(yc + (static_cast<size_t>(gy) * 2 + 1) * WHR + static_cast<size_t>(gx) * 2) =
-        rd_output_round((W3 * e1 + W2 * e2 + W1 * e3 + W0 * e4) + r10, (W3 * o1 + W2 * o2 + W1 * o3 + W0 * o4) + r11);
+        fr_output_round((W3 * e1 + W2 * e2 + W1 * e3 + W0 * e4) + r10, (W3 * o1 + W2 * o2 + W1 * o3 + W0 * o4) + r11);
 }
 
-namespace c16_tc_plugin {
+namespace fr_bicubic_output {
 using namespace nvinfer1;
 
-class C16BicubicCastOutputPlugin final : public IPluginV3,
+class BicubicOutputPlugin final : public IPluginV3,
                                          public IPluginV3OneCore,
                                          public IPluginV3OneBuild,
                                          public IPluginV3OneRuntime {
@@ -72,16 +72,16 @@ class C16BicubicCastOutputPlugin final : public IPluginV3,
     void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 
 public:
-    explicit C16BicubicCastOutputPlugin(int32_t hwc8 = 0) : hwc8_(hwc8) { init_f(); }
+    explicit BicubicOutputPlugin(int32_t hwc8 = 0) : hwc8_(hwc8) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C16BicubicCastOutputPlugin(hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) BicubicOutputPlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C16BicubicCastOutput_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_BicubicOutput"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
@@ -102,7 +102,7 @@ public:
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 2 || no != 1 || p < 0 || p > 2) return false;
-        if (p == 1) return rd_match_nhwc_fmt(p, io, 1, hwc8_ != 0) && io[p].desc.type == DataType::kHALF;
+        if (p == 1) return fr_match_nhwc_fmt(p, io, 1, hwc8_ != 0) && io[p].desc.type == DataType::kHALF;
         return io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kFLOAT;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
@@ -118,20 +118,20 @@ public:
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
                     void* const* out, void*, cudaStream_t stream) noexcept override {
         int const H = static_cast<int>(inDesc[0].dims.d[2]), W = static_cast<int>(inDesc[0].dims.d[3]);
-        c16_bicubic_cast_output<<<dim3((W + 15) / 16, (H + 15) / 16, 3), 256, 0, stream>>>(
+        fr_bicubic_output_kernel<<<dim3((W + 15) / 16, (H + 15) / 16, 3), 256, 0, stream>>>(
             static_cast<float const*>(in[0]), static_cast<__half const*>(in[1]), static_cast<float*>(out[0]), H, W);
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C16BicubicCastOutputCreator final : public IPluginCreatorV3One {
+class BicubicOutputCreator final : public IPluginCreatorV3One {
     PluginField f_[1];
     PluginFieldCollection fc_{1, f_};
 
 public:
-    C16BicubicCastOutputCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
-    char const* getPluginName() const noexcept override { return "C16BicubicCastOutput_TRT"; }
+    BicubicOutputCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    char const* getPluginName() const noexcept override { return "FR_BicubicOutput"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -139,19 +139,19 @@ public:
         int32_t h = 0;
         if (fc) for (int32_t i = 0; i < fc->nbFields; ++i)
             if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
-        return new (std::nothrow) C16BicubicCastOutputPlugin(h);
+        return new (std::nothrow) BicubicOutputPlugin(h);
     }
 };
-static C16BicubicCastOutputCreator g_tc_creator;
+static BicubicOutputCreator g_tc_creator;
 
 nvinfer1::IPluginCreatorInterface* get_creator() noexcept { return &g_tc_creator; }
-}  // namespace c16_tc_plugin
+}  // namespace fr_bicubic_output
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {c16_tc_plugin::get_creator()};
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = {fr_bicubic_output::get_creator()};
     nb = 1;
     return cs;
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

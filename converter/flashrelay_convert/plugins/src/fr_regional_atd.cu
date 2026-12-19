@@ -1,4 +1,4 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <NvInfer.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -14,7 +14,7 @@
 // =========================================================================
 using namespace nvinfer1;
 
-namespace c22_atd {
+namespace fr_regional_atd {
 
 static inline size_t align256(size_t n) noexcept { return (n + 255u) & ~static_cast<size_t>(255u); }
 
@@ -106,8 +106,8 @@ __global__ __launch_bounds__(256, 2) void atd_pool_tile_kernel(
         int const tc = tid & 7;
         int const ry = org_y + ((tok_base + tr) >> 5);
         int const rx = org_x + ((tok_base + tr) & 31);
-        int const py = rd_mirror_idx_pad(ry, H, 0, pb);
-        int const px = rd_mirror_idx_pad(rx, W, 0, pr);
+        int const py = fr_mirror_idx_pad(ry, H, 0, pb);
+        int const px = fr_mirror_idx_pad(rx, W, 0, pr);
         __half const* xp = x_in + (static_cast<size_t>(py) * W + px) * 128;
         float sq = 0.f;
         #pragma unroll
@@ -280,8 +280,8 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
         int const th_lane = tid & 1;
         int const ry = org_y + (tr >> 5);
         int const rx = org_x + (tr & 31);
-        int const py = rd_mirror_idx_pad(ry, H, 0, pb);
-        int const px = rd_mirror_idx_pad(rx, W, 0, pr);
+        int const py = fr_mirror_idx_pad(ry, H, 0, pb);
+        int const px = fr_mirror_idx_pad(rx, W, 0, pr);
         __half const* xp = x_in + (static_cast<size_t>(py) * W + px) * 128;
         float sq = 0.f;
         #pragma unroll
@@ -445,7 +445,7 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
     }
 }
 
-class C22AgentATDPlugin final : public IPluginV3,
+class RegionalATDPlugin final : public IPluginV3,
                                 public IPluginV3OneCore,
                                 public IPluginV3OneBuild,
                                 public IPluginV3OneRuntime {
@@ -459,15 +459,15 @@ class C22AgentATDPlugin final : public IPluginV3,
     }
 
 public:
-    explicit C22AgentATDPlugin(int32_t h = 0, int32_t orms = 0) : hwc8_(h), out_rms_(orms) { init_f(); }
+    explicit RegionalATDPlugin(int32_t h = 0, int32_t orms = 0) : hwc8_(h), out_rms_(orms) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C22AgentATDPlugin(hwc8_, out_rms_); }
-    char const* getPluginName() const noexcept override { return "C22AgentATD_TRT"; }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RegionalATDPlugin(hwc8_, out_rms_); }
+    char const* getPluginName() const noexcept override { return "FR_RegionalATD"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 
@@ -488,7 +488,7 @@ public:
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t nbOut) noexcept override {
         if (!io || nbOut != nb_out() || pos < 0 || pos >= nbIn + nbOut) return false;
         bool const is_act = (pos == 0 || pos >= nbIn);
-        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         if (pos == 0 || pos == 1 || pos >= nbIn) return io[pos].desc.type == DataType::kHALF;
         if (pos >= 2 && pos < nbIn) return io[pos].desc.type == DataType::kFLOAT;
         return false;
@@ -544,16 +544,16 @@ public:
     }
 };
 
-class C22AgentATDCreator final : public IPluginCreatorV3One {
+class RegionalATDCreator final : public IPluginCreatorV3One {
     PluginField f_[2];
     PluginFieldCollection fc_{2, f_};
 
 public:
-    C22AgentATDCreator() {
+    RegionalATDCreator() {
         f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"out_rms", nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C22AgentATD_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_RegionalATD"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -563,19 +563,19 @@ public:
             if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "out_rms")) orms = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C22AgentATDPlugin(h, orms);
+        return new (std::nothrow) RegionalATDPlugin(h, orms);
     }
 };
-static C22AgentATDCreator g_atd_creator;
+static RegionalATDCreator g_atd_creator;
 
 nvinfer1::IPluginCreatorInterface* get_creator() noexcept { return &g_atd_creator; }
-}  // namespace c22_atd
+}  // namespace fr_regional_atd
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {c22_atd::get_creator()};
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = {fr_regional_atd::get_creator()};
     nb = 1;
     return cs;
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

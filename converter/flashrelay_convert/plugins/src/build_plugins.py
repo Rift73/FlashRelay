@@ -1,6 +1,6 @@
 """Cross-platform builder and 5-SM zero-spill auditor for the unified FlashRelay TensorRT plugin library.
 
-Compiles all FlashRelay Stage 1.5 + K5 pure-CUDA IPluginV3 plugins into ONE self-contained
+Compiles all FlashRelay pure-CUDA IPluginV3 plugins into ONE self-contained
 multi-architecture library (SM75, SM80, SM86, SM89, SM120 + PTX) with static CUDA runtime
 (`--cudart static`) and zero link-time dependency on `nvinfer` (header-only IPluginV3 ABI):
   - Windows: `../bin/flashrelay_trt_plugins.dll`
@@ -25,26 +25,26 @@ import tempfile
 import time
 
 SOURCES = (
-    "C15Stem80Plugin.cu",
-    "C16TailCastPlugin.cu",
-    "C31CrossNormK3Plugin.cu",
-    "C31FlashATDSwizzlePlugin.cu",
-    "C31FlashIETv2S15Plugin.cu",
-    "C31RMSCondPlugin.cu",
-    "C31SmoothQueryW32Plugin.cu",
-    "C31SpatialFFNS15_K5Plugin.cu",
-    "C31SuperBlockS15Plugin.cu",
-    "C31SuperBifocalS15Plugin.cu",
-    "C31SuperFFNS15Plugin.cu",
-    "C31SuperFuseGemmS15_K5Plugin.cu",
-    "CelV2FuseGemmPlugin.cu",
-    "PhaseRelayCross.cu",
-    "RelayDualCatDiffGemmPlugin.cu",
-    "RelayDualPhaseGatePlugin.cu",
-    "RelayRefineTailPlugin.cu",
-    "c16_far_geom_unit_s15.cu",
-    "c16_near_compact_unit_s15.cu",
-    "rd_plugin_registry.cu",
+    "fr_attn_far_w32.cu",
+    "fr_attn_near_w8.cu",
+    "fr_bicubic_output.cu",
+    "fr_bifocal_attn.cu",
+    "fr_chart_bridge.cu",
+    "fr_detail_head_gate.cu",
+    "fr_fused_ffn.cu",
+    "fr_multitap_readout.cu",
+    "fr_norm_gemm.cu",
+    "fr_phase_crossing.cu",
+    "fr_plugin_registry.cu",
+    "fr_regional_atd.cu",
+    "fr_reverse_proj.cu",
+    "fr_rms_condition.cu",
+    "fr_smooth_query.cu",
+    "fr_spatial_ffn.cu",
+    "fr_stem_pack.cu",
+    "fr_tail_fusion.cu",
+    "fr_tile_routed_attn.cu",
+    "fr_transformer_block.cu",
 )
 
 
@@ -147,7 +147,7 @@ def audit_binary(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Build unified RelayDual pure-CUDA TensorRT IPluginV3 library")
+    ap = argparse.ArgumentParser(description="Build unified FlashRelay pure-CUDA TensorRT IPluginV3 library")
     ap.add_argument("--trt-include", default=None, help="Directory containing NvInfer.h / NvInferRuntimePlugin.h")
     ap.add_argument("--nvcc", default=None, help="Path to nvcc")
     ap.add_argument("--arches", default="75,80,86,89,120", help="Comma-separated SM targets")
@@ -181,7 +181,7 @@ def main() -> None:
         "-O3",
         "--use_fast_math",
         "-std=c++17",
-        "-DRD_UNIFIED_PLUGIN_LIB",
+        "-DFR_UNIFIED_PLUGIN_LIB",
         "--cudart", "static",
         "-t", "4",
         f"-I{src_dir}",
@@ -195,7 +195,7 @@ def main() -> None:
 
     t0 = time.time()
     print(f"[BUILD] Platform={platform.system()} | nvcc={nvcc} | SMs={','.join(arches)}{'+PTX' if not args.no_ptx else ''}", flush=True)
-    with tempfile.TemporaryDirectory(prefix="relaydual_build_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="flashrelay_build_") as tmp:
         tmp_dir = Path(tmp)
         obj_ext = ".obj" if is_win else ".o"
         objs: list[Path] = []

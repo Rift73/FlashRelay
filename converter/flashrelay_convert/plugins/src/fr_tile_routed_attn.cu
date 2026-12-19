@@ -1,4 +1,4 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <NvInfer.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8,51 +8,51 @@
 #include <new>
 
 // =========================================================================
-// Flash-IET v2 (Route Chaining: Seed -> Reuse -> Explore -> Reuse)
+// Flash-IET Tile-Routed Attention (Route Chaining: Seed -> Reuse -> Explore -> Reuse)
 // Pure-CUDA Multi-Arch (SM75, SM80, SM86, SM89, SM120 + PTX) Zero-Spill TRT Plugin
 //   - Fixed 288x288 fast path + arbitrary (H, W) dynamic path (supports freq [2,4,2] or axis_cs)
 // =========================================================================
 using namespace nvinfer1;
 
-namespace c16_nc_host {
-void launch_near_any_s15(
+namespace fr_attn_near_host {
+void launch_near_any(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W, cudaStream_t stream);
-}  // namespace c16_nc_host
+}  // namespace fr_attn_near_host
 
-namespace c10_bifocal {
-void launch_near_fp32qk_band_s15(
+namespace fr_bifocal_attn {
+void launch_near_fp32qk_band(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
     int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
-}  // namespace c10_bifocal
+}  // namespace fr_bifocal_attn
 
-namespace c31_ng_host {
-int init_norm_gemm_k2_s15() noexcept;
-int launch_norm_gemm_k2_s15(
+namespace fr_norm_gemm_host {
+int init_norm_gemm_attn() noexcept;
+int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
     int pack_qk, cudaStream_t stream, int qk_norm = 0) noexcept;
-int launch_norm_gemm_near2_s15(
+int launch_norm_gemm_near2(
     int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
-}  // namespace c31_ng_host
+}  // namespace fr_norm_gemm_host
 
-namespace c24_iet {
+namespace fr_tile_routed_attn {
 
 static inline size_t align256(size_t n) noexcept { return (n + 255u) & ~static_cast<size_t>(255u); }
 
-__device__ __forceinline__ int qk_off_k2(int r, int c) {
+__device__ __forceinline__ int qk_off_packed(int r, int c) {
     return ((r >> 3) * 1536)
          + ((c >> 3) * 64)
          + ((r & 7) * 8)
          + (c & 7);
 }
-__device__ __forceinline__ int vg_off_k2(int M, int r, int c) {
+__device__ __forceinline__ int vg_off_packed(int M, int r, int c) {
     return M * 192 + r * 256 + (c - 192);
 }
 
@@ -234,8 +234,8 @@ __global__ __launch_bounds__(256, 4) void iet_v2_pool_desc_kernel(
     int const ty = qt / tw, tx = qt - ty * tw;
     int const ry = ty * 16 + (tid >> 4);
     int const rx = tx * 16 + (tid & 15);
-    int const py = rd_mirror_idx_pad(ry, H, 0, pb);
-    int const px = rd_mirror_idx_pad(rx, W, 0, pr);
+    int const py = fr_mirror_idx_pad(ry, H, 0, pb);
+    int const px = fr_mirror_idx_pad(rx, W, 0, pr);
     int const mp = py * W + px;
     __half const* row = qkvg + static_cast<size_t>(mp) * 448;
 
@@ -245,9 +245,9 @@ __global__ __launch_bounds__(256, 4) void iet_v2_pool_desc_kernel(
     #pragma unroll
     for (int grp = 0; grp < 3; ++grp) {
         uint4 qv4 = __ldg(reinterpret_cast<uint4 const*>(
-            PACK_QK ? (qkvg + qk_off_k2(mp, ghead * 24 + grp * 8)) : (row + ghead * 24 + grp * 8)));
+            PACK_QK ? (qkvg + qk_off_packed(mp, ghead * 24 + grp * 8)) : (row + ghead * 24 + grp * 8)));
         uint4 kv4 = __ldg(reinterpret_cast<uint4 const*>(
-            PACK_QK ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + grp * 8)) : (row + 96 + ghead * 24 + grp * 8)));
+            PACK_QK ? (qkvg + qk_off_packed(mp, 96 + ghead * 24 + grp * 8)) : (row + 96 + ghead * 24 + grp * 8)));
         __half2 const* qh = reinterpret_cast<__half2 const*>(&qv4);
         __half2 const* kh = reinterpret_cast<__half2 const*>(&kv4);
         #pragma unroll
@@ -481,8 +481,8 @@ void iet_far_v2_kernel(
             for (int kt = 0; kt < 4; ++kt) {
                 int const k_tile = sm_tids[kt];
                 int const ky = k_tile / tw, kx = k_tile - ky * tw;
-                sm_kpy[kt][lane] = rd_mirror_idx_pad(ky * 16 + lane, H, 0, pb) * W;
-                sm_kpx[kt][lane] = rd_mirror_idx_pad(kx * 16 + lane, W, 0, pr);
+                sm_kpy[kt][lane] = fr_mirror_idx_pad(ky * 16 + lane, H, 0, pb) * W;
+                sm_kpx[kt][lane] = fr_mirror_idx_pad(kx * 16 + lane, W, 0, pr);
             }
         }
     }
@@ -497,11 +497,11 @@ void iet_far_v2_kernel(
             int const rr = i >> 2, c = i & 3;
             int const mp = q_whole
                 ? (q_base_mp + (rr >> 4) * W + (rr & 15))
-                : (rd_mirror_idx_pad(qy * 16 + (rr >> 4), H, 0, pb) * W + rd_mirror_idx_pad(qx * 16 + (rr & 15), W, 0, pr));
+                : (fr_mirror_idx_pad(qy * 16 + (rr >> 4), H, 0, pb) * W + fr_mirror_idx_pad(qx * 16 + (rr & 15), W, 0, pr));
             uint4 x = (c == 3)
                 ? __ldg(reinterpret_cast<uint4 const*>(pq_loc + (fhead * 256 + rr) * 8))
                 : __ldg(reinterpret_cast<uint4 const*>(PACK_QK
-                    ? (qkvg + qk_off_k2(mp, ghead * 24 + c * 8))
+                    ? (qkvg + qk_off_packed(mp, ghead * 24 + c * 8))
                     : (qkvg + mp * 448 + ghead * 24 + c * 8)));
             if constexpr (HALF_QK) {
                 x.x = mul_f16x2(x.x, sc_u); x.y = mul_f16x2(x.y, sc_u);
@@ -523,7 +523,7 @@ void iet_far_v2_kernel(
             uint4 x = (c == 3)
                 ? __ldg(reinterpret_cast<uint4 const*>(pq_loc + (fhead * 256 + rr) * 8))
                 : __ldg(reinterpret_cast<uint4 const*>(PACK_QK
-                    ? (qkvg + qk_off_k2(mp, ghead * 24 + c * 8))
+                    ? (qkvg + qk_off_packed(mp, ghead * 24 + c * 8))
                     : (qkvg + mp * 448 + ghead * 24 + c * 8)));
             if constexpr (HALF_QK) {
                 x.x = mul_f16x2(x.x, sc_u); x.y = mul_f16x2(x.y, sc_u);
@@ -534,7 +534,7 @@ void iet_far_v2_kernel(
     }
 #endif
 
-    auto stage = [&](int iter_idx, int slot) RD_LAMBDA_INLINE {
+    auto stage = [&](int iter_idx, int slot) FR_LAMBDA_INLINE {
         int const kt = iter_idx >> 2;
         int const slab = iter_idx & 3;
 
@@ -543,14 +543,14 @@ void iet_far_v2_kernel(
             int const loc_k = slab * 64 + r;
             int const mp = sm_kpy[kt][loc_k >> 4] + sm_kpx[kt][loc_k & 15];
             cp_async_16(&kv[slot][1][r][swz32_v2(r, c) * 8],
-                        PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + ghead * 32 + c * 8))
+                        PACK_QK ? (qkvg + vg_off_packed(M_tot, mp, 192 + ghead * 32 + c * 8))
                                 : (qkvg + mp * 448 + 192 + ghead * 32 + c * 8));
         } else if (tid < 192) {
             int const c = tid >> 6, r = tid & 63;
             int const loc_k = slab * 64 + r;
             int const mp = sm_kpy[kt][loc_k >> 4] + sm_kpx[kt][loc_k & 15];
             cp_async_16(&kv[slot][0][r][swz32_v2(r, c) * 8],
-                        PACK_QK ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + c * 8))
+                        PACK_QK ? (qkvg + qk_off_packed(mp, 96 + ghead * 24 + c * 8))
                                 : (qkvg + mp * 448 + 96 + ghead * 24 + c * 8));
         } else {
             int const r = tid - 192;
@@ -805,14 +805,14 @@ void iet_far_v2_kernel(
     int const r0 = warp * 16 + (lane >> 2);
     int const r1 = r0 + 8;
 
-    auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+    auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
         int const q_org_y = (q_tile / tw) * 16;
         int const q_org_x = (q_tile % tw) * 16;
         int const oy = q_org_y + (r_loc >> 4), ox = q_org_x + (r_loc & 15);
         if (oy >= H || ox >= W) return;
         int const mp = oy * W + ox;
         uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
-            PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 320 + ghead * 32 + t4 * 8))
+            PACK_QK ? (qkvg + vg_off_packed(M_tot, mp, 320 + ghead * 32 + t4 * 8))
                     : (qkvg + mp * 448 + 320 + ghead * 32 + t4 * 8)));
         __half2* yh = reinterpret_cast<__half2*>(&yq);
         __half2 const* gh = reinterpret_cast<__half2 const*>(&gq);
@@ -912,7 +912,7 @@ static inline void dispatch_iet_far(
     }
 }
 
-class C24IETv2BifocalPlugin final : public IPluginV3,
+class TileRoutedAttnPlugin final : public IPluginV3,
                                     public IPluginV3OneCore,
                                     public IPluginV3OneBuild,
                                     public IPluginV3OneRuntime {
@@ -923,7 +923,7 @@ class C24IETv2BifocalPlugin final : public IPluginV3,
     cudaEvent_t ev_start_{nullptr}, ev_done_{nullptr};
 
 public:
-    C24IETv2BifocalPlugin(int near_shift, int mode, int emit_ids, int pqk = 0, int vp = 0, int hwc8 = 0, int hq = 1)
+    TileRoutedAttnPlugin(int near_shift, int mode, int emit_ids, int pqk = 0, int vp = 0, int hwc8 = 0, int hq = 1)
         : near_shift_(near_shift), mode_(mode), emit_ids_(emit_ids), pack_qk_(pqk), v_perm_(vp), hwc8_(hwc8), half_qk_(hq) {
         f_[0] = {"near_shift", &near_shift_, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       &mode_,       PluginFieldType::kINT32, 1};
@@ -931,7 +931,7 @@ public:
         f_[3] = {"hwc8",       &hwc8_,       PluginFieldType::kINT32, 1};
         f_[4] = {"half_qk",    &half_qk_,    PluginFieldType::kINT32, 1};
     }
-    ~C24IETv2BifocalPlugin() noexcept override {
+    ~TileRoutedAttnPlugin() noexcept override {
         if (aux_stream_) cudaStreamDestroy(aux_stream_);
         if (ev_start_)   cudaEventDestroy(ev_start_);
         if (ev_done_)    cudaEventDestroy(ev_done_);
@@ -943,13 +943,13 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) C24IETv2BifocalPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_, hwc8_, half_qk_);
+        return new (std::nothrow) TileRoutedAttnPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_, hwc8_, half_qk_);
     }
     char const* getPluginName() const noexcept override {
-        if (pack_qk_ && v_perm_) return "C31IETv2K2V_TRT";
-        if (pack_qk_)            return "C31IETv2K2_TRT";
-        if (v_perm_)             return "C31IETv2V_TRT";
-        return "C24IETv2Bifocal_TRT";
+        if (pack_qk_ && v_perm_) return "FR_TileRoutedAttnFast";
+        if (pack_qk_)            return "FR_TileRoutedAttnQK";
+        if (v_perm_)             return "FR_TileRoutedAttnV";
+        return "FR_TileRoutedAttn";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -994,7 +994,7 @@ public:
     }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t) noexcept override {
         bool const is_act = (pos == 0 || pos == nbIn);
-        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         if (pos < nbIn) {
             if (pos <= 3) return io[pos].desc.type == DataType::kHALF;
             if (pos == 4 || pos == 5) return io[pos].desc.type == DataType::kFLOAT;
@@ -1072,10 +1072,10 @@ public:
         dispatch_iet_far(half_qk_, eff_pack_qk, v_perm_, mode_, emit_ids_, H, W, th, tw, qkvg, pq_loc, pk_loc, freq_in, workspace, in, out, yo, aux_stream_);
         int const nsh = near_shift_ ? 4 : 0;
         if (half_qk_) {
-            c16_nc_host::launch_near_any_s15(2, nsh, eff_pack_qk, v_perm_, qkvg, pqn, pkn, yo, H, W, stream);
+            fr_attn_near_host::launch_near_any(2, nsh, eff_pack_qk, v_perm_, qkvg, pqn, pkn, yo, H, W, stream);
         } else {
             int const nwin = ((H + nsh + 7) >> 3) * ((W + nsh + 7) >> 3);
-            c10_bifocal::launch_near_fp32qk_band_s15(2, nsh, eff_pack_qk, v_perm_, qkvg, pqn, pkn, yo, H, W, 0, nwin, 0, M, -1, stream);
+            fr_bifocal_attn::launch_near_fp32qk_band(2, nsh, eff_pack_qk, v_perm_, qkvg, pqn, pkn, yo, H, W, 0, nwin, 0, M, -1, stream);
         }
 
         if (cudaEventRecord(ev_done_, aux_stream_) != cudaSuccess) return 1;
@@ -1084,19 +1084,19 @@ public:
     }
 };
 
-class C24IETv2BifocalCreator final : public IPluginCreatorV3One {
+class TileRoutedAttnCreator final : public IPluginCreatorV3One {
     PluginField f_[5];
     PluginFieldCollection fc_{5, f_};
 
 public:
-    C24IETv2BifocalCreator() {
+    TileRoutedAttnCreator() {
         f_[0] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"emit_ids",   nullptr, PluginFieldType::kINT32, 1};
         f_[3] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
         f_[4] = {"half_qk",    nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C24IETv2Bifocal_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_TileRoutedAttn"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -1112,17 +1112,17 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "half_qk")) hq = v;
             }
         }
-        return new (std::nothrow) C24IETv2BifocalPlugin(ns, md, em, 0, 0, hwc8, hq);
+        return new (std::nothrow) TileRoutedAttnPlugin(ns, md, em, 0, 0, hwc8, hq);
     }
 };
 
 template <int PQK, int VP>
-class C31IETv2S15Creator final : public IPluginCreatorV3One {
+class TileRoutedAttnPackedCreator final : public IPluginCreatorV3One {
     PluginField f_[5];
     PluginFieldCollection fc_{5, f_};
 
 public:
-    C31IETv2S15Creator() {
+    TileRoutedAttnPackedCreator() {
         f_[0] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"emit_ids",   nullptr, PluginFieldType::kINT32, 1};
@@ -1130,9 +1130,9 @@ public:
         f_[4] = {"half_qk",    nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
-        if constexpr (PQK && VP) return "C31IETv2K2V_TRT";
-        else if constexpr (PQK)  return "C31IETv2K2_TRT";
-        else                     return "C31IETv2V_TRT";
+        if constexpr (PQK && VP) return "FR_TileRoutedAttnFast";
+        else if constexpr (PQK)  return "FR_TileRoutedAttnQK";
+        else                     return "FR_TileRoutedAttnV";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -1149,21 +1149,21 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "half_qk")) hq = v;
             }
         }
-        return new (std::nothrow) C24IETv2BifocalPlugin(ns, md, em, PQK, VP, hwc8, hq);
+        return new (std::nothrow) TileRoutedAttnPlugin(ns, md, em, PQK, VP, hwc8, hq);
     }
 };
 
-static C24IETv2BifocalCreator g_iet_v2_creator;
-static C31IETv2S15Creator<1, 0> g_iet_k2_creator;
-static C31IETv2S15Creator<0, 1> g_iet_v_creator;
-static C31IETv2S15Creator<1, 1> g_iet_k2v_creator;
+static TileRoutedAttnCreator g_iet_v2_creator;
+static TileRoutedAttnPackedCreator<1, 0> g_iet_qk_creator;
+static TileRoutedAttnPackedCreator<0, 1> g_iet_v_creator;
+static TileRoutedAttnPackedCreator<1, 1> g_iet_fast_creator;
 
 
-// Fused NormGemm + IETv2 Bifocal plugin (C31SuperIETBlock_TRT):
+// Fused NormGemm + IETv2 Bifocal plugin (FR_TileRoutedBlock):
 //   - On low-L2 SM80+ (e.g. RTX 3080): runs norm_gemm_near2_fused_kernel (writes Far QKVG + Near O)
 //     followed directly by IET descriptor pool + iet_far_v2 on a single stream!
 //   - On large-L2 (RTX 4080/5090), SM75, or unpacked-QK (M%8!=0): runs exact NormGemm + aux_stream IET Far + Near!
-class C31SuperIETBlockPlugin final : public IPluginV3,
+class TileRoutedBlockPlugin final : public IPluginV3,
                                      public IPluginV3OneCore,
                                      public IPluginV3OneBuild,
                                      public IPluginV3OneRuntime {
@@ -1175,7 +1175,7 @@ class C31SuperIETBlockPlugin final : public IPluginV3,
     cudaEvent_t ev_start_{nullptr}, ev_done_{nullptr};
 
 public:
-    C31SuperIETBlockPlugin(int near_shift, int mode, int emit_ids, int pqk = 1, int vp = 1, int hwc8 = 1, int hq = 1, int qn = 0)
+    TileRoutedBlockPlugin(int near_shift, int mode, int emit_ids, int pqk = 1, int vp = 1, int hwc8 = 1, int hq = 1, int qn = 0)
         : near_shift_(near_shift), mode_(mode), emit_ids_(emit_ids), pack_qk_(pqk), v_perm_(vp), hwc8_(hwc8), half_qk_(hq), qk_norm_(qn) {
         f_[0] = {"near_shift", &near_shift_, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       &mode_,       PluginFieldType::kINT32, 1};
@@ -1186,7 +1186,7 @@ public:
         f_[6] = {"half_qk",    &half_qk_,    PluginFieldType::kINT32, 1};
         f_[7] = {"qk_norm",    &qk_norm_,    PluginFieldType::kINT32, 1};
     }
-    ~C31SuperIETBlockPlugin() noexcept override {
+    ~TileRoutedBlockPlugin() noexcept override {
         if (aux_stream_) cudaStreamDestroy(aux_stream_);
         if (ev_start_)   cudaEventDestroy(ev_start_);
         if (ev_done_)    cudaEventDestroy(ev_done_);
@@ -1198,9 +1198,9 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) C31SuperIETBlockPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_, hwc8_, half_qk_, qk_norm_);
+        return new (std::nothrow) TileRoutedBlockPlugin(near_shift_, mode_, emit_ids_, pack_qk_, v_perm_, hwc8_, half_qk_, qk_norm_);
     }
-    char const* getPluginName() const noexcept override { return "C31SuperIETBlock_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_TileRoutedBlock"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 
@@ -1243,7 +1243,7 @@ public:
     }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t) noexcept override {
         bool const is_act = (pos == 0 || pos == nbIn);
-        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         if (pos < nbIn) {
             if (pos <= 7) return io[pos].desc.type == DataType::kHALF;
             if (pos == 8 || pos == 9) return io[pos].desc.type == DataType::kFLOAT;
@@ -1286,7 +1286,7 @@ public:
             l2_bytes_ = (l2 > 0) ? l2 : (64 * 1024 * 1024);
             sm_major_ = maj;
         }
-        if (c31_ng_host::init_norm_gemm_k2_s15() != 0) return 1;
+        if (fr_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
         static int siet_carve_done = 0;
         if (!siet_carve_done) {
             cudaFuncSetAttribute(iet_far_v2_kernel<0, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -1346,7 +1346,7 @@ public:
 
         bool const use_ng_near2 = (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) && eff_pack_qk && v_perm_ && half_qk_ && !qk_norm_;
         if (use_ng_near2) {
-            if (c31_ng_host::launch_norm_gemm_near2_s15(
+            if (fr_norm_gemm_host::launch_norm_gemm_near2(
                     near_shift_ ? 4 : 0, X, ng_lw, ng_lb, ng_W, ng_B, pqn, pkn, qkvg_ws, yo, H, W, stream) != 0) {
                 return 1;
             }
@@ -1354,7 +1354,7 @@ public:
             return cudaGetLastError() == cudaSuccess ? 0 : 1;
         }
 
-        if (c31_ng_host::launch_norm_gemm_k2_s15(X, ng_lw, ng_lb, ng_W, ng_B, qkvg_ws, M, eff_pack_qk, stream, qk_norm_) != 0) {
+        if (fr_norm_gemm_host::launch_norm_gemm_attn(X, ng_lw, ng_lb, ng_W, ng_B, qkvg_ws, M, eff_pack_qk, stream, qk_norm_) != 0) {
             return 1;
         }
         if (cudaEventRecord(ev_start_, stream) != cudaSuccess) return 1;
@@ -1363,10 +1363,10 @@ public:
         dispatch_iet_far(half_qk_, eff_pack_qk, v_perm_, mode_, emit_ids_, H, W, th, tw, qkvg_ws, pq_loc, pk_loc, freq_in, desc_ws, iet_in, out, yo, aux_stream_);
         int const nsh = near_shift_ ? 4 : 0;
         if (half_qk_) {
-            c16_nc_host::launch_near_any_s15(2, nsh, eff_pack_qk, v_perm_, qkvg_ws, pqn, pkn, yo, H, W, stream);
+            fr_attn_near_host::launch_near_any(2, nsh, eff_pack_qk, v_perm_, qkvg_ws, pqn, pkn, yo, H, W, stream);
         } else {
             int const nwin = ((H + nsh + 7) >> 3) * ((W + nsh + 7) >> 3);
-            c10_bifocal::launch_near_fp32qk_band_s15(2, nsh, eff_pack_qk, v_perm_, qkvg_ws, pqn, pkn, yo, H, W, 0, nwin, 0, M, -1, stream);
+            fr_bifocal_attn::launch_near_fp32qk_band(2, nsh, eff_pack_qk, v_perm_, qkvg_ws, pqn, pkn, yo, H, W, 0, nwin, 0, M, -1, stream);
         }
 
         if (cudaEventRecord(ev_done_, aux_stream_) != cudaSuccess) return 1;
@@ -1375,11 +1375,11 @@ public:
     }
 };
 
-class C31SuperIETBlockCreator final : public IPluginCreatorV3One {
+class TileRoutedBlockCreator final : public IPluginCreatorV3One {
     PluginField f_[8];
     PluginFieldCollection fc_{8, f_};
 public:
-    C31SuperIETBlockCreator() {
+    TileRoutedBlockCreator() {
         f_[0] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"mode",       nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"emit_ids",   nullptr, PluginFieldType::kINT32, 1};
@@ -1389,7 +1389,7 @@ public:
         f_[6] = {"half_qk",    nullptr, PluginFieldType::kINT32, 1};
         f_[7] = {"qk_norm",    nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C31SuperIETBlock_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_TileRoutedBlock"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -1408,28 +1408,28 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "qk_norm")) qn = v;
             }
         }
-        return new (std::nothrow) C31SuperIETBlockPlugin(ns, md, em, pqk, vp, hwc8, hq, qn);
+        return new (std::nothrow) TileRoutedBlockPlugin(ns, md, em, pqk, vp, hwc8, hq, qn);
     }
 };
 
-static C31SuperIETBlockCreator g_super_iet_creator;
+static TileRoutedBlockCreator g_super_iet_creator;
 
 void collect_creators(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx) noexcept {
     dst[idx++] = &g_iet_v2_creator;
-    dst[idx++] = &g_iet_k2_creator;
+    dst[idx++] = &g_iet_qk_creator;
     dst[idx++] = &g_iet_v_creator;
-    dst[idx++] = &g_iet_k2v_creator;
+    dst[idx++] = &g_iet_fast_creator;
     dst[idx++] = &g_super_iet_creator;
 }
-}  // namespace c24_iet
+}  // namespace fr_tile_routed_attn
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
     static nvinfer1::IPluginCreatorInterface* cs[5];
     int32_t idx = 0;
-    c24_iet::collect_creators(cs, idx);
+    fr_tile_routed_attn::collect_creators(cs, idx);
     nb = idx;
     return cs;
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

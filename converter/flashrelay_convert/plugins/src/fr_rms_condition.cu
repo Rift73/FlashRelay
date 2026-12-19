@@ -1,4 +1,4 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 // FlashRelay v2 Bounded RMS Conditioning Plugin (SM75..SM120 Zero-Spill)
 //   Math: R(x) = x * rsqrt(1 + mean_c(x^2)) in FP32 along channel dim C=128
 //   Supports FP16 (16 threads/token, uint4 128-bit coalesced) and FP32 fallback.
@@ -9,7 +9,7 @@
 #include <cstring>
 #include <new>
 
-namespace c31_rms_cond {
+namespace fr_rms_condition {
 using namespace nvinfer1;
 
 __device__ __forceinline__ __half2 h2bits(unsigned v) {
@@ -39,7 +39,7 @@ __device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
 }
 
 __global__ __launch_bounds__(256, 4)
-void c31_rms_cond_fp16_kernel(__half const* __restrict__ X, __half* __restrict__ Y, int M) {
+void rms_condition_fp16_kernel(__half const* __restrict__ X, __half* __restrict__ Y, int M) {
     int const tid = threadIdx.x;
     int const r = static_cast<int>(blockIdx.x) * 16 + (tid >> 4);
     if (r >= M) return;
@@ -67,7 +67,7 @@ void c31_rms_cond_fp16_kernel(__half const* __restrict__ X, __half* __restrict__
 }
 
 __global__ __launch_bounds__(256, 4)
-void c31_rms_cond_fp32_kernel(float const* __restrict__ X, float* __restrict__ Y, int M) {
+void rms_condition_fp32_kernel(float const* __restrict__ X, float* __restrict__ Y, int M) {
     int const tid = threadIdx.x;
     int const r = static_cast<int>(blockIdx.x) * 16 + (tid >> 4);
     if (r >= M) return;
@@ -85,7 +85,7 @@ void c31_rms_cond_fp32_kernel(float const* __restrict__ X, float* __restrict__ Y
     yp[lane16 * 2 + 1] = make_float4(b.x * inv, b.y * inv, b.z * inv, b.w * inv);
 }
 
-class C31RMSCondPlugin final : public IPluginV3,
+class RMSConditionPlugin final : public IPluginV3,
                                public IPluginV3OneCore,
                                public IPluginV3OneBuild,
                                public IPluginV3OneRuntime {
@@ -95,16 +95,16 @@ class C31RMSCondPlugin final : public IPluginV3,
     void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 
 public:
-    explicit C31RMSCondPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
+    explicit RMSConditionPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C31RMSCondPlugin(hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) RMSConditionPlugin(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C31RMSCond_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_RMSCondition"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
@@ -126,7 +126,7 @@ public:
         if (io[p].desc.type == DataType::kFLOAT) {
             return (hwc8_ == 0) && (io[p].desc.format == TensorFormat::kLINEAR);
         }
-        return rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0);
+        return fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -142,10 +142,10 @@ public:
         int const M = static_cast<int>(inDesc[0].dims.d[0] * inDesc[0].dims.d[hd] * inDesc[0].dims.d[wd]);
         int const grid = (M + 15) / 16;
         if (inDesc[0].type == DataType::kHALF) {
-            c31_rms_cond_fp16_kernel<<<grid, 256, 0, stream>>>(
+            rms_condition_fp16_kernel<<<grid, 256, 0, stream>>>(
                 static_cast<__half const*>(inputs[0]), static_cast<__half*>(outputs[0]), M);
         } else if (inDesc[0].type == DataType::kFLOAT) {
-            c31_rms_cond_fp32_kernel<<<grid, 256, 0, stream>>>(
+            rms_condition_fp32_kernel<<<grid, 256, 0, stream>>>(
                 static_cast<float const*>(inputs[0]), static_cast<float*>(outputs[0]), M);
         } else {
             return 1;
@@ -155,13 +155,13 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C31RMSCondCreator final : public IPluginCreatorV3One {
+class RMSConditionCreator final : public IPluginCreatorV3One {
     PluginField f_[1];
     PluginFieldCollection fc_{1, f_};
 
 public:
-    C31RMSCondCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
-    char const* getPluginName() const noexcept override { return "C31RMSCond_TRT"; }
+    RMSConditionCreator() { f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1}; }
+    char const* getPluginName() const noexcept override { return "FR_RMSCondition"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -172,28 +172,28 @@ public:
                 if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
             }
         }
-        return new (std::nothrow) C31RMSCondPlugin(h);
+        return new (std::nothrow) RMSConditionPlugin(h);
     }
 };
 
-static C31RMSCondCreator g_creator;
+static RMSConditionCreator g_creator;
 
 int launch_rms_cond_fp16(__half const* X, __half* Y, int M, cudaStream_t stream) noexcept {
     int const grid = (M + 15) / 16;
-    c31_rms_cond_fp16_kernel<<<grid, 256, 0, stream>>>(X, Y, M);
+    rms_condition_fp16_kernel<<<grid, 256, 0, stream>>>(X, Y, M);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
-}  // namespace c31_rms_cond
+}  // namespace fr_rms_condition
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_rmscond(int32_t& nb) noexcept {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {&c31_rms_cond::g_creator};
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_rms_condition(int32_t& nb) noexcept {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = {&fr_rms_condition::g_creator};
     nb = 1;
     return cs;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_rmscond(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_rms_condition(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

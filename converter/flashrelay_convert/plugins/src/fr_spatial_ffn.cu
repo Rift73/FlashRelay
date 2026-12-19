@@ -1,14 +1,12 @@
-#include "rd_plugin_common.h"
-// Cycle-12 100% Pure-CUDA Multi-Arch (SM75..SM120) 16-Warp 8x8 SpatialFFN Suite:
-//   1. C10SpatialFFN3_TRT      : (1,H,W,256) FP16 -> FP32 LN32(g) + DW3x3 + a*g -> (1,H,W,128) FP16
-//   2. C10SpatialFFNFc2Add_TRT : Fused LN32(g) + DW3x3 + a*g + FC2(128->128) + skip -> (1,H,W,128) FP16
-//   3. C10SpatialFFNFc2Sub_TRT : Fused LN32(g) + DW3x3 + a*g + FC2(128->128) + skip - u_sub -> (1,H,W,128) FP16
-// Cycle-12 Upgrades over Cycle-10:
-//   - Direct FP32-accumulator register epilogue via explicit PTX m16n8k16/m16n8k8 + ldmatrix + 4x4 warp-shuffle!
-//   - Eliminates sm.c_buf (33,792 B) SMEM round-trip & removes 2 CTA barriers!
-//   - Bank-conflict-free swz128(r, c8) = c8 ^ (r & 7) for s_buf[64][128] & w_slab[64][128] (41,984 B total SMEM)!
-//   - cp.async.cg on SM80+ for w_slab loads (sync uint4 on SM75), preserving exact half-rounding & FP32 add/sub order!
-//   - REG<=64, STACK:0 across all 5 targets (sm_75, sm_80, sm_86, sm_89, sm_120 + compute_120)!
+#include "fr_plugin_common.h"
+// Multi-Arch (SM75..SM120) Pure-CUDA 16-Warp 8x8 Spatial-Gated FFN Suite:
+//   1. FR_SpatialFFNAddPacked : Fused LN32(g) + DW3x3 + a*g + FC2(128->128) + skip -> (1,H,W,128) FP16
+//   2. FR_SpatialFFNSubPacked : Fused LN32(g) + DW3x3 + a*g + FC2(128->128) + skip - u_sub -> (1,H,W,128) FP16
+// Implementation highlights:
+//   - Direct FP32-accumulator register epilogue via explicit PTX m16n8k16/m16n8k8 + ldmatrix + 4x4 warp-shuffle
+//   - Bank-conflict-free swz128(r, c8) = c8 ^ (r & 7) for s_buf[64][128] & w_slab[64][128] (41,984 B total SMEM)
+//   - cp.async.cg on SM80+ for w_slab loads (sync uint4 on SM75), preserving exact half-rounding & FP32 add/sub order
+//   - REG<=64, STACK:0 across all 5 targets (sm_75, sm_80, sm_86, sm_89, sm_120 + compute_120)
 #include <NvInfer.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -17,7 +15,7 @@
 #include <cstring>
 #include <new>
 
-namespace c10_spatial_ffn {
+namespace fr_spatial_ffn {
 using namespace nvinfer1;
 
 __device__ __forceinline__ int swz128(int r, int c8) { return c8 ^ (r & 7); }
@@ -121,107 +119,14 @@ __device__ __forceinline__ unsigned add_sub_h2_fp32(unsigned p_u, unsigned sk_u,
     return h2_to_u32(__floats2half2_rn(r0, r1));
 }
 
-// =========================================================================
-// Kernel 1: 16-Warp 8x8 Spatial-Gated FFN (standalone, unchanged)
-// =========================================================================
-__global__ __launch_bounds__(512, 2)
-void c10_spatial_ffn_ln_3x3_16w(
-    __half const* __restrict__ h,
-    float const* __restrict__ ln_w,
-    float const* __restrict__ ln_b,
-    float const* __restrict__ dw_w,
-    float const* __restrict__ dw_b,
-    __half* __restrict__ out,
-    int height, int width) {
-    constexpr int TILE_H = 8, TILE_W = 8, HALO_W = 10, HALO_N = 100, NUM_WARPS = 16;
-    __shared__ uint2 smem[HALO_N][32]; // 25,600 B
-    int const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int const y0 = blockIdx.y * TILE_H, x0 = blockIdx.x * TILE_W;
-
-    float4 const lw = reinterpret_cast<float4 const*>(ln_w)[lane];
-    float4 const lb = reinterpret_cast<float4 const*>(ln_b)[lane];
-
-    #pragma unroll
-    for (int idx = warp; idx < HALO_N; idx += NUM_WARPS) {
-        int const hy = idx / HALO_W, hx = idx - hy * HALO_W;
-        int const yy = y0 + hy - 1, xx = x0 + hx - 1;
-        if (yy >= 0 && yy < height && xx >= 0 && xx < width) {
-            uint2 const qg = reinterpret_cast<uint2 const*>(h + (static_cast<size_t>(yy * width + xx) * 256 + 128))[lane];
-            float2 const u = __half22float2(*reinterpret_cast<__half2 const*>(&qg.x));
-            float2 const v = __half22float2(*reinterpret_cast<__half2 const*>(&qg.y));
-            float s = u.x + u.y + v.x + v.y;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-            float const mean = s * (1.0f / 128.0f);
-            float const d0 = u.x - mean, d1 = u.y - mean, d2 = v.x - mean, d3 = v.y - mean;
-            float sq = d0*d0 + d1*d1 + d2*d2 + d3*d3;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
-            float const inv = rsqrtf(sq * (1.0f / 128.0f) + 1e-5f);
-            __half2 const lo = __floats2half2_rn(fmaf(d0 * inv, lw.x, lb.x), fmaf(d1 * inv, lw.y, lb.y));
-            __half2 const hi = __floats2half2_rn(fmaf(d2 * inv, lw.z, lb.z), fmaf(d3 * inv, lw.w, lb.w));
-            smem[idx][lane] = make_uint2(h2_to_u32(lo), h2_to_u32(hi));
-        } else {
-            smem[idx][lane] = make_uint2(0u, 0u);
-        }
-    }
-    __syncthreads();
-
-    float4 const fb = reinterpret_cast<float4 const*>(dw_b)[lane];
-    float4 fw[9];
-    #pragma unroll
-    for (int k = 0; k < 9; ++k) fw[k] = reinterpret_cast<float4 const*>(dw_w + k * 128)[lane];
-
-    int const oy = warp >> 1, ox = (warp & 1) << 2;
-    int const gy = y0 + oy;
-    if (gy >= height) return;
-
-    float4 sum[4] = {fb, fb, fb, fb};
-    #pragma unroll
-    for (int ky = 0; ky < 3; ++ky) {
-        int const srow = (oy + ky) * HALO_W + ox;
-        float4 p[6];
-        #pragma unroll
-        for (int j = 0; j < 6; ++j) {
-            uint2 const q = smem[srow + j][lane];
-            float2 const u = __half22float2(*reinterpret_cast<__half2 const*>(&q.x));
-            float2 const v = __half22float2(*reinterpret_cast<__half2 const*>(&q.y));
-            p[j] = make_float4(u.x, u.y, v.x, v.y);
-        }
-        #pragma unroll
-        for (int kx = 0; kx < 3; ++kx) {
-            float4 const f = fw[ky * 3 + kx];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sum[j].x = fmaf(p[j + kx].x, f.x, sum[j].x);
-                sum[j].y = fmaf(p[j + kx].y, f.y, sum[j].y);
-                sum[j].z = fmaf(p[j + kx].z, f.z, sum[j].z);
-                sum[j].w = fmaf(p[j + kx].w, f.w, sum[j].w);
-            }
-        }
-    }
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int const gx = x0 + ox + j;
-        if (gx < width) {
-            size_t const p = static_cast<size_t>(gy) * width + gx;
-            uint2 const qa = reinterpret_cast<uint2 const*>(h + p * 256)[lane];
-            float2 const au = __half22float2(*reinterpret_cast<__half2 const*>(&qa.x));
-            float2 const av = __half22float2(*reinterpret_cast<__half2 const*>(&qa.y));
-            __half2 const lo = __floats2half2_rn(sum[j].x * au.x, sum[j].y * au.y);
-            __half2 const hi = __floats2half2_rn(sum[j].z * av.x, sum[j].w * av.y);
-            reinterpret_cast<uint2*>(out + p * 128)[lane] = make_uint2(h2_to_u32(lo), h2_to_u32(hi));
-        }
-    }
-}
 
 // =========================================================================
-// Kernel 2/3: Cycle-12 Direct-Accum-Exit 16-Warp 8x8 SpatialFFN + FC2 + Skip [- U]
+// Direct-Accum-Exit 16-Warp 8x8 SpatialFFN + FC2 + Skip [- U]
 //   - Only 41,984 B SMEM (no c_buf!), eliminates 2 CTA barriers & 33.8 KB SMEM traffic!
 // =========================================================================
 template<bool DO_SUB>
 __global__ __launch_bounds__(512, 2)
-void c12_spatial_ffn_fc2_add_16w(
+void spatial_ffn_fc2_add_16w_kernel(
     __half const* __restrict__ h,
     float const* __restrict__ ln_w, float const* __restrict__ ln_b,
     float const* __restrict__ dw_w, float const* __restrict__ dw_b,
@@ -246,7 +151,7 @@ void c12_spatial_ffn_fc2_add_16w(
     int const lane = tid & 31, warp = tid >> 5;
     int const y0 = blockIdx.y * TILE_H, x0 = blockIdx.x * TILE_W;
 
-    // Phase 1 (K5): 2-token-per-warp 10x10 Halo FP32 LayerNorm (4 iters vs 7, 400 shuffles vs 1000!)
+    // Phase 1: 2-token-per-warp 10x10 Halo FP32 LayerNorm (4 iters, 400 shuffles)
     {
         int const j = lane & 15, hw = lane >> 4;
         float4 const lw0 = __ldg(reinterpret_cast<float4 const*>(ln_w) + j);
@@ -355,7 +260,7 @@ void c12_spatial_ffn_fc2_add_16w(
         acc[nj][0] = 0.0f; acc[nj][1] = 0.0f; acc[nj][2] = 0.0f; acc[nj][3] = 0.0f;
     }
 
-    // Astra C14 2-full-slab double-buffered FC2 (4 barriers total, slab 1 hidden behind k0=0 MMAs!)
+    // 2-full-slab double-buffered FC2 (4 barriers total, slab 1 hidden behind k0=0 MMAs)
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
         int const idx = tid + it * 512;
@@ -466,58 +371,20 @@ void c12_spatial_ffn_fc2_add_16w(
         return nullptr; \
     }
 
-class C10SpatialFFN3Plugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    PluginFieldCollection fc_{0, nullptr};
-public:
-    CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10SpatialFFN3Plugin(); }
-    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C10SpatialFFN3_TRT"; }
-    char const* getPluginVersion() const noexcept override { return "1"; }
-    char const* getPluginNamespace() const noexcept override { return ""; }
-    int32_t getNbOutputs() const noexcept override { return 1; }
-    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
-        if (!out || no != 1 || ni != 5) return 1; out[0] = DataType::kHALF; return 0;
-    }
-    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder& b) noexcept override {
-        if (!in || !out || ni != 5 || no != 1 || ns != 0 || in[0].nbDims != 4) return 1;
-        out[0] = in[0]; out[0].d[3] = b.constant(128); return 0;
-    }
-    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 5 || no != 1 || p < 0 || p >= 6 || io[p].desc.format != TensorFormat::kLINEAR) return false;
-        return (p == 0 || p == 5) ? (io[p].desc.type == DataType::kHALF) : (io[p].desc.type == DataType::kFLOAT);
-    }
-    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        return (ni == 5 && no == 1 && in[0].desc.dims.d[3] == 256) ? 0 : 1;
-    }
-    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
-    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
-    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(in[0].dims.d[1]), W = static_cast<int>(in[0].dims.d[2]);
-        dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
-        c10_spatial_ffn_ln_3x3_16w<<<grid, 512, 0, stream>>>(
-            static_cast<__half const*>(inputs[0]),
-            static_cast<float const*>(inputs[1]), static_cast<float const*>(inputs[2]),
-            static_cast<float const*>(inputs[3]), static_cast<float const*>(inputs[4]),
-            static_cast<__half*>(outputs[0]), H, W);
-        return cudaGetLastError() == cudaSuccess ? 0 : 1;
-    }
-    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
-};
 
 template<bool DO_SUB>
-class C10SpatialFFNFc2Plugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+class SpatialFFNPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
     int32_t hwc8_{0};
     PluginField f_[1];
     PluginFieldCollection fc_{1, f_};
     static constexpr int NI = DO_SUB ? 9 : 8;
     void init_f() noexcept { f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1}; }
 public:
-    explicit C10SpatialFFNFc2Plugin(int32_t h = 0) : hwc8_(h) { init_f(); }
+    explicit SpatialFFNPlugin(int32_t h = 0) : hwc8_(h) { init_f(); }
     CAP_IFACE
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10SpatialFFNFc2Plugin<DO_SUB>(hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) SpatialFFNPlugin<DO_SUB>(hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return DO_SUB ? "C10SpatialFFNFc2SubP32_TRT" : "C10SpatialFFNFc2AddP32_TRT"; }
+    char const* getPluginName() const noexcept override { return DO_SUB ? "FR_SpatialFFNSubPacked" : "FR_SpatialFFNAddPacked"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
@@ -531,7 +398,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != NI || no != 1 || p < 0 || p > NI) return false;
         bool const is_act = (p == 0 || p == 7 || (DO_SUB && p == 8) || p == NI);
-        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return (p >= 1 && p <= 4) ? (io[p].desc.type == DataType::kFLOAT) : (io[p].desc.type == DataType::kHALF);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -539,12 +406,12 @@ public:
     }
     size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        return cudaFuncSetAttribute(c12_spatial_ffn_fc2_add_16w<DO_SUB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess ? 0 : 1;
+        return cudaFuncSetAttribute(spatial_ffn_fc2_add_16w_kernel<DO_SUB>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) == cudaSuccess ? 0 : 1;
     }
     int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
         int const H = static_cast<int>(in[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(in[0].dims.d[hwc8_ ? 3 : 2]);
         dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
-        c12_spatial_ffn_fc2_add_16w<DO_SUB><<<grid, 512, 49152, stream>>>(
+        spatial_ffn_fc2_add_16w_kernel<DO_SUB><<<grid, 512, 49152, stream>>>(
             static_cast<__half const*>(inputs[0]),
             static_cast<float const*>(inputs[1]), static_cast<float const*>(inputs[2]),
             static_cast<float const*>(inputs[3]), static_cast<float const*>(inputs[4]),
@@ -557,19 +424,6 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-template<typename P>
-class SimpleCreator final : public IPluginCreatorV3One {
-    char const* name_; PluginFieldCollection fc_{0, nullptr};
-public:
-    explicit SimpleCreator(char const* n) : name_(n) {}
-    char const* getPluginName() const noexcept override { return name_; }
-    char const* getPluginVersion() const noexcept override { return "1"; }
-    char const* getPluginNamespace() const noexcept override { return ""; }
-    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    IPluginV3* createPlugin(char const*, PluginFieldCollection const*, TensorRTPhase) noexcept override {
-        return new (std::nothrow) P();
-    }
-};
 
 template<typename P>
 class Hwc8Creator final : public IPluginCreatorV3One {
@@ -587,21 +441,20 @@ public:
         return new (std::nothrow) P(h);
     }
 };
-static SimpleCreator<C10SpatialFFN3Plugin>        g_c0("C10SpatialFFN3_TRT");
-static Hwc8Creator<C10SpatialFFNFc2Plugin<false>> g_c1("C10SpatialFFNFc2AddP32_TRT");
-static Hwc8Creator<C10SpatialFFNFc2Plugin<true>>  g_c2("C10SpatialFFNFc2SubP32_TRT");
-} // namespace c10_spatial_ffn
+static Hwc8Creator<SpatialFFNPlugin<false>> g_c1("FR_SpatialFFNAddPacked");
+static Hwc8Creator<SpatialFFNPlugin<true>>  g_c2("FR_SpatialFFNSubPacked");
+} // namespace fr_spatial_ffn
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_spatialffn(int32_t& nb) noexcept {
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_spatial_ffn(int32_t& nb) noexcept {
     static nvinfer1::IPluginCreatorInterface* const cs[] = {
-        &c10_spatial_ffn::g_c0, &c10_spatial_ffn::g_c1, &c10_spatial_ffn::g_c2
+        &fr_spatial_ffn::g_c1, &fr_spatial_ffn::g_c2
     };
-    nb = 3; return cs;
+    nb = 2; return cs;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_spatialffn(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_spatial_ffn(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

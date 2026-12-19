@@ -10,15 +10,16 @@ Model geometry:
     Width           128 channels (4 heads: d_qk=24 + 8 Fourier dims, d_v=32; FFN 128)
     Trunk (G0-G4)   33 blocks across 5 groups: depths (7, 6, 7, 6, 7)
     Synthesis (G5)  13 blocks with a 3-tap residual readout
-    Exit tower      2 blocks feeding a side-tapped Haar sub-pixel detail head
-    Total           48 active blocks (8.765M folded parameters)
+    Exit tower      2 blocks feeding a luma/chroma-separated Haar sub-pixel detail head
+    Total           48 active blocks (8.763M folded parameters; 8.765M legacy v1)
 
 Training and export:
-    Five low-fan-in structural parameter classes are wrapped with power-of-two
-    SlowGain x4 reparameterization during training (exact identity at step 0).
+    Low-fan-in structural weights (3x3 depthwise convs, far Fourier amplitudes, and
+    stem_full) use SlowGain x4 reparameterization during training (exact identity at
+    step 0), paired with smooth positive gain bounds and Schatten-8 spectral caps.
     Before inference or export, call `prepare_for_export()` on an eval copy to fold
-    SlowGain factors and per-row Q/K/Gate weight norms losslessly into plain tensors.
-    Keep the unfolded model and checkpoint for training resumption.
+    all SlowGain factors, gain bounds, spectral caps, weight norms, and detail-head
+    branches losslessly into plain tensors. Keep the unfolded checkpoint for training.
 """
 
 from __future__ import annotations

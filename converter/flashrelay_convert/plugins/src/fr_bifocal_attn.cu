@@ -1,4 +1,4 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <NvInfer.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,27 +10,27 @@
 
 // =========================================================================
 // Unified All-Resolution Bifocal W8 + W32 Attention Plugin
-// (Stage 1.5 K2+K1V, SM75..SM120 Zero-Spill — Full 2-CTA/SM Speed Everywhere)
+// (Packed QK+V Layout, SM75..SM120 Zero-Spill — Full 2-CTA/SM Speed Everywhere)
 // =========================================================================
-namespace c16_nc_host {
-void launch_near_any_s15(
+namespace fr_attn_near_host {
+void launch_near_any(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W, cudaStream_t stream);
-}  // namespace c16_nc_host
+}  // namespace fr_attn_near_host
 
-namespace c16_fg_host {
-void launch_w32_any_s15(
+namespace fr_attn_far_host {
+void launch_w32_any(
     int nf, int shifted, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     const int4* desc, int ntiles, __half* out,
     int H, int W, cudaStream_t stream);
-}  // namespace c16_fg_host
+}  // namespace fr_attn_far_host
 
-namespace c10_bifocal {
+namespace fr_bifocal_attn {
 using namespace nvinfer1;
 
-void launch_near_fp32qk_band_s15(
+void launch_near_fp32qk_band(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
@@ -56,10 +56,10 @@ static void make_w32_tiles(std::vector<int4>& dst, int H, int W, int shift) {
     }
 }
 
-__device__ __forceinline__ int qk_off_k2(int r, int c) {
+__device__ __forceinline__ int qk_off_packed(int r, int c) {
     return ((r >> 3) * 1536) + ((c >> 3) * 64) + ((r & 7) * 8) + (c & 7);
 }
-__device__ __forceinline__ size_t vg_off_k2(int M, int r, int c) {
+__device__ __forceinline__ size_t vg_off_packed(int M, int r, int c) {
     return static_cast<size_t>(M) * 192 + static_cast<size_t>(r) * 256 + (c - 192);
 }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
@@ -218,18 +218,18 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
             int const r = p * 32 + r0;
-            int const ry = rd_mirror_idx_pad(origin_y + (r >> 3), H, SHIFT, pb);
-            int const rx = rd_mirror_idx_pad(origin_x + (r & 7), W, SHIFT, pr);
+            int const ry = fr_mirror_idx_pad(origin_y + (r >> 3), H, SHIFT, pb);
+            int const rx = fr_mirror_idx_pad(origin_x + (r & 7), W, SHIFT, pr);
             int const mp = (ry - p0) * W + rx;
             int const sc = swz32_v2(r, c) * 8;
             if (c < 3) {
-                cp_async_16_ca(&sm_q[lh][r][sc], PACK_QK ? (qkvg + qk_off_k2(mp, gh * 24 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + gh * 24 + c * 8));
-                cp_async_16_ca(&sm_k[lh][r][sc], PACK_QK ? (qkvg + qk_off_k2(mp, 96 + gh * 24 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + 96 + gh * 24 + c * 8));
+                cp_async_16_ca(&sm_q[lh][r][sc], PACK_QK ? (qkvg + qk_off_packed(mp, gh * 24 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + gh * 24 + c * 8));
+                cp_async_16_ca(&sm_k[lh][r][sc], PACK_QK ? (qkvg + qk_off_packed(mp, 96 + gh * 24 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + 96 + gh * 24 + c * 8));
             } else {
                 cp_async_16_ca(&sm_q[lh][r][sc], pq + (gh * 64 + r) * 8);
                 cp_async_16_ca(&sm_k[lh][r][sc], pk + (gh * 64 + r) * 8);
             }
-            cp_async_16_ca(&sm_v[lh][r][sc], PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 192 + gh * 32 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + 192 + gh * 32 + c * 8));
+            cp_async_16_ca(&sm_v[lh][r][sc], PACK_QK ? (qkvg + vg_off_packed(M_tot, mp, 192 + gh * 32 + c * 8)) : (qkvg + static_cast<size_t>(mp) * 448 + 192 + gh * 32 + c * 8));
         }
     }
     cp_async_commit(); cp_async_wait<0>();
@@ -380,12 +380,12 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
     int const gh = h_base + lhead;
     int const r0_loc = m_base + (lane >> 2);
     int const r1_loc = r0_loc + 8;
-    auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+    auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
         int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
         if (ry >= 0 && ry < H && rx >= 0 && rx < W) {
             size_t const mp = static_cast<size_t>(ry - p0) * W + rx;
             uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
-                PACK_QK ? (qkvg + vg_off_k2(M_tot, static_cast<int>(mp), 320 + gh * 32 + t4 * 8))
+                PACK_QK ? (qkvg + vg_off_packed(M_tot, static_cast<int>(mp), 320 + gh * 32 + t4 * 8))
                         : (qkvg + mp * 448 + 320 + gh * 32 + t4 * 8)));
             __half2* yh = reinterpret_cast<__half2*>(&yq);
             __half2 const* gh2 = reinterpret_cast<__half2 const*>(&gq);
@@ -403,7 +403,7 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
     gate_store(r1_loc, u1);
 }
 
-class C10BifocalPlugin final : public IPluginV3,
+class BifocalAttnPlugin final : public IPluginV3,
                                public IPluginV3OneCore,
                                public IPluginV3OneBuild,
                                public IPluginV3OneRuntime {
@@ -435,19 +435,19 @@ class C10BifocalPlugin final : public IPluginV3,
         int const nh = (H + shift + 7) >> 3, nw = (W + shift + 7) >> 3;
         int const nwin = nh * nw;
         if (half_qk_) {
-            c16_nc_host::launch_near_any_s15(n_near_, shift, eff_pack_qk, v_perm_, q, pqn, pkn, yo, H, W, stream);
+            fr_attn_near_host::launch_near_any(n_near_, shift, eff_pack_qk, v_perm_, q, pqn, pkn, yo, H, W, stream);
             return;
         }
         // FP32-QK fallback (supports PACK_QK and V_PERM)
-        launch_near_fp32qk_band_s15(n_near_, shift, eff_pack_qk, v_perm_, q, pqn, pkn, yo, H, W, 0, nwin, 0, H * W, -1, stream);
+        launch_near_fp32qk_band(n_near_, shift, eff_pack_qk, v_perm_, q, pqn, pkn, yo, H, W, 0, nwin, 0, H * W, -1, stream);
     }
 
 public:
-    C10BifocalPlugin(int nn, int ns, int fs, int hq, int fws, int pqk = 0, int vp = 0, int hwc8 = 0)
+    BifocalAttnPlugin(int nn, int ns, int fs, int hq, int fws, int pqk = 0, int vp = 0, int hwc8 = 0)
         : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), far_ws_(fws), pack_qk_(pqk), v_perm_(vp), hwc8_(hwc8) {
         init_fields();
     }
-    ~C10BifocalPlugin() override {
+    ~BifocalAttnPlugin() override {
         if (ev_done_)    cudaEventDestroy(ev_done_);
         if (ev_start_)   cudaEventDestroy(ev_start_);
         if (aux_stream_) cudaStreamDestroy(aux_stream_);
@@ -460,14 +460,14 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) C10BifocalPlugin(n_near_, near_shift_, far_shift_, half_qk_, far_ws_, pack_qk_, v_perm_, hwc8_);
+        return new (std::nothrow) BifocalAttnPlugin(n_near_, near_shift_, far_shift_, half_qk_, far_ws_, pack_qk_, v_perm_, hwc8_);
     }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override {
-        if (pack_qk_ && v_perm_) return "C31BifocalK2V_TRT";
-        if (pack_qk_)            return "C31BifocalK2_TRT";
-        if (v_perm_)             return "C31BifocalV_TRT";
-        return "C11Bifocal_TRT";
+        if (pack_qk_ && v_perm_) return "FR_BifocalAttnFast";
+        if (pack_qk_)            return "FR_BifocalAttnQK";
+        if (v_perm_)             return "FR_BifocalAttnV";
+        return "FR_BifocalAttn";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -487,7 +487,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != ni_req() || no != 1 || p < 0 || p > ni) return false;
         bool const is_act = (p == 0 || p == ni);
-        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
@@ -554,7 +554,7 @@ public:
             if (cudaStreamWaitEvent(aux_stream_, ev_start_, 0) != cudaSuccess) return 1;
             auto* pqf = static_cast<__half const*>(in[3]);
             auto* pkf = static_cast<__half const*>(in[4]);
-            c16_fg_host::launch_w32_any_s15(
+            fr_attn_far_host::launch_w32_any(
                 nf, far_shift_ != 0 ? 1 : 0, half_qk_, eff_pack_qk, v_perm_,
                 q, pqf, pkf, w32_desc_d_, w32_ntiles_, yo, H, W, aux_stream_);
             launch_near(q, pqn, pkn, yo, H, W, eff_pack_qk, stream);
@@ -569,12 +569,12 @@ public:
 };
 
 template <int PQK, int VP>
-class C31BifocalS15Creator final : public IPluginCreatorV3One {
+class BifocalAttnCreator final : public IPluginCreatorV3One {
     PluginField f_[6];
     PluginFieldCollection fc_{6, f_};
 
 public:
-    C31BifocalS15Creator() {
+    BifocalAttnCreator() {
         f_[0] = {"n_near",     nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"near_shift", nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"far_shift",  nullptr, PluginFieldType::kINT32, 1};
@@ -583,10 +583,10 @@ public:
         f_[5] = {"hwc8",       nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
-        if constexpr (PQK && VP) return "C31BifocalK2V_TRT";
-        else if constexpr (PQK)  return "C31BifocalK2_TRT";
-        else if constexpr (VP)   return "C31BifocalV_TRT";
-        else                     return "C11Bifocal_TRT";
+        if constexpr (PQK && VP) return "FR_BifocalAttnFast";
+        else if constexpr (PQK)  return "FR_BifocalAttnQK";
+        else if constexpr (VP)   return "FR_BifocalAttnV";
+        else                     return "FR_BifocalAttn";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -604,14 +604,14 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "hwc8")) hwc8 = v;
             }
         }
-        return new (std::nothrow) C10BifocalPlugin(nn, ns, fs, hq, fws, PQK, VP, hwc8);
+        return new (std::nothrow) BifocalAttnPlugin(nn, ns, fs, hq, fws, PQK, VP, hwc8);
     }
 };
 
-static C31BifocalS15Creator<0, 0> g_creator;
-static C31BifocalS15Creator<1, 0> g_creator_k2;
-static C31BifocalS15Creator<0, 1> g_creator_v;
-static C31BifocalS15Creator<1, 1> g_creator_k2v;
+static BifocalAttnCreator<0, 0> g_creator;
+static BifocalAttnCreator<1, 0> g_creator_qk;
+static BifocalAttnCreator<0, 1> g_creator_v;
+static BifocalAttnCreator<1, 1> g_creator_fast;
 
 template <int H_PER_CTA, int SHIFT>
 static inline void launch_near_fp32qk_impl(
@@ -627,7 +627,7 @@ static inline void launch_near_fp32qk_impl(
     else                   near_w8_4w_kernel<H_PER_CTA, SHIFT, false, false, false><<<g, threads, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
 }
 
-void launch_near_fp32qk_band_s15(
+void launch_near_fp32qk_band(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
@@ -644,7 +644,7 @@ void launch_near_fp32qk_band_s15(
     }
 }
 
-void launch_near4_band_s15(
+void launch_near4_band(
     int shift, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
@@ -663,25 +663,25 @@ void launch_near4_band_s15(
             else                   near_w8_4w_kernel<2, 4, true,  false, false><<<g, 256, 0, stream>>>(qkvg, pq, pk, out, H, W, wy_off, p0, M_band, o_ring_mask);
         }
     } else {
-        launch_near_fp32qk_band_s15(4, shift, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
+        launch_near_fp32qk_band(4, shift, pack_qk, v_perm, qkvg, pq, pk, out, H, W, wy_off, nwin_band, p0, M_band, o_ring_mask, stream);
     }
 }
 
 void collect_creators(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx) noexcept {
     dst[idx++] = &g_creator;
-    dst[idx++] = &g_creator_k2;
+    dst[idx++] = &g_creator_qk;
     dst[idx++] = &g_creator_v;
-    dst[idx++] = &g_creator_k2v;
+    dst[idx++] = &g_creator_fast;
 }
-}  // namespace c10_bifocal
+}  // namespace fr_bifocal_attn
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
     static nvinfer1::IPluginCreatorInterface* cs[4];
     int32_t idx = 0;
-    c10_bifocal::collect_creators(cs, idx);
+    fr_bifocal_attn::collect_creators(cs, idx);
     nb = idx;
     return cs;
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

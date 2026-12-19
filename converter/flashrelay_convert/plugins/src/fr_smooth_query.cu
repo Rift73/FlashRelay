@@ -1,12 +1,12 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 // =========================================================================
 // FlashRelay v3 W32 Smooth-Query Gate Plugin (SM75..SM120 Zero-Spill)
 //   - Blends head `head_idx` queries Q_h in-place inside QKVG with its
 //     non-shifted mirror-padded 32x32 window mean:
 //       lam(y, x) = sigmoid(dot(LayerNorm(X[y, x]), sq_w) + sq_b)
 //       Q_h'[y, x] = (1 - lam) * Q_h[y, x] + lam * mean_{W32}(Q_h)
-//   - Supports BOTH K2-packed (`pack_qk=1`) and linear (`pack_qk=0`) QKVG
-//     layouts, and full-frame or banded SuperBlock execution.
+//   - Supports both MMA-packed (`pack_qk=1`) and linear (`pack_qk=0`) QKVG
+//     layouts, and full-frame or banded TransformerBlock execution.
 //   - Aligned (H%32==0 && W%32==0): single fused CTA kernel (disjoint windows)
 //   - Unaligned (H%32!=0 || W%32!=0): race-free 2-kernel split via ws_qbar
 // =========================================================================
@@ -17,10 +17,10 @@
 #include <cstring>
 #include <new>
 
-namespace c31_smooth_q {
+namespace fr_smooth_query {
 using namespace nvinfer1;
 
-__device__ __forceinline__ size_t qk_off_k2_sq(int r, int c) {
+__device__ __forceinline__ size_t qk_off_packed_sq(int r, int c) {
     return (static_cast<size_t>(r >> 3) * 1536u)
          + (static_cast<size_t>(c >> 3) * 64u)
          + static_cast<size_t>((r & 7) * 8 + (c & 7));
@@ -39,7 +39,7 @@ __device__ __forceinline__ unsigned h2u(__half2 h) {
 template <bool PACK_QK>
 __device__ __forceinline__ size_t qkvg_u4_byte_off(int r_band, int c_col) {
     if constexpr (PACK_QK) {
-        return qk_off_k2_sq(r_band, c_col);
+        return qk_off_packed_sq(r_band, c_col);
     } else {
         return static_cast<size_t>(r_band) * 448u + static_cast<size_t>(c_col);
     }
@@ -48,7 +48,7 @@ __device__ __forceinline__ size_t qkvg_u4_byte_off(int r_band, int c_col) {
 // Single-pass fused kernel for 32-aligned (H%32==0 && W%32==0) shapes where all W32 windows are disjoint.
 template <bool PACK_QK>
 __global__ __launch_bounds__(192, 4)
-void c31_smooth_q_w32_fused_kernel(
+void smooth_query_w32_fused_kernel(
     __half* __restrict__ qkvg,
     __half const* __restrict__ X_band,
     __half const* __restrict__ ln_w,
@@ -177,7 +177,7 @@ void c31_smooth_q_w32_fused_kernel(
 // Pass 1 for unaligned (H%32!=0 || W%32!=0): read-only mirror-padded W32 window means -> ws_qbar
 template <bool PACK_QK>
 __global__ __launch_bounds__(192, 4)
-void c31_smooth_q_w32_means_kernel(
+void smooth_query_w32_means_kernel(
     __half const* __restrict__ qkvg,
     float* __restrict__ ws_qbar,
     int H, int W, int p0, int r0, int nw_total, int pb, int pr, int head_idx) {
@@ -200,8 +200,8 @@ void c31_smooth_q_w32_means_kernel(
         int const idx = (s << 6) + pix_lane;
         int const dy = idx >> 5;
         int const dx = idx & 31;
-        int const ry = rd_mirror_idx_pad(oy + dy, H, 0, pb);
-        int const rx = rd_mirror_idx_pad(ox + dx, W, 0, pr);
+        int const ry = fr_mirror_idx_pad(oy + dy, H, 0, pb);
+        int const rx = fr_mirror_idx_pad(ox + dx, W, 0, pr);
         int const r_band = (ry - p0) * W + rx;
         uint4 const u = __ldg(reinterpret_cast<uint4 const*>(qkvg + qkvg_u4_byte_off<PACK_QK>(r_band, c_col)));
         float2 const f0 = __half22float2(h2bits(u.x));
@@ -229,7 +229,7 @@ void c31_smooth_q_w32_means_kernel(
 // Pass 2 for unaligned (H%32!=0 || W%32!=0): disjoint in-place valid-pixel update using ws_qbar
 template <bool PACK_QK>
 __global__ __launch_bounds__(192, 4)
-void c31_smooth_q_w32_blend_kernel(
+void smooth_query_w32_blend_kernel(
     __half* __restrict__ qkvg,
     __half const* __restrict__ X_band,
     __half const* __restrict__ ln_w,
@@ -327,7 +327,7 @@ void c31_smooth_q_w32_blend_kernel(
     }
 }
 
-int launch_smooth_q_w32_band_s15(
+int launch_smooth_q_w32_band(
     __half* qkvg,
     __half const* X_band,
     __half const* ln_w,
@@ -345,10 +345,10 @@ int launch_smooth_q_w32_band_s15(
     bool const aligned32 = ((H & 31) == 0) && ((W & 31) == 0) && ((r0 & 31) == 0) && ((r1 & 31) == 0);
     if (aligned32) {
         if (pack_qk) {
-            c31_smooth_q_w32_fused_kernel<true><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_fused_kernel<true><<<nwin, 192, 0, stream>>>(
                 qkvg, X_band, ln_w, ln_b, sq_w, sq_b, H, W, p0, r0, nw_total, head_idx);
         } else {
-            c31_smooth_q_w32_fused_kernel<false><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_fused_kernel<false><<<nwin, 192, 0, stream>>>(
                 qkvg, X_band, ln_w, ln_b, sq_w, sq_b, H, W, p0, r0, nw_total, head_idx);
         }
     } else {
@@ -356,22 +356,22 @@ int launch_smooth_q_w32_band_s15(
         int const pb = (((H + 31) >> 5) << 5) - H;
         int const pr = (nw_total << 5) - W;
         if (pack_qk) {
-            c31_smooth_q_w32_means_kernel<true><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_means_kernel<true><<<nwin, 192, 0, stream>>>(
                 qkvg, ws_qbar, H, W, p0, r0, nw_total, pb, pr, head_idx);
-            c31_smooth_q_w32_blend_kernel<true><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_blend_kernel<true><<<nwin, 192, 0, stream>>>(
                 qkvg, X_band, ln_w, ln_b, sq_w, sq_b, ws_qbar, H, W, p0, r0, r1, nw_total, head_idx);
         } else {
-            c31_smooth_q_w32_means_kernel<false><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_means_kernel<false><<<nwin, 192, 0, stream>>>(
                 qkvg, ws_qbar, H, W, p0, r0, nw_total, pb, pr, head_idx);
-            c31_smooth_q_w32_blend_kernel<false><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_blend_kernel<false><<<nwin, 192, 0, stream>>>(
                 qkvg, X_band, ln_w, ln_b, sq_w, sq_b, ws_qbar, H, W, p0, r0, r1, nw_total, head_idx);
         }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 
-// Standalone IPluginV3 wrapper (for unfused graphs or direct unit testing; normally fused into C31SuperBlockAdd_TRT).
-class C31SmoothQueryW32Plugin final : public IPluginV3,
+// Standalone IPluginV3 wrapper (for unfused graphs or direct unit testing; normally fused into FR_TransformerBlockAdd).
+class SmoothQueryPlugin final : public IPluginV3,
                                       public IPluginV3OneCore,
                                       public IPluginV3OneBuild,
                                       public IPluginV3OneRuntime {
@@ -385,7 +385,7 @@ class C31SmoothQueryW32Plugin final : public IPluginV3,
     }
 
 public:
-    explicit C31SmoothQueryW32Plugin(int32_t h_idx = 2, int32_t pq = 0, int32_t h8 = 0)
+    explicit SmoothQueryPlugin(int32_t h_idx = 2, int32_t pq = 0, int32_t h8 = 0)
         : head_idx_(h_idx), pack_qk_(pq), hwc8_(h8) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
@@ -393,9 +393,9 @@ public:
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C31SmoothQueryW32Plugin(head_idx_, pack_qk_, hwc8_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) SmoothQueryPlugin(head_idx_, pack_qk_, hwc8_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C31SmoothQueryW32_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_SmoothQuery"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
@@ -414,7 +414,7 @@ public:
         if (!io || ni != 6 || no != 1 || p < 0 || p >= 7) return false;
         if (io[p].desc.type != DataType::kHALF) return false;
         bool const is_act = (p == 0 || p == 1 || p == 6);
-        return is_act ? rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format == TensorFormat::kLINEAR);
+        return is_act ? fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format == TensorFormat::kLINEAR);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -441,7 +441,7 @@ public:
             if (cudaMemcpyAsync(outputs[0], inputs[0], bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return 1;
         }
         int const eff_pack = (pack_qk_ && (((H * W) & 7) == 0)) ? 1 : 0;
-        return launch_smooth_q_w32_band_s15(
+        return launch_smooth_q_w32_band(
             static_cast<__half*>(outputs[0]),
             static_cast<__half const*>(inputs[1]),
             static_cast<__half const*>(inputs[2]),
@@ -454,16 +454,16 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C31SmoothQueryW32Creator final : public IPluginCreatorV3One {
+class SmoothQueryCreator final : public IPluginCreatorV3One {
     PluginField f_[3];
     PluginFieldCollection fc_{3, f_};
 public:
-    C31SmoothQueryW32Creator() {
+    SmoothQueryCreator() {
         f_[0] = {"head_idx", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"pack_qk",  nullptr, PluginFieldType::kINT32, 1};
         f_[2] = {"hwc8",     nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C31SmoothQueryW32_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_SmoothQuery"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -477,23 +477,23 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "hwc8")) h8 = v;
             }
         }
-        return new (std::nothrow) C31SmoothQueryW32Plugin(h_idx, pq, h8);
+        return new (std::nothrow) SmoothQueryPlugin(h_idx, pq, h8);
     }
 };
 
-static C31SmoothQueryW32Creator g_sq_creator;
+static SmoothQueryCreator g_sq_creator;
 
-}  // namespace c31_smooth_q
+}  // namespace fr_smooth_query
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_smoothq(int32_t& nb) noexcept {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {&c31_smooth_q::g_sq_creator};
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_smooth_query(int32_t& nb) noexcept {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = {&fr_smooth_query::g_sq_creator};
     nb = 1;
     return cs;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_smoothq(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_smooth_query(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

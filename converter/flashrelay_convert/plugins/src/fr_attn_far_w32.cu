@@ -1,22 +1,22 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
 
-// Unified All-Resolution 32x32 Far Attention (Stage 1.5 K2+K1V, SM75..SM120 Zero-Spill)
+// Unified All-Resolution 32x32 Far Attention (Packed QK+V Layout, SM75..SM120 Zero-Spill)
 // - Runs at full 2 CTAs/SM occupancy on SM120 for EVERY input resolution (no fixed-size fast path!)
 // - Packed valid-Q tile descriptors eliminate 100%-OOB boundary CTAs for both unshifted & shifted windows
 // - Per-CTA 256B shared coordinate LUT removes all mirror-padding branches and register pressure from main loop
-namespace c16_far {
+namespace fr_attn_far {
 
-__device__ __forceinline__ int qk_off_k2(int r, int c) {
+__device__ __forceinline__ int qk_off_packed(int r, int c) {
     return ((r >> 3) * 1536)
          + ((c >> 3) * 64)
          + ((r & 7) * 8)
          + (c & 7);
 }
-__device__ __forceinline__ int vg_off_k2(int M, int r, int c) {
+__device__ __forceinline__ int vg_off_packed(int M, int r, int c) {
     return M * 192 + r * 256 + (c - 192);
 }
 
@@ -214,8 +214,8 @@ void packed_far_any(
     } else {
         int4 const d = __ldg(desc + blockIdx.x);
         if (tid < 32) {
-            sm_py[tid] = (rd_mirror_idx_pad(d.x + tid, H, SHIFT, pb) - p0) * W;
-            sm_px[tid] = rd_mirror_idx_pad(d.y + tid, W, SHIFT, pr);
+            sm_py[tid] = (fr_mirror_idx_pad(d.x + tid, H, SHIFT, pb) - p0) * W;
+            sm_px[tid] = fr_mirror_idx_pad(d.y + tid, W, SHIFT, pr);
         }
         if (tid < BM) {
             int const y0 = d.z >> 16;
@@ -242,7 +242,7 @@ void packed_far_any(
             int const mp = WHOLE_WIN ? (base_mp + (pos >> 5) * W + (pos & 31)) : (sm_py[pos >> 5] + sm_px[pos & 31]);
             uint4 x = (c == 3)
                 ? __ldg(reinterpret_cast<uint4 const*>(pq + (fhead * N + pos) * 8))
-                : (PACK_QK ? __ldg(reinterpret_cast<uint4 const*>(qkvg + qk_off_k2(mp, ghead * 24 + c * 8)))
+                : (PACK_QK ? __ldg(reinterpret_cast<uint4 const*>(qkvg + qk_off_packed(mp, ghead * 24 + c * 8)))
                            : __ldg(reinterpret_cast<uint4 const*>(qkvg + mp * 448 + ghead * 24 + c * 8)));
             if constexpr (HALF_QK) {
                 x.x = mul_f16x2(x.x, sc_u); x.y = mul_f16x2(x.y, sc_u);
@@ -252,20 +252,20 @@ void packed_far_any(
         }
     }
 
-    auto stage = [&](int iter_idx, int slot) RD_LAMBDA_INLINE {
+    auto stage = [&](int iter_idx, int slot) FR_LAMBDA_INLINE {
         int const base = iter_idx * BN;
         if (tid >= 256) {
             int const u = tid - 256, r = u >> 2, c = u & 3, j = base + r;
             int const mp = WHOLE_WIN ? (base_mp + (iter_idx * 2 + (r >> 5)) * W + (r & 31)) : (sm_py[j >> 5] + sm_px[j & 31]);
             __half const* src = PACK_QK
-                ? (qkvg + vg_off_k2(M_tot, mp, 192 + ghead * 32 + c * 8))
+                ? (qkvg + vg_off_packed(M_tot, mp, 192 + ghead * 32 + c * 8))
                 : (qkvg + mp * 448 + 192 + ghead * 32 + c * 8);
             cp_async_16(&kv[slot][1][r][swz32_v2(r, c) * 8], src);
         } else if (tid < 192) {
             int const c = tid >> 6, r = tid & 63, j = base + r;
             int const mp = WHOLE_WIN ? (base_mp + (iter_idx * 2 + (r >> 5)) * W + (r & 31)) : (sm_py[j >> 5] + sm_px[j & 31]);
             __half const* src = PACK_QK
-                ? (qkvg + qk_off_k2(mp, 96 + ghead * 24 + c * 8))
+                ? (qkvg + qk_off_packed(mp, 96 + ghead * 24 + c * 8))
                 : (qkvg + mp * 448 + 96 + ghead * 24 + c * 8);
             cp_async_16(&kv[slot][0][r][swz32_v2(r, c) * 8], src);
         } else {
@@ -458,14 +458,14 @@ void packed_far_any(
     int const q_first_ep = d_ep.w >> 16;
     int const cnt = (d_ep.w & 0xff) + 1;
 
-    auto gate_store = [&](int r_loc, uint4 yq) RD_LAMBDA_INLINE {
+    auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
         if constexpr (!WHOLE_WIN) {
             if (r_loc >= cnt) return;
         }
         int const pos = WHOLE_WIN ? (q_first_ep + r_loc) : static_cast<int>(sm_qpos[r_loc]);
         int const mp = WHOLE_WIN ? (base_mp + (pos >> 5) * W + (pos & 31)) : (sm_py[pos >> 5] + sm_px[pos & 31]);
         uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
-            PACK_QK ? (qkvg + vg_off_k2(M_tot, mp, 320 + ghead * 32 + t4 * 8))
+            PACK_QK ? (qkvg + vg_off_packed(M_tot, mp, 320 + ghead * 32 + t4 * 8))
                     : (qkvg + mp * 448 + 320 + ghead * 32 + t4 * 8)));
         __half2* yh = reinterpret_cast<__half2*>(&yq);
         __half2 const* gh = reinterpret_cast<__half2 const*>(&gq);
@@ -508,9 +508,9 @@ void packed_far_any(
     }
 }
 
-}  // namespace c16_far
+}  // namespace fr_attn_far
 
-namespace c16_fg_host {
+namespace fr_attn_far_host {
 
 template <bool HALF_QK, bool PACK_QK, bool V_PERM>
 static inline void launch_w32_any_impl(
@@ -526,35 +526,35 @@ static inline void launch_w32_any_impl(
     if constexpr (HALF_QK && V_PERM) {
         static int carve_done = 0;
         if (!carve_done) {
-            cudaFuncSetAttribute(c16_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(c16_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(c16_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(c16_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fr_attn_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fr_attn_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fr_attn_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(fr_attn_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             if constexpr (PACK_QK) {
-                cudaFuncSetAttribute(c16_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-                cudaFuncSetAttribute(c16_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(fr_attn_far::packed_far_any<2, 0,  HALF_QK, PACK_QK, V_PERM, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaFuncSetAttribute(fr_attn_far::packed_far_any<3, 0,  HALF_QK, PACK_QK, V_PERM, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             }
             carve_done = 1;
         }
     }
     if (shifted) {
-        if (nf == 2)      c16_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
-        else if (nf == 3) c16_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+        if (nf == 2)      fr_attn_far::packed_far_any<2, 16, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+        else if (nf == 3) fr_attn_far::packed_far_any<3, 16, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
     } else if constexpr (HALF_QK && PACK_QK && V_PERM) {
         if ((H & 31) == 0 && (W & 31) == 0) {
-            if (nf == 2)      c16_far::packed_far_any<2, 0, HALF_QK, PACK_QK, V_PERM, true><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
-            else if (nf == 3) c16_far::packed_far_any<3, 0, HALF_QK, PACK_QK, V_PERM, true><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+            if (nf == 2)      fr_attn_far::packed_far_any<2, 0, HALF_QK, PACK_QK, V_PERM, true><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+            else if (nf == 3) fr_attn_far::packed_far_any<3, 0, HALF_QK, PACK_QK, V_PERM, true><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
         } else {
-            if (nf == 2)      c16_far::packed_far_any<2, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
-            else if (nf == 3) c16_far::packed_far_any<3, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+            if (nf == 2)      fr_attn_far::packed_far_any<2, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+            else if (nf == 3) fr_attn_far::packed_far_any<3, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
         }
     } else {
-        if (nf == 2)      c16_far::packed_far_any<2, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
-        else if (nf == 3) c16_far::packed_far_any<3, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+        if (nf == 2)      fr_attn_far::packed_far_any<2, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 2, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
+        else if (nf == 3) fr_attn_far::packed_far_any<3, 0, HALF_QK, PACK_QK, V_PERM, false><<<dim3(ntiles, 3, 1), 512, 0, stream>>>(qkvg, pq, pk, desc, out, H, W, pb, pr, p0, M_band, o_ring_mask);
     }
 }
 
-void launch_w32_band_s15(
+void launch_w32_band(
     int nf, int shifted, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     const int4* desc, int ntiles, __half* out,
@@ -572,12 +572,12 @@ void launch_w32_band_s15(
     }
 }
 
-void launch_w32_any_s15(
+void launch_w32_any(
     int nf, int shifted, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     const int4* desc, int ntiles, __half* out,
     int H, int W, cudaStream_t stream) {
-    launch_w32_band_s15(nf, shifted, half_qk, pack_qk, v_perm, qkvg, pq, pk, desc, ntiles, out, H, W, 0, -1, -1, stream);
+    launch_w32_band(nf, shifted, half_qk, pack_qk, v_perm, qkvg, pq, pk, desc, ntiles, out, H, W, 0, -1, -1, stream);
 }
 
-}  // namespace c16_fg_host
+}  // namespace fr_attn_far_host

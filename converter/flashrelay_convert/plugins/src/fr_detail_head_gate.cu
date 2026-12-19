@@ -1,6 +1,6 @@
-#include "rd_plugin_common.h"
-// Cycle-9 Multi-Arch (SM75..SM120) PhaseGateCat16x16 TRT IPluginV3
-// Bitwise-identical to PhaseRelayPhaseGateCat_TRT, upgraded to 16x16 tile (16 warps, 31,104 B SMEM, 0 spill).
+#include "fr_plugin_common.h"
+// Multi-Arch (SM75..SM120) Detail-Head Spatial Gate + Concat TRT IPluginV3 (FR_DetailHeadGate)
+// 16x16 spatial tile (16 warps, 31,104 B SMEM, 0 register spills).
 #include <NvInfer.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <new>
 
-namespace relaydual_pg {
+namespace fr_detail_head_gate {
 using namespace nvinfer1;
 
 __device__ __forceinline__ float exact_gelu(float x) {
@@ -112,14 +112,14 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override { return new (std::nothrow) PhaseGateCat16Plugin(hwc8_); }
-    char const* getPluginName() const noexcept override { return "RelayDualPhaseGateCat_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_DetailHeadGate"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 1; }
     int32_t configurePlugin(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) noexcept override { return 0; }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t, int32_t) noexcept override {
         bool const is_act = (pos == 0 || pos == 1 || pos == 6);
-        if (is_act ? !rd_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         if (is_act) return io[pos].desc.type == DataType::kHALF;
         return io[pos].desc.type == DataType::kFLOAT;
     }
@@ -155,22 +155,22 @@ public:
         return new (std::nothrow) PhaseGateCat16Plugin(h);
     }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    char const* getPluginName() const noexcept override { return "RelayDualPhaseGateCat_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_DetailHeadGate"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 };
-} // namespace relaydual_pg
+} // namespace fr_detail_head_gate
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_phasegate(int32_t& count) noexcept {
-    static relaydual_pg::Creator c1;
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_detail_head_gate(int32_t& count) noexcept {
+    static fr_detail_head_gate::Creator c1;
     static nvinfer1::IPluginCreatorInterface* const list[] = {&c1};
     count = 1;
     return list;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_phasegate(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_detail_head_gate(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

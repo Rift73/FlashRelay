@@ -1,6 +1,5 @@
-#include "rd_plugin_common.h"
-// Cycle-10 100% Pure-CUDA Multi-Arch (SM75..SM120) C10CrossNorm_TRT
-// Replaces legacy Triton-AOT phaserelay_cross_norm_kernel!
+#include "fr_plugin_common.h"
+// Multi-Arch (SM75..SM120) Pure-CUDA Phase-Crossing LayerNorm + Projection (FR_PhaseCrossing)
 // Math:
 //   Inputs: X [1,H,W,128], G [128], OFF [128], W2T_PH [4,32,128] (FP16), B2_PH [4,32] (FP16), S [1,H,W,128]
 //   For each (iy, ix):
@@ -22,7 +21,7 @@
 #include <cstring>
 #include <new>
 
-namespace c10_cross_norm {
+namespace fr_phase_crossing {
 __device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
@@ -92,7 +91,7 @@ __device__ __forceinline__ int jc_swz(int r, int c) { return c ^ ((r & 3) << 1) 
 
 template <bool V2_RMS = false>
 __global__ __launch_bounds__(256, 2)
-void c10_cross_norm_8x8_kernel(
+void phase_crossing_8x8_kernel(
     __half const* __restrict__ X,      // [H, W, 128]
     __half const* __restrict__ G,      // [128]
     __half const* __restrict__ OFF,    // [128]
@@ -145,7 +144,7 @@ void c10_cross_norm_8x8_kernel(
             float const inv = rsqrtf(sq * (1.0f / 128.0f) + 1e-5f);
             __half2 const lo = __floats2half2_rn(fmaf(d0 * inv, g0.x, o0.x), fmaf(d1 * inv, g0.y, o0.y));
             __half2 const hi = __floats2half2_rn(fmaf(d2 * inv, g1.x, o1.x), fmaf(d3 * inv, g1.y, o1.y));
-            // K3 conflict-free smY XOR swizzle (8-way -> 1-way)
+            // Conflict-free smY XOR swizzle (8-way -> 1-way)
             reinterpret_cast<uint2*>(sm.comp.smY[idx])[lane ^ ((idx & 7) << 1)] =
                 make_uint2(*reinterpret_cast<unsigned const*>(&lo), *reinterpret_cast<unsigned const*>(&hi));
         }
@@ -289,7 +288,7 @@ void c10_cross_norm_8x8_kernel(
     }
 }
 
-class C10CrossNormPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
+class PhaseCrossingPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
     int32_t hwc8_{0}, v2_rms_{0};
     PluginField f_[2];
     PluginFieldCollection fc_{2, f_};
@@ -298,16 +297,16 @@ class C10CrossNormPlugin final : public IPluginV3, public IPluginV3OneCore, publ
         f_[1] = {"v2_rms", &v2_rms_, PluginFieldType::kINT32, 1};
     }
 public:
-    explicit C10CrossNormPlugin(int32_t h = 0, int32_t r = 0) : hwc8_(h), v2_rms_(r) { init_f(); }
+    explicit PhaseCrossingPlugin(int32_t h = 0, int32_t r = 0) : hwc8_(h), v2_rms_(r) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) C10CrossNormPlugin(hwc8_, v2_rms_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) PhaseCrossingPlugin(hwc8_, v2_rms_); }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "C10CrossNorm_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_PhaseCrossing"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return 2; }
@@ -321,7 +320,7 @@ public:
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || ni != 6 || no != 2 || p < 0 || p >= 8) return false;
         bool const is_act = (p == 0 || p == 5 || p == 6 || p == 7);
-        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         return io[p].desc.type == DataType::kHALF;
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
@@ -334,13 +333,13 @@ public:
         int const H = static_cast<int>(in[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(in[0].dims.d[hwc8_ ? 3 : 2]);
         dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
         if (v2_rms_) {
-            c10_cross_norm_8x8_kernel<true><<<grid, 256, 0, stream>>>(
+            phase_crossing_8x8_kernel<true><<<grid, 256, 0, stream>>>(
                 static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
                 static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
                 static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
                 static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
         } else {
-            c10_cross_norm_8x8_kernel<false><<<grid, 256, 0, stream>>>(
+            phase_crossing_8x8_kernel<false><<<grid, 256, 0, stream>>>(
                 static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
                 static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
                 static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
@@ -351,14 +350,14 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-class C10CrossNormCreator final : public IPluginCreatorV3One {
+class PhaseCrossingCreator final : public IPluginCreatorV3One {
     PluginField f_[2]; PluginFieldCollection fc_{2, f_};
 public:
-    C10CrossNormCreator() {
+    PhaseCrossingCreator() {
         f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"v2_rms", nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "C10CrossNorm_TRT"; }
+    char const* getPluginName() const noexcept override { return "FR_PhaseCrossing"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
@@ -368,21 +367,21 @@ public:
             if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
             else if (!std::strcmp(fc->fields[i].name, "v2_rms")) r = *static_cast<int32_t const*>(fc->fields[i].data);
         }
-        return new (std::nothrow) C10CrossNormPlugin(h, r);
+        return new (std::nothrow) PhaseCrossingPlugin(h, r);
     }
 };
 
-static C10CrossNormCreator g_creator;
-} // namespace c10_cross_norm
+static PhaseCrossingCreator g_creator;
+} // namespace fr_phase_crossing
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_cross_norm(int32_t& nb) noexcept {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {&c10_cross_norm::g_creator};
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_phase_crossing(int32_t& nb) noexcept {
+    static nvinfer1::IPluginCreatorInterface* const cs[] = {&fr_phase_crossing::g_creator};
     nb = 1; return cs;
 }
 
-#ifndef RD_UNIFIED_PLUGIN_LIB
-extern "C" RD_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return rd_get_creators_cross_norm(nb);
+#ifndef FR_UNIFIED_PLUGIN_LIB
+extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
+    return fr_get_creators_phase_crossing(nb);
 }
-extern "C" RD_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
+extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
 #endif

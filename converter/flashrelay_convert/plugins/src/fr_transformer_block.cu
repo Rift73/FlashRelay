@@ -1,15 +1,15 @@
-#include "rd_plugin_common.h"
+#include "fr_plugin_common.h"
 // =========================================================================
 // L2-Resident Whole-Block Strip-Fused Transformer Plugin (SM75..SM120 Zero-Spill)
-//   - C31SuperBlockAdd_TRT / C31SuperBlockSub_TRT
-//   - Fuses C31NormGemmK2_TRT + C31BifocalK2V_TRT + C31SuperFFN{Add,Sub}_TRT
+//   - FR_TransformerBlockAdd / FR_TransformerBlockSub
+//   - Fuses FR_NormGemmAttn + FR_BifocalAttnFast + FR_FusedFFN{Add,Sub}
 //   - Exact horizontal band schedule along complete Far-window boundaries:
 //       * Exact mirror-bounding-interval producer span [p0, p1) for all 4 shift combos
 //       * Power-of-2 ring-buffered O_ring (1-cycle bitmask wrap, in-place L2 reuse)
 //       * In-place workspace reuse: QKVG_band -> (join) -> H_strip + SUM_strip
 //       * Ping-pong reverse band traversal (`rev=1`) for inter-block L2 reuse of Y->X
 //       * Automatic L2-adaptive single-band bypass on RTX 5090 (fits L2) & RTX 3080 (<16 MiB L2)
-//   - Exact 0.0e+00 bit-parity with unfused NormGemm + Bifocal + SuperFFN
+//   - Exact 0.0e+00 bit-parity with unfused NormGemm + Bifocal + FusedFFN
 // =========================================================================
 #include <NvInfer.h>
 #include <cuda_fp16.h>
@@ -20,61 +20,61 @@
 #include <new>
 #include <vector>
 
-namespace c31_ng_host {
-int init_norm_gemm_k2_s15() noexcept;
-int launch_norm_gemm_k2_s15(
+namespace fr_norm_gemm_host {
+int init_norm_gemm_attn() noexcept;
+int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
     int pack_qk, cudaStream_t stream, int qk_norm = 0) noexcept;
-int launch_norm_gemm_near_any_s15(
+int launch_norm_gemm_near_any(
     int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
-int launch_norm_gemm_near2_s15(
+int launch_norm_gemm_near2(
     int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
-}  // namespace c31_ng_host
+}  // namespace fr_norm_gemm_host
 
-namespace c16_nc_host {
-void launch_near_band_s15(
+namespace fr_attn_near_host {
+void launch_near_band(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
     int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
-}  // namespace c16_nc_host
+}  // namespace fr_attn_near_host
 
-namespace c16_fg_host {
-void launch_w32_band_s15(
+namespace fr_attn_far_host {
+void launch_w32_band(
     int nf, int shifted, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     const int4* desc, int ntiles, __half* out,
     int H, int W, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
-}  // namespace c16_fg_host
+}  // namespace fr_attn_far_host
 
-namespace c10_bifocal {
-void launch_near_fp32qk_band_s15(
+namespace fr_bifocal_attn {
+void launch_near_fp32qk_band(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
     int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
-void launch_near4_band_s15(
+void launch_near4_band(
     int shift, int half_qk, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
     int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
-}  // namespace c10_bifocal
+}  // namespace fr_bifocal_attn
 
-namespace c31_rms_cond {
+namespace fr_rms_condition {
 int launch_rms_cond_fp16(__half const* X, __half* Y, int M, cudaStream_t stream) noexcept;
-}  // namespace c31_rms_cond
+}  // namespace fr_rms_condition
 
-namespace c31_smooth_q {
-int launch_smooth_q_w32_band_s15(
+namespace fr_smooth_query {
+int launch_smooth_q_w32_band(
     __half* qkvg,
     __half const* X_band,
     __half const* ln_w,
@@ -84,11 +84,11 @@ int launch_smooth_q_w32_band_s15(
     float* ws_qbar,
     int H, int W, int p0, int r0, int r1,
     int pack_qk, int head_idx, cudaStream_t stream) noexcept;
-}  // namespace c31_smooth_q
+}  // namespace fr_smooth_query
 
-namespace c31_super_ffn {
-int init_super_ffn_s15() noexcept;
-int launch_super_ffn_band_s15(
+namespace fr_fused_ffn {
+int init_fused_ffn() noexcept;
+int launch_fused_ffn_band(
     bool do_sub,
     __half const* O_base, int o_ring_mask,
     __half const* X_global, __half const* sub_global,
@@ -102,9 +102,9 @@ int launch_super_ffn_band_s15(
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
     cudaStream_t stream,
     __half* Y_rms_out = nullptr) noexcept;
-}  // namespace c31_super_ffn
+}  // namespace fr_fused_ffn
 
-namespace c31_super_block {
+namespace fr_transformer_block {
 using namespace nvinfer1;
 
 static inline size_t align256(size_t n) noexcept { return (n + 255u) & ~static_cast<size_t>(255u); }
@@ -436,7 +436,7 @@ static void build_plan(
 }
 
 template <bool DO_SUB>
-class C31SuperBlockPlugin final : public IPluginV3,
+class TransformerBlockPlugin final : public IPluginV3,
                                   public IPluginV3OneCore,
                                   public IPluginV3OneBuild,
                                   public IPluginV3OneRuntime {
@@ -474,12 +474,12 @@ class C31SuperBlockPlugin final : public IPluginV3,
     int nb_out() const noexcept { return (!DO_SUB && out_rms_) ? 2 : 1; }
 
 public:
-    C31SuperBlockPlugin(int32_t nn = 2, int32_t ns = 0, int32_t fs = 0,
+    TransformerBlockPlugin(int32_t nn = 2, int32_t ns = 0, int32_t fs = 0,
                         int32_t hq = 1, int32_t pq = 1, int32_t vp = 1, int32_t h8 = 1, int32_t rv = 0, int32_t qn = 0, int32_t orms = 0, int32_t sqh = -1)
         : n_near_(nn), near_shift_(ns), far_shift_(fs), half_qk_(hq), pack_qk_(pq), v_perm_(vp), hwc8_(h8), rev_(rv), qk_norm_(qn), out_rms_(DO_SUB ? 0 : orms), smooth_q_head_(sqh) {
         init_f();
     }
-    ~C31SuperBlockPlugin() override {
+    ~TransformerBlockPlugin() override {
         if (d_desc_) cudaFree(d_desc_);
         if (ev_done_) cudaEventDestroy(ev_done_);
         if (ev_start_) cudaEventDestroy(ev_start_);
@@ -493,12 +493,12 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(
+        return new (std::nothrow) TransformerBlockPlugin<DO_SUB>(
             n_near_, near_shift_, far_shift_, half_qk_, pack_qk_, v_perm_, hwc8_, rev_, qk_norm_, out_rms_, smooth_q_head_);
     }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override {
-        return DO_SUB ? "C31SuperBlockSub_TRT" : "C31SuperBlockAdd_TRT";
+        return DO_SUB ? "FR_TransformerBlockSub" : "FR_TransformerBlockAdd";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -523,7 +523,7 @@ public:
         if (!io || ni != req_ni || no != req_no || p < 0 || p >= req_ni + req_no) return false;
         int const of = off_ffn();
         bool const is_act = (p == 0) || (DO_SUB && p == of + 12) || (p >= req_ni);
-        if (is_act ? !rd_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
+        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         bool const is_fp32 = (p >= of + 6 && p <= of + 9);
         return io[p].desc.type == (is_fp32 ? DataType::kFLOAT : DataType::kHALF);
     }
@@ -556,8 +556,8 @@ public:
                           PluginTensorDesc const*, int32_t) noexcept override {
         l2_bytes_ = query_l2_bytes();
         { int dev = 0, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) sm_major_ = maj; }
-        if (c31_ng_host::init_norm_gemm_k2_s15() != 0) return 1;
-        if (c31_super_ffn::init_super_ffn_s15() != 0) return 1;
+        if (fr_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
+        if (fr_fused_ffn::init_fused_ffn() != 0) return 1;
         if (n_near_ < 4 && !aux_stream_) {
             cudaStream_t st = nullptr;
             cudaEvent_t es = nullptr, ed = nullptr;
@@ -657,19 +657,19 @@ public:
             bool const use_ng_near = (B == 1) && (plan_.o_ring_mask < 0) && (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) &&
                                      (n_near_ == 1 || n_near_ == 2 || n_near_ == 4) && eff_pack && v_perm_ && half_qk_ && !qk_norm_ && (smooth_q_head_ < 0);
             if (use_ng_near) {
-                if (c31_ng_host::launch_norm_gemm_near_any_s15(
+                if (fr_norm_gemm_host::launch_norm_gemm_near_any(
                         n_near_, nsh, X, ng_lw, ng_lb, ng_W, ng_B, pq_n, pk_n, ws_shared, ws_o, H, W, stream) != 0) {
                     return 1;
                 }
                 if (nf > 0 && bs.far_cnt > 0) {
-                    c16_fg_host::launch_w32_band_s15(
+                    fr_attn_far_host::launch_w32_band(
                         nf, fsh_flag, half_qk_, eff_pack, v_perm_,
                         ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
                         H, W, 0, M_band, -1, stream);
                 }
             } else {
             __half const* X_band = X + static_cast<size_t>(bs.p0) * W * 128u;
-            if (c31_ng_host::launch_norm_gemm_k2_s15(
+            if (fr_norm_gemm_host::launch_norm_gemm_attn(
                     X_band,
                     ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream, qk_norm_) != 0) {
                 return 1;
@@ -683,23 +683,23 @@ public:
                     if (cudaEventRecord(ev_start_, stream) != cudaSuccess) return 1;
                     if (cudaStreamWaitEvent(aux_stream_, ev_start_, 0) != cudaSuccess) return 1;
                     if (smooth_q_head_ >= 0) {
-                        if (c31_smooth_q::launch_smooth_q_w32_band_s15(
+                        if (fr_smooth_query::launch_smooth_q_w32_band(
                                 ws_shared, X_band, ng_lw, ng_lb, sq_w, sq_b, ws_qbar,
                                 H, W, bs.p0, bs.r0, bs.r1, eff_pack, smooth_q_head_, aux_stream_) != 0) {
                             return 1;
                         }
                     }
-                    c16_fg_host::launch_w32_band_s15(
+                    fr_attn_far_host::launch_w32_band(
                         nf, fsh_flag, half_qk_, eff_pack, v_perm_,
                         ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
                         H, W, bs.p0, M_band, plan_.o_ring_mask, aux_stream_);
                     if (half_qk_) {
-                        c16_nc_host::launch_near_band_s15(
+                        fr_attn_near_host::launch_near_band(
                             n_near_, nsh, eff_pack, v_perm_,
                             ws_shared, pq_n, pk_n, ws_o, H, W,
                             bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
                     } else {
-                        c10_bifocal::launch_near_fp32qk_band_s15(
+                        fr_bifocal_attn::launch_near_fp32qk_band(
                             n_near_, nsh, eff_pack, v_perm_,
                             ws_shared, pq_n, pk_n, ws_o, H, W,
                             bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
@@ -708,31 +708,31 @@ public:
                     if (cudaStreamWaitEvent(stream, ev_done_, 0) != cudaSuccess) return 1;
                 } else if (do_far) {
                     if (smooth_q_head_ >= 0) {
-                        if (c31_smooth_q::launch_smooth_q_w32_band_s15(
+                        if (fr_smooth_query::launch_smooth_q_w32_band(
                                 ws_shared, X_band, ng_lw, ng_lb, sq_w, sq_b, ws_qbar,
                                 H, W, bs.p0, bs.r0, bs.r1, eff_pack, smooth_q_head_, stream) != 0) {
                             return 1;
                         }
                     }
-                    c16_fg_host::launch_w32_band_s15(
+                    fr_attn_far_host::launch_w32_band(
                         nf, fsh_flag, half_qk_, eff_pack, v_perm_,
                         ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
                         H, W, bs.p0, M_band, plan_.o_ring_mask, stream);
                 } else if (do_near) {
                     if (half_qk_) {
-                        c16_nc_host::launch_near_band_s15(
+                        fr_attn_near_host::launch_near_band(
                             n_near_, nsh, eff_pack, v_perm_,
                             ws_shared, pq_n, pk_n, ws_o, H, W,
                             bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
                     } else {
-                        c10_bifocal::launch_near_fp32qk_band_s15(
+                        fr_bifocal_attn::launch_near_fp32qk_band(
                             n_near_, nsh, eff_pack, v_perm_,
                             ws_shared, pq_n, pk_n, ws_o, H, W,
                             bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
                     }
                 }
             } else if (nwin_band > 0) {
-                c10_bifocal::launch_near4_band_s15(
+                fr_bifocal_attn::launch_near4_band(
                     nsh, half_qk_, eff_pack, v_perm_,
                     ws_shared, pq_n, pk_n, ws_o, H, W,
                     bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
@@ -742,7 +742,7 @@ public:
             if (bs.ffn_r1 > bs.ffn_r0) {
                 bool const can_fuse_rms = (Y_rms != nullptr) && (B == 1) && (plan_.o_ring_mask < 0)
                                        && (bs.ffn_r0 == 0) && (bs.ffn_r1 == H) && (bs.proj_r0 == 0) && (bs.proj_r1 == H);
-                if (c31_super_ffn::launch_super_ffn_band_s15(
+                if (fr_fused_ffn::launch_fused_ffn_band(
                         DO_SUB, ws_o, plan_.o_ring_mask, X, sub_in,
                         p_W1, p_B1, ln1_w, ln1_b, fc1_W, fc1_B,
                         ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,
@@ -754,7 +754,7 @@ public:
             }
         }
         if (Y_rms != nullptr && !(B == 1 && plan_.o_ring_mask < 0)) {
-            return c31_rms_cond::launch_rms_cond_fp16(Y_out, Y_rms, H * W, stream);
+            return fr_rms_condition::launch_rms_cond_fp16(Y_out, Y_rms, H * W, stream);
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
@@ -763,11 +763,11 @@ public:
 };
 
 template <bool DO_SUB>
-class C31SuperBlockCreator final : public IPluginCreatorV3One {
+class TransformerBlockCreator final : public IPluginCreatorV3One {
     PluginField f_[11];
     PluginFieldCollection fc_{11, f_};
 public:
-    C31SuperBlockCreator() {
+    TransformerBlockCreator() {
         f_[0]  = {"n_near",        nullptr, PluginFieldType::kINT32, 1};
         f_[1]  = {"near_shift",    nullptr, PluginFieldType::kINT32, 1};
         f_[2]  = {"far_shift",     nullptr, PluginFieldType::kINT32, 1};
@@ -781,7 +781,7 @@ public:
         f_[10] = {"smooth_q_head", nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
-        return DO_SUB ? "C31SuperBlockSub_TRT" : "C31SuperBlockAdd_TRT";
+        return DO_SUB ? "FR_TransformerBlockSub" : "FR_TransformerBlockAdd";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -804,19 +804,19 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "smooth_q_head")) sqh = v;
             }
         }
-        return new (std::nothrow) C31SuperBlockPlugin<DO_SUB>(nn, ns, fs, hq, pq, vp, h8, rv, qn, orms, sqh);
+        return new (std::nothrow) TransformerBlockPlugin<DO_SUB>(nn, ns, fs, hq, pq, vp, h8, rv, qn, orms, sqh);
     }
 };
 
-static C31SuperBlockCreator<false> g_sb_add;
-static C31SuperBlockCreator<true>  g_sb_sub;
+static TransformerBlockCreator<false> g_sb_add;
+static TransformerBlockCreator<true>  g_sb_sub;
 
-}  // namespace c31_super_block
+}  // namespace fr_transformer_block
 
-nvinfer1::IPluginCreatorInterface* const* rd_get_creators_superblock(int32_t& nb) noexcept {
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_transformer_block(int32_t& nb) noexcept {
     static nvinfer1::IPluginCreatorInterface* const list[] = {
-        &c31_super_block::g_sb_add,
-        &c31_super_block::g_sb_sub,
+        &fr_transformer_block::g_sb_add,
+        &fr_transformer_block::g_sb_sub,
     };
     nb = 2;
     return list;
