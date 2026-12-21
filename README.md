@@ -53,7 +53,7 @@ $$y = \operatorname{crop}_{2H,2W}\!\left[\, R(x - \mu) + \operatorname{Bicubic}_
 | Trunk (`G0–G4`) | `5` groups, depths `(7, 6, 7, 6, 7)` — `33` blocks |
 | Synthesis (`G5`) | `13` blocks with full-resolution chart bridge and 3-tap difference readout |
 | Exit tower | `2` refinement blocks + luma/chroma-separated Haar detail head |
-| Total depth & size | `48` active blocks · **`8.763M`** folded parameters (`8.765M` legacy v1) |
+| Total depth & size | `48` active blocks · **`8.763M`** folded parameters (`8.765M` legacy) |
 
 ---
 
@@ -135,8 +135,8 @@ Long super-resolution training runs (especially GAN fine-tuning) fail in two cla
 - **SlowGain ×4:** Low-fan-in parameters (`3×3` depthwise convolutions, far Fourier wave amplitudes, and `stem_full`) are stored at `1/4` scale and multiplied by `4` on the fly ($W_{\text{eff}} = 4 W_{\text{opt}}$, initialized at $W^{(0)} / 4$), letting them learn at the right pace under one uniform AdamW learning rate.
 - **Smooth positive gain bounds:** LayerNorm weights and Q/K/Gate weight norms are smoothly bounded inside $(0.1,\, 2.5)$ with $f(1) = 1$ and $f'(1) = 1$, preventing runaway gain growth without hard clipping.
 - **Training-time spectral caps:** Schatten-8 spectral caps ($\rho = 2.0$ trunk/synthesis, $\rho = 4.0$ tail, $\rho = 8.0$ chart bridge) keep convolution gains bounded during training.
-- **Zero-cost export folding:** Calling `prepare_for_export()` on an eval copy collapses every SlowGain factor, smooth gain bound, spectral cap, row weight norm, and detail-head branch losslessly into ordinary static tensors — adding **zero** runtime overhead.
-- **Strict backward compatibility:** `flashrelay(scale=2)` defaults to the latest schema while automatically detecting and strictly loading (`strict=True`) every legacy `v1` checkpoint (raw, SlowGain-folded, weight-norm-folded, or fully folded) and `v2` checkpoint with `0.0` bit-identical FP32 output parity.
+- **Zero-cost export folding:** Calling `prepare_for_export()` on an eval copy collapses every SlowGain factor, smooth gain bound, spectral cap, and row weight norm losslessly into ordinary static tensors — adding **zero** runtime overhead (ONNX/TensorRT export additionally materializes the detail-head branches into static `3×3` conv kernels).
+- **Backward compatibility & legacy migration:** Every newly saved FlashRelay checkpoint records its schema and fold state in a persistent metadata marker, so `FlashRelay.from_state_dict()` and `load_state_dict()` (both directly and inside parent modules) restore the exact model automatically. For older unmarked legacy checkpoints, `FlashRelay` respects explicitly prepared destination models, accepts an explicit `legacy_fold_state` (`"raw"`, `"slow_gains"`, `"weight_norms"`, `"fully_folded"`) when an unmarked file is ambiguous, and otherwise infers the fold state across five independent weight families. To upgrade an original legacy checkpoint into the current bounded parameterization before further fine-tuning, use `migrate_legacy_checkpoint()` (which preflights representability, verifies step-0 FP32 parity, ramps constraints via `step_legacy_bridge()`, and strips temporary buffers with `finalize_legacy_bridge()`).
 
 ---
 
@@ -206,7 +206,7 @@ python traiNNer/csrc/flashrelay/build.py --audit
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports any trained checkpoint (`v3`, `v2`, or legacy `v1`) into a self-contained `.engine` file with FlashRelay's 5-SM zero-spill CUDA plugin library (`SM75, SM80, SM86, SM89, SM120 + PTX`; `915` audited kernel entries, `0` spills, `0` `LDL`/`STL`, `0` PTX `.local`) embedded directly inside the engine — so any application on the same TensorRT version loads it with **no external DLL or `.so`**:
+The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports any trained FlashRelay checkpoint (current or legacy) into a self-contained `.engine` file with FlashRelay's 5-SM zero-spill CUDA plugin library (`SM75, SM80, SM86, SM89, SM120 + PTX`; `915` audited kernel entries, `0` spills, `0` `LDL`/`STL`, `0` PTX `.local`) embedded directly inside the engine — so any application on the same TensorRT version loads it with **no external DLL or `.so`**:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
@@ -221,7 +221,7 @@ Verified RTX 5090 FP32-I/O CUDA-graph replay performance (all 48 blocks fused):
 | Fixed `576×576` (Windows TRT 10.15) | `576×576 → 1152×1152` | **`12.58 ms`** median | `79.76 dB` | `0.00022` |
 | Fixed `576×576` (WSL2 TRT 11.4) | `576×576 → 1152×1152` | **`12.48 ms`** `p10` (`13.00 ms` sustained 588 W) | `72.07 dB` | `0.00045` |
 | Fixed `720×540` unaligned (WSL2 TRT 11.4) | `720×540 → 1440×1080` | `18.76 ms` (dynamic: `16.84 ms`) | `72.20 dB` | `0.00044` |
-| Legacy `v1 800K` fixed (WSL2 TRT 11.4) | `576×576 → 1152×1152` | `12.28 ms` `p10` | `65.41 dB` | `0.00114` |
+| Legacy `800K` fixed (WSL2 TRT 11.4) | `576×576 → 1152×1152` | `12.28 ms` `p10` | `65.41 dB` | `0.00114` |
 
 ---
 

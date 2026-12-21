@@ -762,10 +762,20 @@ def _attach_iet_tables(blk: BifocalBlock) -> None:
 def _condition_tail_range(model: FlashRelay) -> dict[str, Any]:
     """Calibrate the folded FP32 tail bridge and apply exact (A=1, U=T) FP16 prescaling or FP32 fallback."""
     peaks = {"body": 0.0, "up": 0.0, "tm": 0.0, "tact": 0.0}
+    first_ref: list[Tensor | None] = [None]
+    tm_call = [0]
     handles = []
 
+    def _rec_stem_pack(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
+        if first_ref[0] is None:
+            first_ref[0] = out.detach().float()
+
     def _rec_body(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
-        peaks["body"] = max(peaks["body"], float(out.detach().float().abs().max().item()))
+        out_f = out.detach().float()
+        peaks["body"] = max(peaks["body"], float(out_f.abs().max().item()))
+        if first_ref[0] is not None and first_ref[0].shape == out_f.shape:
+            body_f = out_f + first_ref[0]
+            peaks["body"] = max(peaks["body"], float(body_f.abs().max().item()))
 
     def _rec_up(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
         peaks["up"] = max(peaks["up"], float(out.detach().float().abs().max().item()))
@@ -773,14 +783,27 @@ def _condition_tail_range(model: FlashRelay) -> dict[str, Any]:
     def _rec_tm(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
         t = out.detach().float()
         peaks["tm"] = max(peaks["tm"], float(t.abs().max().item()))
+        idx = tm_call[0]
+        tm_call[0] = idx + 1
+        tob = getattr(model, "tail_origin_bias", None)
+        if tob is not None and idx < int(tob.shape[0]):
+            t_post = t + tob[idx].detach().float().view(1, 32, 1, 1)
+        else:
+            t_post = t
         tlb = float(getattr(model, "tail_linear_blend", 0.0))
-        act = (1.0 - tlb) * F.gelu(t) + tlb * t if tlb != 0.0 else F.gelu(t)
+        act = (1.0 - tlb) * F.gelu(t_post) + tlb * t_post if tlb != 0.0 else F.gelu(t_post)
         peaks["tact"] = max(peaks["tact"], float(act.abs().max().item()))
 
+    def _rec_tact(_mod: nn.Module, inp: tuple[Tensor, ...], _out: Tensor) -> None:
+        if inp and torch.is_tensor(inp[0]):
+            peaks["tact"] = max(peaks["tact"], float(inp[0].detach().float().abs().max().item()))
+
+    handles.append(model.stem_pack.register_forward_hook(_rec_stem_pack))
     handles.append(model.conv_after.register_forward_hook(_rec_body))
     handles.append(model.tail_unpack.register_forward_hook(_rec_up))
     handles.append(model.side_unpack.register_forward_hook(_rec_up))
     handles.append(model.tail_mix.register_forward_hook(_rec_tm))
+    handles.append(model.tail_last.register_forward_hook(_rec_tact))
 
     try:
         # Three small 64x64 calibration patches covering smooth gradients, flat 0/1 DC, and sharp 4px stripes.
@@ -808,6 +831,15 @@ def _condition_tail_range(model: FlashRelay) -> dict[str, Any]:
     finally:
         for h in handles:
             h.remove()
+
+    if not all(math.isfinite(v) for v in peaks.values()):
+        raise UserError(f"Non-finite tail activations detected during export calibration: {peaks}.")
+    # FR_TailFuseAndHaar writes t_act as kHALF even when upstream tail convs use FP32.
+    if peaks["tact"] > 60000.0:
+        raise UserError(
+            f"Checkpoint tail activation peak ({peaks['tact']:.1f}) exceeds the safe FP16 output boundary "
+            "(60000) of FR_TailFuseAndHaar and would overflow in TensorRT."
+        )
 
     # Keep >= 4x headroom under FP16 max (65504) for both unpack and pre-GELU tail_mix activations.
     safe_lim = 12000.0
@@ -1139,7 +1171,7 @@ def _get_int_attr(node: onnx.NodeProto, name: str, default: int = 0) -> int:
 
 
 def _qknorm_col_perm448() -> np.ndarray:
-    """Offline 448-col permutation for fused v2/v3 Q/K norm: 8x[24 Q/K + 8 Gate] + 128 V + 64 Gate."""
+    """Offline 448-col permutation for fused bounded Q/K norm: 8x[24 Q/K + 8 Gate] + 128 V + 64 Gate."""
     idx: list[int] = []
     for h in range(8):
         idx.extend(range(h * 24, (h + 1) * 24))
@@ -1719,6 +1751,7 @@ def export_onnx(
     slow_gains_folded: bool,
     wn_folded: bool,
     arch_version: int = 1,
+    legacy_fold_state: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Export `checkpoint` to TensorRT-only ONNX bytes and manifest.
 
@@ -1730,19 +1763,31 @@ def export_onnx(
         check_indexing("--size", size)
 
     state, _ = read_state(checkpoint, state_key)
-    with torch.device("cpu"):
-        model: FlashRelay = arch.flashrelay(scale=scale, arch_version=arch_version)
-    model.eval().requires_grad_(False)
-    if slow_gains_folded:
-        model.fold_for_export()
-    if wn_folded:
-        model.fold_weight_norms()
+    eff_legacy_fold = legacy_fold_state
+    if (
+        (eff_legacy_fold is None or eff_legacy_fold == "auto")
+        and arch_version == 1
+        and "_flashrelay_schema" not in state
+    ):
+        eff_legacy_fold = {
+            (False, False): "raw",
+            (True, False): "slow_gains",
+            (False, True): "weight_norms",
+            (True, True): "fully_folded",
+        }[(bool(slow_gains_folded), bool(wn_folded))]
     try:
-        model.load_state_dict(state, strict=True)
-    except RuntimeError as error:
+        with torch.device("cpu"):
+            model: FlashRelay = arch.FlashRelay.from_state_dict(
+                state,
+                arch_version=arch_version,
+                scale=scale,
+                legacy_fold_state=eff_legacy_fold,
+            )
+    except (RuntimeError, ValueError) as error:
         lines = [ln for ln in str(error).strip().splitlines() if ln.strip()]
         detail = "\n  ".join(lines[:8]) if lines else "state dict mismatch"
         raise UserError(f"Checkpoint weights do not match FlashRelay:\n  {detail}") from error
+    model.eval().requires_grad_(False)
 
     # Fold once on CPU FP32, then calibrate the tail bridge range (A=1, U=T algebraic prescaling
     # or FP32 fallback) BEFORE installing the TRT graph and casting weights to FP16.
@@ -1843,22 +1888,82 @@ def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
                 raise UserError(f"ONNX manifest is corrupted: {error}") from error
             if not isinstance(manifest, dict) or manifest.get("format") != "flashrelay-trt-v1":
                 raise UserError("Unsupported or corrupted FlashRelay ONNX manifest format.")
+            sha = manifest.get("checkpoint_sha256")
+            if not (isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdefABCDEF" for c in sha)):
+                raise UserError("ONNX manifest is missing a valid checkpoint_sha256 digest.")
             spec = manifest.get("specialization")
             if not isinstance(spec, dict) or spec.get("model") != "flashrelay" or spec.get("scale") != 2:
                 raise UserError("ONNX manifest does not match FlashRelay x2.")
+            if "arch_version" in spec:
+                av = spec["arch_version"]
+                if not (isinstance(av, int) and not isinstance(av, bool) and av in (1, 2, 3)):
+                    raise UserError(f"ONNX manifest has an unsupported arch_version: {av!r}.")
             if not isinstance(spec.get("dynamic"), bool):
                 raise UserError("ONNX manifest is missing a valid dynamic specialization flag.")
-            if not spec["dynamic"]:
-                h, w = spec.get("height"), spec.get("width")
-                if not (isinstance(h, int) and isinstance(w, int) and h >= 32 and w >= 32 and h % ALIGNMENT == 0 and w % ALIGNMENT == 0):
-                    raise UserError(f"ONNX manifest has an invalid fixed size: {w}x{h}.")
             g = proto.graph
             if len(g.input) != 1 or len(g.output) != 1:
                 raise UserError(f"Expected 1 ONNX input and 1 output, got {len(g.input)} and {len(g.output)}.")
+            in_info, out_info = g.input[0], g.output[0]
             if (
-                g.input[0].type.tensor_type.elem_type != onnx.TensorProto.FLOAT
-                or g.output[0].type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+                in_info.type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+                or out_info.type.tensor_type.elem_type != onnx.TensorProto.FLOAT
             ):
                 raise UserError("FlashRelay ONNX graph must have FP32 input and FP32 output.")
+            spec_in = spec.get("input_name")
+            if not isinstance(spec_in, str) or not spec_in or in_info.name != spec_in:
+                raise UserError(
+                    f"ONNX graph input name {in_info.name!r} does not match manifest {spec_in!r}."
+                )
+            spec_out = spec.get("output_name", OUTPUT_NAME)
+            if not isinstance(spec_out, str) or out_info.name != spec_out or out_info.name != OUTPUT_NAME:
+                raise UserError(
+                    f"ONNX graph output name {out_info.name!r} does not match manifest {spec_out!r}."
+                )
+            in_dims = list(in_info.type.tensor_type.shape.dim)
+            out_dims = list(out_info.type.tensor_type.shape.dim)
+            if len(in_dims) != 4 or len(out_dims) != 4:
+                raise UserError(
+                    f"FlashRelay ONNX graph must have 4D NCHW I/O, got ranks {len(in_dims)} and {len(out_dims)}."
+                )
+            if in_dims[0].dim_value != 1 or in_dims[1].dim_value != 3:
+                raise UserError("FlashRelay ONNX graph input must have batch=1 and channels=3.")
+            if (out_dims[0].dim_value not in (0, 1)) or (out_dims[1].dim_value not in (0, 3)):
+                raise UserError("FlashRelay ONNX graph output must have batch=1 and channels=3.")
+            if not spec["dynamic"]:
+                h, w = spec.get("height"), spec.get("width")
+                if not (
+                    isinstance(h, int)
+                    and not isinstance(h, bool)
+                    and isinstance(w, int)
+                    and not isinstance(w, bool)
+                    and h >= 32
+                    and w >= 32
+                    and h % ALIGNMENT == 0
+                    and w % ALIGNMENT == 0
+                ):
+                    raise UserError(f"ONNX manifest has an invalid fixed size: {w}x{h}.")
+                if (
+                    in_dims[2].dim_param
+                    or in_dims[3].dim_param
+                    or in_dims[2].dim_value != h
+                    or in_dims[3].dim_value != w
+                ):
+                    raise UserError(
+                        f"Fixed ONNX graph input shape ({in_dims[3].dim_value}x{in_dims[2].dim_value}) "
+                        f"does not match manifest size {w}x{h}."
+                    )
+                if out_dims[2].dim_value > 0 and out_dims[2].dim_value != h * 2:
+                    raise UserError(
+                        f"Fixed ONNX graph output height ({out_dims[2].dim_value}) does not match 2x manifest height ({h * 2})."
+                    )
+                if out_dims[3].dim_value > 0 and out_dims[3].dim_value != w * 2:
+                    raise UserError(
+                        f"Fixed ONNX graph output width ({out_dims[3].dim_value}) does not match 2x manifest width ({w * 2})."
+                    )
+            else:
+                if (not in_dims[2].dim_param and in_dims[2].dim_value > 0) or (
+                    not in_dims[3].dim_param and in_dims[3].dim_value > 0
+                ):
+                    raise UserError("Dynamic ONNX manifest contradicts a fixed-shape ONNX graph input.")
             return manifest
     raise UserError("This .onnx file was not written by flashrelay-convert.")

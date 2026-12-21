@@ -537,20 +537,28 @@ public:
     size_t getWorkspaceSize(DynamicPluginTensorDesc const* in, int32_t,
                             DynamicPluginTensorDesc const*, int32_t) const noexcept override {
         int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
+        int const minH = static_cast<int>(in[0].min.d[hd] > 0 ? in[0].min.d[hd] : in[0].desc.dims.d[hd]);
+        int const minW = static_cast<int>(in[0].min.d[wd] > 0 ? in[0].min.d[wd] : in[0].desc.dims.d[wd]);
         int const maxH = static_cast<int>(in[0].max.d[hd] > 0 ? in[0].max.d[hd] : in[0].desc.dims.d[hd]);
         int const maxW = static_cast<int>(in[0].max.d[wd] > 0 ? in[0].max.d[wd] : in[0].desc.dims.d[wd]);
-        int const l2 = query_l2_bytes();
-        BlockPlan p_max;
-        build_plan(p_max, maxH, maxW, n_near_, near_shift_, far_shift_, l2, rev_ != 0);
-        // Safe upper bound across any dynamic (H, W) <= (maxH, maxW), including 1-band transitions
-        size_t const full_qkvg = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 448u * sizeof(__half));
-        size_t const full_o    = align256(static_cast<size_t>(maxH) * static_cast<size_t>(maxW) * 128u * sizeof(__half));
-        size_t const cap_shared = std::max(p_max.ws_shared, std::min(full_qkvg + 512u, align256((static_cast<size_t>(l2) * 105u) / 100u) + 512u));
-        size_t const cap_o      = std::max(p_max.ws_o,      std::min(full_o + 512u,    align256((static_cast<size_t>(l2) * 60u) / 100u) + 512u));
+        if (maxH <= 0 || maxW <= 0) return 0;
         size_t const ws_qbar = (smooth_q_head_ >= 0)
             ? align256(static_cast<size_t>((maxH + 31) >> 5) * static_cast<size_t>((maxW + 31) >> 5) * 24u * sizeof(float))
             : 0u;
-        return std::max(p_max.ws_total, cap_shared + cap_o) + ws_qbar;
+        if (minH > 0 && minW > 0 && minH == maxH && minW == maxW) {
+            int const l2 = query_l2_bytes();
+            BlockPlan p_fixed;
+            build_plan(p_fixed, maxH, maxW, n_near_, near_shift_, far_shift_, l2, rev_ != 0);
+            return p_fixed.ws_total + ws_qbar;
+        }
+        // Dynamic engine: band counts, halo spans, and output-ring heights can increase at smaller
+        // runtime (H, W) <= (maxH, maxW) (e.g. 1920x1056 vs 1920x1088 on 32 MiB L2). Return a
+        // provable upper bound across every valid shape in the optimization profile.
+        size_t const max_tokens = static_cast<size_t>(maxH) * static_cast<size_t>(maxW);
+        size_t const full_qkvg  = align256(max_tokens * 448u * sizeof(__half));
+        size_t const full_ffn   = align256(max_tokens * 256u * sizeof(__half)) + align256(max_tokens * 128u * sizeof(__half));
+        size_t const full_o     = align256(max_tokens * 128u * sizeof(__half));
+        return std::max(full_qkvg, full_ffn) + full_o + ws_qbar;
     }
     int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn,
                           PluginTensorDesc const*, int32_t) noexcept override {

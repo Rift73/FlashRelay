@@ -201,17 +201,21 @@ __device__ __forceinline__ unsigned mul_f16x2(unsigned a, unsigned b) {
 __constant__ int c_seed_dy[16] = {-1,-1,-1, 0, 0, 1, 1, 1, -2, 2, 0, 0, -3,-3, 3, 3};
 __constant__ int c_seed_dx[16] = {-1, 0, 1,-1, 1,-1, 0, 1,  0, 0,-2, 2, -3, 3,-3, 3};
 
+__device__ __forceinline__ bool lex_better(float sc_a, int id_a, float sc_b, int id_b) {
+    return (sc_a > sc_b) || (sc_a == sc_b && id_a < id_b);
+}
+
 __device__ __forceinline__ void insert_top3(
     float sc, int cid,
     float& s0, int& i0, float& s1, int& i1, float& s2, int& i2) {
-    if (sc > s0) {
+    if (lex_better(sc, cid, s0, i0)) {
         s2 = s1; i2 = i1;
         s1 = s0; i1 = i0;
         s0 = sc; i0 = cid;
-    } else if (sc > s1) {
+    } else if (lex_better(sc, cid, s1, i1)) {
         s2 = s1; i2 = i1;
         s1 = sc; i1 = cid;
-    } else if (sc > s2) {
+    } else if (lex_better(sc, cid, s2, i2)) {
         s2 = sc; i2 = cid;
     }
 }
@@ -332,7 +336,6 @@ void iet_far_v2_kernel(
     int const M_tot = H * W;
     int const pb = th * 16 - H;
     int const pr = tw * 16 - W;
-    float const tie_scale = 1e-6f / static_cast<float>(nt > 0 ? nt : 1);
 
     int const tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t4 = lane & 3;
     int const q_tile = blockIdx.x, fhead = blockIdx.y, ghead = 2 + fhead;
@@ -381,7 +384,7 @@ void iet_far_v2_kernel(
                     int const cy = cid / tw, cx = cid - cy * tw;
                     float dy = static_cast<float>(cy - qy), dx = static_cast<float>(cx - qx);
                     float dist = sqrtf(dy * dy + dx * dx + 1e-12f) * (1.0f / 16.0f);
-                    sc = dot - 0.12f * dist - static_cast<float>(cid) * tie_scale;
+                    sc = dot - 0.12f * dist;
                 }
                 sm_cand_sc[lane] = sc;
             }
@@ -406,13 +409,20 @@ void iet_far_v2_kernel(
                 int const s1_id = __ldg(ids_in + tid_base + 1);
                 int const s2_id = __ldg(ids_in + tid_base + 2);
                 int const s3_id = __ldg(ids_in + tid_base + 3);
-                float m1 = __ldg(seed_mass_in + tid_base + 1) - static_cast<float>(s1_id) * tie_scale;
-                float m2 = __ldg(seed_mass_in + tid_base + 2) - static_cast<float>(s2_id) * tie_scale;
-                float m3 = __ldg(seed_mass_in + tid_base + 3) - static_cast<float>(s3_id) * tie_scale;
+                float const m1 = __ldg(seed_mass_in + tid_base + 1);
+                float const m2 = __ldg(seed_mass_in + tid_base + 2);
+                float const m3 = __ldg(seed_mass_in + tid_base + 3);
                 int n1 = s1_id, n2 = s2_id;
-                if (m2 > m1 && m2 >= m3)      { n1 = s2_id; n2 = (m1 >= m3) ? s1_id : s3_id; }
-                else if (m3 > m1 && m3 > m2)  { n1 = s3_id; n2 = (m1 >= m2) ? s1_id : s2_id; }
-                else                          { n1 = s1_id; n2 = (m2 >= m3) ? s2_id : s3_id; }
+                if (lex_better(m2, s2_id, m1, s1_id) && !lex_better(m3, s3_id, m2, s2_id)) {
+                    n1 = s2_id;
+                    n2 = lex_better(m1, s1_id, m3, s3_id) ? s1_id : s3_id;
+                } else if (lex_better(m3, s3_id, m1, s1_id) && lex_better(m3, s3_id, m2, s2_id)) {
+                    n1 = s3_id;
+                    n2 = lex_better(m1, s1_id, m2, s2_id) ? s1_id : s2_id;
+                } else {
+                    n1 = s1_id;
+                    n2 = lex_better(m2, s2_id, m3, s3_id) ? s2_id : s3_id;
+                }
                 sm_cand_id[0] = s1_id; sm_cand_id[1] = s2_id; sm_cand_id[2] = s3_id;
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
@@ -436,7 +446,7 @@ void iet_far_v2_kernel(
                     int const cy = cid / tw, cx = cid - cy * tw;
                     float dy = static_cast<float>(cy - qy), dx = static_cast<float>(cx - qx);
                     float dist = sqrtf(dy * dy + dx * dx + 1e-12f) * (1.0f / 16.0f);
-                    sc = dot - 0.04f * dist - static_cast<float>(cid) * tie_scale;
+                    sc = dot - 0.04f * dist;
                 }
                 sm_cand_sc[lane] = sc;
             }

@@ -8,7 +8,7 @@ from typing import Any
 import zipfile
 
 from . import UserError
-from .vendor.flashrelay_arch import detect_checkpoint_schema, normalize_state_dict
+from .vendor.flashrelay_arch import normalize_state_dict, resolve_checkpoint_schema
 
 STATE_KEYS = ("params_ema", "params", "state_dict", "model")
 
@@ -62,20 +62,32 @@ def read_state(path: Path, state_key: str | None) -> tuple[dict[str, Any], str |
     return state, state_key
 
 
-def detect(state: dict[str, Any]) -> tuple[int, bool, bool, int]:
+def detect(
+    state: dict[str, Any], *, legacy_fold_state: str | None = None
+) -> tuple[int, bool, bool, int]:
     """Verify a FlashRelay state dict and return `(scale, slow_gains_folded, wn_folded, arch_version)`."""
-    required = ("stem_full.weight", "stem_pack.weight", "atd_g4.gate", "g5_blocks.12.proj.weight")
+    required = ("stem_full.weight", "stem_pack.weight", "atd_g4.gate", "g5_blocks.12.proj.weight", "tail_last.weight")
     if not all(k in state for k in required):
         raise UserError("The file's weights do not match the FlashRelay architecture.")
     if "atd_g2.gate" in state or "groups.3.blocks.6.proj.weight" in state or "g5_blocks.13.proj.weight" in state:
         raise UserError("The file's weights do not match the released FlashRelay architecture.")
+    if "_bridge_t" in state or any(k.startswith("_bridge_") or "._bridge_" in k for k in state):
+        raise UserError(
+            "This checkpoint still has an active legacy migration bridge; call finalize_legacy_bridge() "
+            "before converting to TensorRT."
+        )
     ln_present = any(
         (k.endswith(".norm1.weight") or k.endswith(".norm2.weight")) and v.is_floating_point()
         for k, v in state.items()
     )
     if not ln_present:
         raise UserError("The file is missing FlashRelay LayerNorm weights.")
-    arch_version, slow_gains_folded, wn_folded = detect_checkpoint_schema(state)
+    try:
+        arch_version, slow_gains_folded, wn_folded = resolve_checkpoint_schema(
+            state, legacy_fold_state=legacy_fold_state
+        )
+    except ValueError as error:
+        raise UserError(str(error)) from error
     if arch_version not in (1, 2, 3):
         raise UserError(f"Unsupported FlashRelay checkpoint arch_version={arch_version}.")
     return 2, slow_gains_folded, wn_folded, arch_version

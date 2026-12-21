@@ -51,8 +51,9 @@ void rms_condition_fp16_kernel(__half const* __restrict__ X, __half* __restrict_
     float2 const v3 = __half22float2(h2bits(q.w));
     float sq = fmaf(v0.x, v0.x, v0.y * v0.y) + fmaf(v1.x, v1.x, v1.y * v1.y)
              + fmaf(v2.x, v2.x, v2.y * v2.y) + fmaf(v3.x, v3.x, v3.y * v3.y);
+    unsigned const hw_mask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
     #pragma unroll
-    for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 16);
+    for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(hw_mask, sq, off, 16);
     float const inv = rsqrtf(1.0f + sq * (1.0f / 128.0f));
     __half2 const h0 = __floats2half2_rn(v0.x * inv, v0.y * inv);
     __half2 const h1 = __floats2half2_rn(v1.x * inv, v1.y * inv);
@@ -77,8 +78,9 @@ void rms_condition_fp32_kernel(float const* __restrict__ X, float* __restrict__ 
     float4 const b = __ldg(xp + lane16 * 2 + 1);
     float sq = (a.x * a.x + a.y * a.y) + (a.z * a.z + a.w * a.w)
              + (b.x * b.x + b.y * b.y) + (b.z * b.z + b.w * b.w);
+    unsigned const hw_mask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
     #pragma unroll
-    for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 16);
+    for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(hw_mask, sq, off, 16);
     float const inv = rsqrtf(1.0f + sq * (1.0f / 128.0f));
     float4* yp = reinterpret_cast<float4*>(Y + static_cast<size_t>(r) * 128);
     yp[lane16 * 2 + 0] = make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);

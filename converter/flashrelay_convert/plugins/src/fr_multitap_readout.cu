@@ -316,8 +316,9 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
             float2 const v3 = __half22float2(h2p[3]);
             float sq = fmaf(v0.x, v0.x, v0.y * v0.y) + fmaf(v1.x, v1.x, v1.y * v1.y)
                      + fmaf(v2.x, v2.x, v2.y * v2.y) + fmaf(v3.x, v3.x, v3.y * v3.y);
+            unsigned const hw_mask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
             #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off, 16);
+            for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(hw_mask, sq, off, 16);
             float const inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, 1.0f));
             __half2 const r0 = __floats2half2_rn(v0.x * inv, v0.y * inv);
             __half2 const r1 = __floats2half2_rn(v1.x * inv, v1.y * inv);

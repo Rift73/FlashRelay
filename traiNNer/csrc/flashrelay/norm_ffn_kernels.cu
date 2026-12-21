@@ -188,6 +188,7 @@ __global__ void ln128_reduce_partials_kernel(
             t_dw += sm_dw[base + k][lc];
             t_db += sm_db[base + k][lc];
         }
+        __syncwarp(0xffffffffu);
         sm_dw[worker][lc] = t_dw;
         sm_db[worker][lc] = t_db;
     }
@@ -738,8 +739,12 @@ __global__ void dw3x3_mul_nhwc_bwd_stage1_kernel(
                     #pragma unroll
                     for (int dy = 0; dy < 3; ++dy) {
                         const int t0 = dy * 3;
-                        v0 = fmaf(g0_c0[dy], wf0[t0], fmaf(g0_c1[dy], wf0[t0 + 1], fmaf(g0_c2[dy], wf0[t0 + 2], v0)));
-                        v1 = fmaf(g1_c0[dy], wf1[t0], fmaf(g1_c1[dy], wf1[t0 + 1], fmaf(g1_c2[dy], wf1[t0 + 2], v1)));
+                        v0 = fmaf(g0_c0[dy], wf0[t0], v0);
+                        v0 = fmaf(g0_c1[dy], wf0[t0 + 1], v0);
+                        v0 = fmaf(g0_c2[dy], wf0[t0 + 2], v0);
+                        v1 = fmaf(g1_c0[dy], wf1[t0], v1);
+                        v1 = fmaf(g1_c1[dy], wf1[t0 + 1], v1);
+                        v1 = fmaf(g1_c2[dy], wf1[t0 + 2], v1);
                         dg0 = fmaf(d0_c0[dy], wf0[8 - t0], fmaf(d0_c1[dy], wf0[7 - t0], fmaf(d0_c2[dy], wf0[6 - t0], dg0)));
                         dg1 = fmaf(d1_c0[dy], wf1[8 - t0], fmaf(d1_c1[dy], wf1[7 - t0], fmaf(d1_c2[dy], wf1[6 - t0], dg1)));
                         acc_dw0[t0]     = fmaf(dvc0, g0_c0[dy], acc_dw0[t0]);
@@ -966,7 +971,7 @@ __global__ void bias_sum_bwd_stage2_kernel(
         float tot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) tot += sm[w][lane];
-        db[c] = to_f32(from_f32<T>(tot));
+        db[c] = tot;
     }
 }
 
@@ -1648,11 +1653,11 @@ struct LtBgradPlan {
     cublasLtMatmulDesc_t opDesc = nullptr;
     cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
     cublasLtMatmulAlgo_t algo;
+    size_t ws_bytes = 0;
 };
 static std::mutex g_lt_mu;
 static std::unordered_map<LtBgradKey, LtBgradPlan, LtBgradKeyHash> g_lt_plans;
-static std::unordered_map<int, void*> g_lt_ws;
-static constexpr size_t kLtWsBytes = 32 * 1024 * 1024;
+static constexpr size_t kLtWsBytes = 8 * 1024 * 1024;
 
 struct LtApi {
     decltype(&cublasLtMatmulDescCreate) desc_create = nullptr;
@@ -1740,8 +1745,9 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
     const auto out_scalar = out_fp32 ? torch::kFloat32 : dy_c.scalar_type();
 
     auto run_matmul_fb = [&]() -> std::tuple<torch::Tensor, torch::Tensor> {
-        auto dw_fb = torch::matmul(dy_c.t(), x_c);
-        if (out_fp32) dw_fb = dw_fb.to(torch::kFloat32);
+        auto dw_fb = out_fp32
+            ? torch::matmul(dy_c.to(torch::kFloat32).t(), x_c.to(torch::kFloat32))
+            : torch::matmul(dy_c.t(), x_c);
         auto db_fb = bias_sum_bwd(dy_c);
         if (!out_fp32) db_fb = db_fb.to(dy_c.scalar_type());
         return {dw_fb, db_fb};
@@ -1757,20 +1763,9 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
 
     cublasLtHandle_t handle = at::cuda::getCurrentCUDABlasLtHandle();
     auto stream = at::cuda::getCurrentCUDAStream();
-    void* ws = nullptr;
     LtBgradPlan plan;
     {
         std::lock_guard<std::mutex> lock(g_lt_mu);
-        auto wit = g_lt_ws.find(dev);
-        if (wit == g_lt_ws.end()) {
-            void* ptr = nullptr;
-            if (cudaMalloc(&ptr, kLtWsBytes) == cudaSuccess) {
-                g_lt_ws[dev] = ptr;
-                ws = ptr;
-            }
-        } else {
-            ws = wit->second;
-        }
         LtBgradKey key{dev, M, N, K, dt, out_fp32 ? 1 : 0};
         auto pit = g_lt_plans.find(key);
         if (pit == g_lt_plans.end()) {
@@ -1779,6 +1774,8 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             const bool can_time = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
                                    cap == cudaStreamCaptureStatusNone);
+            auto ws_tmp = torch::empty({static_cast<int64_t>(kLtWsBytes)}, dy_c.options().dtype(torch::kByte));
+            void* ws = ws_tmp.data_ptr();
             if (ws != nullptr) {
                 auto dw_tmp = torch::empty({N, K}, dy_c.options().dtype(out_scalar));
                 auto db_tmp = torch::empty({N}, dy_c.options().dtype(out_scalar));
@@ -1818,6 +1815,7 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                         return false;
                     }
                     cand.algo = res[0].algo;
+                    cand.ws_bytes = res[0].workspaceSize;
                     cand.mode = use_bgrad ? 0 : 1;
                     best_ms = 1e30f;
                     if (can_time) {
@@ -1847,6 +1845,7 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                                 if (ms < best_ms) {
                                     best_ms = ms;
                                     cand.algo = res[i].algo;
+                                    cand.ws_bytes = res[i].workspaceSize;
                                 }
                             }
                             if (!use_bgrad && best_ms < 1e29f) {
@@ -1922,8 +1921,16 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
         plan = pit->second;
     }
 
-    if (plan.mode == 2 || ws == nullptr) {
+    if (plan.mode == 2) {
         return run_matmul_fb();
+    }
+
+    // Stream- and CUDA-graph-safe per-call workspace backed by PyTorch's caching allocator.
+    torch::Tensor ws_buf;
+    void* ws_ptr = nullptr;
+    if (plan.ws_bytes > 0) {
+        ws_buf = torch::empty({static_cast<int64_t>(plan.ws_bytes)}, dy_c.options().dtype(torch::kByte));
+        ws_ptr = ws_buf.data_ptr();
     }
 
     auto dw = torch::empty({N, K}, dy_c.options().dtype(out_scalar));
@@ -1942,7 +1949,7 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
                 &beta,
                 dw.data_ptr(), plan.cDesc,
                 dw.data_ptr(), plan.cDesc,
-                &plan.algo, ws, kLtWsBytes, stream);
+                &plan.algo, ws_ptr, plan.ws_bytes, stream);
         }
         if (st != CUBLAS_STATUS_SUCCESS) return run_matmul_fb();
         return {dw, db};
@@ -1956,7 +1963,7 @@ std::tuple<torch::Tensor, torch::Tensor> linear_bwd_dw_db(
         &beta,
         dw.data_ptr(), plan.cDesc,
         dw.data_ptr(), plan.cDesc,
-        &plan.algo, ws, kLtWsBytes, stream);
+        &plan.algo, ws_ptr, plan.ws_bytes, stream);
     if (st != CUBLAS_STATUS_SUCCESS) return run_matmul_fb();
     auto db = bias_sum_bwd(dy_c);
     if (!out_fp32) db = db.to(dy_c.scalar_type());

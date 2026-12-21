@@ -135,9 +135,10 @@ void smooth_query_w32_fused_kernel(
         float2 const xf2 = __half22float2(h2bits(xv.z));
         float2 const xf3 = __half22float2(h2bits(xv.w));
 
+        unsigned const hw_mask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
         float sx = (xf0.x + xf0.y) + (xf1.x + xf1.y) + (xf2.x + xf2.y) + (xf3.x + xf3.y);
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) sx += __shfl_xor_sync(0xffffffffu, sx, off, 16);
+        for (int off = 8; off > 0; off >>= 1) sx += __shfl_xor_sync(hw_mask, sx, off, 16);
         float const mu = sx * (1.0f / 128.0f);
 
         float const d0 = xf0.x - mu, d1 = xf0.y - mu, d2 = xf1.x - mu, d3 = xf1.y - mu;
@@ -148,8 +149,8 @@ void smooth_query_w32_fused_kernel(
                  + fmaf(d4, w1.x, d5 * w1.y) + fmaf(d6, w1.z, d7 * w1.w);
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
-            sq += __shfl_xor_sync(0xffffffffu, sq, off, 16);
-            dw += __shfl_xor_sync(0xffffffffu, dw, off, 16);
+            sq += __shfl_xor_sync(hw_mask, sq, off, 16);
+            dw += __shfl_xor_sync(hw_mask, dw, off, 16);
         }
         float const inv_std = rsqrtf(sq * (1.0f / 128.0f) + 1e-5f);
         float const logit = fmaf(dw, inv_std, bias_eff);
@@ -288,9 +289,10 @@ void smooth_query_w32_blend_kernel(
         float2 const xf2 = __half22float2(h2bits(xv.z));
         float2 const xf3 = __half22float2(h2bits(xv.w));
 
+        unsigned const hw_mask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
         float sx = (xf0.x + xf0.y) + (xf1.x + xf1.y) + (xf2.x + xf2.y) + (xf3.x + xf3.y);
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) sx += __shfl_xor_sync(0xffffffffu, sx, off, 16);
+        for (int off = 8; off > 0; off >>= 1) sx += __shfl_xor_sync(hw_mask, sx, off, 16);
         float const mu = sx * (1.0f / 128.0f);
 
         float const d0 = xf0.x - mu, d1 = xf0.y - mu, d2 = xf1.x - mu, d3 = xf1.y - mu;
@@ -301,8 +303,8 @@ void smooth_query_w32_blend_kernel(
                  + fmaf(d4, w1.x, d5 * w1.y) + fmaf(d6, w1.z, d7 * w1.w);
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
-            sq += __shfl_xor_sync(0xffffffffu, sq, off, 16);
-            dw += __shfl_xor_sync(0xffffffffu, dw, off, 16);
+            sq += __shfl_xor_sync(hw_mask, sq, off, 16);
+            dw += __shfl_xor_sync(hw_mask, dw, off, 16);
         }
         float const inv_std = rsqrtf(sq * (1.0f / 128.0f) + 1e-5f);
         float const logit = fmaf(dw, inv_std, bias_eff);

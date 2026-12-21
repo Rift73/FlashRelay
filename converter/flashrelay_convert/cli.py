@@ -60,8 +60,10 @@ sizes (required; there is no default):
 
 check:
   After building an engine from a checkpoint, the engine is loaded in a fresh process
-  (without external plugin files), run on a seeded test image, and compared against
-  the PyTorch FP32 model on CPU. A failed check leaves the file as <name>.engine.failed.
+  (without external plugin files), run on a seeded test image (including CUDA graph
+  replay), and compared against the PyTorch FP32 model on CPU when free RAM and time
+  budget allow (otherwise a finite-output smoke test runs and is recorded in the
+  .json sidecar). A failed check leaves the file as <name>.engine.failed.
   Pass --no-verify to skip the check.
 
 examples:
@@ -215,6 +217,7 @@ def self_check(
         slow_gains_folded=slow_gains_folded,
         wn_folded=wn_folded,
         arch_version=arch_version,
+        legacy_fold_state=args.legacy_fold_state,
     )
     diff_l2 = reference.relative_l2(output, expected)
     db = reference.psnr_db(output, expected)
@@ -268,6 +271,12 @@ def build_parser() -> argparse.ArgumentParser:
         "-state-key", "--state-key", metavar="KEY",
         help="the entry of a .pth file that holds the weights",
     )
+    model.add_argument(
+        "-legacy-fold-state", "--legacy-fold-state",
+        choices=("auto", "raw", "slow_gains", "weight_norms", "fully_folded"),
+        default=None,
+        help="explicit fold state for unmarked legacy checkpoints (auto, raw, slow_gains, weight_norms, fully_folded)",
+    )
 
     other = parser.add_argument_group("output and checks")
     other.add_argument("-out", "--out", type=Path, metavar="FOLDER", help="folder to write into (default: input's folder)")
@@ -316,6 +325,8 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("--test and --no-verify apply to an engine build")
     if from_onnx and args.state_key:
         parser.error("--state-key applies only to a checkpoint input")
+    if from_onnx and args.legacy_fold_state is not None:
+        parser.error("--legacy-fold-state applies only to a checkpoint input")
 
     values = (args.min, args.opt, args.max)
     given = [option for option, value in zip(RANGE_OPTIONS, values) if value]
@@ -394,7 +405,9 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         except ValueError as error:
             parser.error(str(error))
         state, state_key_used = read_state(args.input, args.state_key)
-        scale, slow_gains_folded, wn_folded, arch_version = detect(state)
+        scale, slow_gains_folded, wn_folded, arch_version = detect(
+            state, legacy_fold_state=args.legacy_fold_state
+        )
         base_name = args.input.stem
         key_note = f", key {state_key_used!r}" if state_key_used else ""
         if slow_gains_folded and wn_folded:
@@ -405,7 +418,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             fold_note = ", weight-norms folded"
         else:
             fold_note = ""
-        legacy_note = ", legacy v1" if arch_version == 1 else (f", v{arch_version}" if arch_version == 2 else "")
+        legacy_note = ", legacy" if arch_version < 3 else ""
         print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note}{fold_note}{legacy_note})")
 
     if args.test is not None:
@@ -461,6 +474,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             slow_gains_folded=slow_gains_folded,
             wn_folded=wn_folded,
             arch_version=arch_version,
+            legacy_fold_state=args.legacy_fold_state,
         )
         if write_onnx:
             onnx_path.write_bytes(onnx_bytes)
@@ -480,9 +494,10 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         plugin_lib=args.plugin_lib,
     )
 
-    # Stage to a unique temporary file so an existing working engine is never destroyed if verification fails.
+    # Stage engine and sidecar before promoting so an existing working engine/sidecar pair is never torn.
     fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=f".{engine_stem}.", suffix=".engine.unchecked")
     staged_path = Path(tmp_name)
+    staged_sidecar_path: Path | None = None
     try:
         with open(fd, "wb") as handle:
             handle.write(engine_bytes)
@@ -506,15 +521,23 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
                     f"Engine kept for inspection as {failed_path}."
                 )
 
+        sidecar = sidecar_contents(manifest, profile, trt_version, gpu_label, check_record)
+        sidecar_text = json.dumps(sidecar, indent=2) + "\n"
+        sfd, stmp = tempfile.mkstemp(dir=out_dir, prefix=f".{engine_stem}.", suffix=".json.tmp")
+        staged_sidecar_path = Path(stmp)
+        with open(sfd, "w", encoding="utf-8") as shandle:
+            shandle.write(sidecar_text)
+
         staged_path.replace(engine_path)
+        staged_sidecar_path.replace(sidecar_path)
     except BaseException:
         if staged_path.exists():
             staged_path.unlink(missing_ok=True)
+        if staged_sidecar_path is not None and staged_sidecar_path.exists():
+            staged_sidecar_path.unlink(missing_ok=True)
         raise
 
     failed_path.unlink(missing_ok=True)
-    sidecar = sidecar_contents(manifest, profile, trt_version, gpu_label, check_record)
-    sidecar_path.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")
     print(f"Engine: {engine_path} ({len(engine_bytes) / 1e6:.2f} MB)")
     print(f"Info:   {sidecar_path}")
 

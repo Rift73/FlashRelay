@@ -99,6 +99,17 @@ def build_engine(
         raise RuntimeError(
             f"Expected 1 input and 1 output in FlashRelay ONNX, got {network.num_inputs} and {network.num_outputs}."
         )
+    out_tensor = network.get_output(0)
+    out_dims = tuple(out_tensor.shape)
+    if len(out_dims) != 4 or (out_dims[0] not in (-1, 1)) or (out_dims[1] not in (-1, 3)):
+        raise RuntimeError(f"Unexpected FlashRelay ONNX output shape: {out_dims}.")
+    if not dynamic:
+        exp_h = int(spec["height"]) * int(spec["scale"])
+        exp_w = int(spec["width"]) * int(spec["scale"])
+        if (out_dims[2] > 0 and out_dims[2] != exp_h) or (out_dims[3] > 0 and out_dims[3] != exp_w):
+            raise RuntimeError(
+                f"Parsed ONNX output size ({out_dims[3]}x{out_dims[2]}) does not match manifest ({exp_w}x{exp_h})."
+            )
 
     config = builder.create_builder_config()
     config.builder_optimization_level = OPTIMIZATION_LEVEL

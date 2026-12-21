@@ -6,7 +6,7 @@
 - **Self-contained TensorRT engine** (`--engine`): a compiled `.engine` file with FlashRelay's CUDA kernels embedded directly inside it — ready to load in any app using the same TensorRT version with **no external `.dll` or `.so` required**;
 - **Both** in a single command (the default).
 
-After every checkpoint build, the converter automatically loads the finished `.engine` in a clean process (without loading any external plugin library), runs it on a seeded test image, and verifies its output against CPU PyTorch FP32 before marking the engine ready.
+After every checkpoint build, the converter automatically loads the finished `.engine` in a clean process (without loading any external plugin library), runs it on a seeded test image (including CUDA graph replay), and verifies its output against CPU PyTorch FP32 whenever free RAM and time budget allow (falling back to a finite-output smoke test recorded in the `.json` sidecar if the CPU reference cannot fit) before marking the engine ready.
 
 ---
 
@@ -70,7 +70,8 @@ Sizes are written `WIDTHxHEIGHT` in pixels; both dimensions must be at least `32
 | `--engine` | Build only the self-contained `.engine` file (omit both flags to write both) |
 | `--size WxH` | Single fixed input size |
 | `--min`, `--opt`, `--max WxH` | Smallest, optimal, and largest input sizes for a dynamic engine |
-| `--state-key KEY` | Dictionary key inside a `.pth` file (default: `params_ema`, else `params`) |
+| `--state-key KEY` | Dictionary key inside a `.pth` file (default: auto-detects `params_ema`, `params`, `state_dict`, or `model`) |
+| `--legacy-fold-state STATE` | Explicit fold state for unmarked legacy checkpoints (`auto`, `raw`, `slow_gains`, `weight_norms`, `fully_folded`) |
 | `--out FOLDER` | Output folder (default: same folder as `<input>`) |
 | `--test IMAGE` | Upscale `IMAGE` with the new engine, save a PNG beside it, and print inference time |
 | `--no-verify` | Skip the post-build PyTorch FP32 accuracy check |
@@ -82,7 +83,7 @@ Sizes are written `WIDTHxHEIGHT` in pixels; both dimensions must be at least `32
 
 ### Output files
 
-Outputs are saved as `<model>_<size>.onnx`, `<model>_<size_or_range>_trt<version>.engine`, and `<model>_<size_or_range>_trt<version>.json`. Existing files are never overwritten unless `--overwrite` is passed. During verification, the engine is staged as `.engine.unchecked` and renamed to `.engine` only after passing (or `.engine.failed` if verification fails).
+Outputs are saved as `<model>_<size>.onnx`, `<model>_<size_or_range>_trt<version>.engine`, and `<model>_<size_or_range>_trt<version>.json`. Existing files are never overwritten unless `--overwrite` is passed. During verification, the engine is staged as `.engine.unchecked` and both the `.engine` and `.json` sidecar are promoted only after the check (numerical FP32 comparison, or finite-output smoke test when CPU budget is exceeded) succeeds (leaving `.engine.failed` on failure).
 
 ---
 
@@ -90,7 +91,7 @@ Outputs are saved as `<model>_<size>.onnx`, `<model>_<size_or_range>_trt<version
 
 Each engine writes a matching `.json` sidecar describing its exact I/O contract:
 
-- **Input:** `input_aligned_4`, FP32, NCHW, batch `1`, RGB in `[0, 1]`. For exact border parity with PyTorch, pass multiples of `4` (`>= 32`); pad unaligned images with reflect/edge padding to multiples of `4` and crop the 2× output afterward.
+- **Input:** `input_aligned_4`, FP32, NCHW, batch `1`, RGB in `[0, 1]`. Pass multiples of `4` (`>= 32`) directly; for unaligned images, pad to multiples of `4` with reflect/edge padding, crop the 2× output, and (for exact border parity with PyTorch) replace the cropped padded 2× bicubic skip with the unpadded image's 2× bicubic upscale (`flashrelay-convert --test` does this automatically). Note that images smaller than the engine's minimum `32 px` dimension require extra padding that changes residual trunk context.
 - **Output:** `output`, FP32, NCHW, RGB, `2×` input width and height. Clip to `[0, 1]` before converting to 8-bit.
 - **Zero external plugin dependencies (trusted engines):** enable embedded host code on your TensorRT runtime (`runtime.engine_host_code_allowed = True` in Python, or `IRuntime::setEngineHostCodeAllowed(true)` in C++) before calling `deserializeCudaEngine` in the matching TensorRT version. Because embedded plugins execute native code, enable this only for engines you trust.
 - **Capture CUDA graphs for peak speed:** run one uncaptured warm-up call per execution context and shape, capture one `enqueueV3` / `execute_async_v3` call into a CUDA graph, and replay that graph on every subsequent frame.

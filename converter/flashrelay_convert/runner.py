@@ -185,17 +185,37 @@ class _CudaBindingsBackend:
             y = self._pin_view(self._y_pin, out_shape).copy()
 
             mode = cudart.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal
+            capturing = False
+            graph = None
             try:
                 self._ok(cudart.cudaStreamBeginCapture(self.stream, mode))
+                capturing = True
                 launched = context.execute_async_v3(int(self.stream))
-                graph = self._ok(cudart.cudaStreamEndCapture(self.stream))
-                if launched:
-                    gexec = self._ok(cudart.cudaGraphInstantiate(graph, 0))
-                    self._graph, self._gexec, self._graph_key = graph, gexec, key
-                else:
-                    cudart.cudaGraphDestroy(graph)
             except Exception:
+                if capturing:
+                    try:
+                        _, g_err = cudart.cudaStreamEndCapture(self.stream)
+                        if g_err is not None:
+                            cudart.cudaGraphDestroy(g_err)
+                    except Exception:
+                        pass
                 self._drop_graph()
+            else:
+                try:
+                    graph = self._ok(cudart.cudaStreamEndCapture(self.stream))
+                    capturing = False
+                    if launched:
+                        gexec = self._ok(cudart.cudaGraphInstantiate(graph, 0))
+                        self._graph, self._gexec, self._graph_key = graph, gexec, key
+                        graph = None
+                except Exception:
+                    self._drop_graph()
+                finally:
+                    if graph is not None:
+                        try:
+                            cudart.cudaGraphDestroy(graph)
+                        except Exception:
+                            pass
             return y
 
         self._ok(
@@ -217,10 +237,18 @@ class _CudaBindingsBackend:
             else:
                 own_graph = True
                 mode = cudart.cudaStreamCaptureMode.cudaStreamCaptureModeThreadLocal
+                capturing = False
                 self._ok(cudart.cudaStreamBeginCapture(self.stream, mode))
-                launched = context.execute_async_v3(int(self.stream))
-                graph = self._ok(cudart.cudaStreamEndCapture(self.stream))
-                if not launched:
+                capturing = True
+                try:
+                    launched = context.execute_async_v3(int(self.stream))
+                finally:
+                    if capturing:
+                        res = cudart.cudaStreamEndCapture(self.stream)
+                        if res[0] == cudart.cudaError_t.cudaSuccess:
+                            graph = res[1]
+                        capturing = False
+                if graph is None or not launched:
                     raise RuntimeError("TensorRT failed to capture the engine in a CUDA graph.")
                 replay = self._ok(cudart.cudaGraphInstantiate(graph, 0))
             for _ in range(20):
@@ -374,6 +402,39 @@ class Session:
         return self.backend.replay_ms(self.context)
 
 
+def _bicubic_2x_nchw(x: np.ndarray) -> np.ndarray:
+    """Exact 2x separable Catmull-Rom bicubic (a=-0.75, align_corners=False) matching PyTorch FP32."""
+    xf = np.asarray(x, dtype=np.float32)
+
+    def _up_axis(arr: np.ndarray, axis: int) -> np.ndarray:
+        n = arr.shape[axis]
+        idx = np.arange(n, dtype=np.intp)
+        m2 = np.clip(idx - 2, 0, n - 1)
+        m1 = np.clip(idx - 1, 0, n - 1)
+        p1 = np.clip(idx + 1, 0, n - 1)
+        p2 = np.clip(idx + 2, 0, n - 1)
+        a_m2 = np.take(arr, m2, axis=axis)
+        a_m1 = np.take(arr, m1, axis=axis)
+        a_0 = arr
+        a_p1 = np.take(arr, p1, axis=axis)
+        a_p2 = np.take(arr, p2, axis=axis)
+        # At 2x scale, even output 2i sits at i - 0.25 (taps i-2..i+1) and odd 2i+1 sits at i + 0.25 (taps i-1..i+2).
+        even = (-9.0 * a_m2 + 67.0 * a_m1 + 225.0 * a_0 - 27.0 * a_p1) * (1.0 / 256.0)
+        odd = (-27.0 * a_m1 + 225.0 * a_0 + 67.0 * a_p1 - 9.0 * a_p2) * (1.0 / 256.0)
+        out_shape = list(arr.shape)
+        out_shape[axis] = n * 2
+        out = np.empty(out_shape, dtype=np.float32)
+        sl_e = [slice(None)] * arr.ndim
+        sl_o = [slice(None)] * arr.ndim
+        sl_e[axis] = slice(0, None, 2)
+        sl_o[axis] = slice(1, None, 2)
+        out[tuple(sl_e)] = even
+        out[tuple(sl_o)] = odd
+        return out
+
+    return _up_axis(_up_axis(xf, 3), 2)
+
+
 def test(session: Session, image_path: Path, png: Path) -> None:
     from PIL import Image
 
@@ -397,15 +458,20 @@ def test(session: Session, image_path: Path, png: Path) -> None:
         )
     height, width = size
     pad_height, pad_width = padded(size)
-    x = pixels.transpose(2, 0, 1)[None]
+    x_orig = pixels.transpose(2, 0, 1)[None].astype(np.float32, copy=False)
+    x = x_orig
     pad_h, pad_w = pad_height - height, pad_width - width
     if pad_h or pad_w:
         mode = "reflect" if (height > pad_h and width > pad_w) else "edge"
         x = np.pad(x, ((0, 0), (0, 0), (0, pad_h), (0, pad_w)), mode)
     y = session.run(np.ascontiguousarray(x))
     scale = y.shape[2] // pad_height
-    y = y[0, :, : height * scale, : width * scale]
-    out = (np.clip(y, 0, 1) * 255 + 0.5).astype(np.uint8).transpose(1, 2, 0)
+    y_crop = y[:, :, : height * scale, : width * scale]
+    if (pad_h or pad_w) and scale == 2:
+        # Native FlashRelay pads the residual trunk but computes the 2x bicubic skip on the unpadded image.
+        y_crop = y_crop - _bicubic_2x_nchw(x)[:, :, : height * scale, : width * scale] + _bicubic_2x_nchw(x_orig)
+    y_img = y_crop[0]
+    out = (np.clip(y_img, 0, 1) * 255 + 0.5).astype(np.uint8).transpose(1, 2, 0)
     Image.fromarray(out).save(png)
     print(f"Test image: {png}")
     print(
@@ -419,6 +485,8 @@ def main(mode: str, engine: str, gpu: str, verbose: str, source: str, target: st
     with Session(Path(engine), int(gpu), verbose == "1") as session:
         if mode == "check":
             x = np.ascontiguousarray(np.load(source), dtype=np.float32)
+            # First run performs uncaptured warm-up + CUDA graph capture; second run validates graph replay.
+            _ = session.run(x)
             np.save(target, session.run(x))
         else:
             test(session, Path(source), Path(target))

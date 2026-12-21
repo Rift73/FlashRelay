@@ -62,19 +62,33 @@ def reference_output(
     slow_gains_folded: bool,
     wn_folded: bool,
     arch_version: int = 1,
+    legacy_fold_state: str | None = None,
 ) -> np.ndarray:
     """Compute the PyTorch FP32 reference output for `x` on CPU."""
     import torch
 
     torch.set_num_threads(os.cpu_count() or 1)
+    state, _ = read_state(checkpoint, state_key)
+    eff_legacy_fold = legacy_fold_state
+    if (
+        (eff_legacy_fold is None or eff_legacy_fold == "auto")
+        and arch_version == 1
+        and "_flashrelay_schema" not in state
+    ):
+        eff_legacy_fold = {
+            (False, False): "raw",
+            (True, False): "slow_gains",
+            (False, True): "weight_norms",
+            (True, True): "fully_folded",
+        }[(bool(slow_gains_folded), bool(wn_folded))]
     with torch.device("cpu"):
-        model = arch.flashrelay(scale=scale, arch_version=arch_version)
+        model = arch.FlashRelay.from_state_dict(
+            state,
+            arch_version=arch_version,
+            scale=scale,
+            legacy_fold_state=eff_legacy_fold,
+        )
     model.eval().requires_grad_(False)
-    if slow_gains_folded:
-        model.fold_for_export()
-    if wn_folded:
-        model.fold_weight_norms()
-    model.load_state_dict(read_state(checkpoint, state_key)[0], strict=True)
     model.prepare_for_export()
     with torch.inference_mode():
         return model(torch.from_numpy(x)).numpy()
