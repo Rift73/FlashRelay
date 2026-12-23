@@ -39,16 +39,13 @@ int fr_trt_version() noexcept {
 // Unified TensorRT IPluginV3One creator registry for all FlashRelay pure-CUDA plugins.
 // Exports a single `getCreators` and `setLoggerFinder` symbol for both Windows (.dll) and Linux (.so).
 namespace fr_stem_pack        { nvinfer1::IPluginCreatorInterface* get_creator() noexcept; }
-namespace fr_bicubic_output   { nvinfer1::IPluginCreatorInterface* get_creator() noexcept; }
+#include <cstring>
 namespace fr_regional_atd     { nvinfer1::IPluginCreatorInterface* get_creator() noexcept; }
 namespace fr_tile_routed_attn { void collect_creators(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx) noexcept; }
-namespace fr_bifocal_attn     { void collect_creators(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx) noexcept; }
 
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_phase_crossing(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_reverse_proj(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_multitap_readout(int32_t& nb) noexcept;
-nvinfer1::IPluginCreatorInterface* const* fr_get_creators_detail_head_gate(int32_t& nb) noexcept;
-nvinfer1::IPluginCreatorInterface* const* fr_get_creators_tail_fusion(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_chart_bridge(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_norm_gemm(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_spatial_ffn(int32_t& nb) noexcept;
@@ -56,6 +53,8 @@ nvinfer1::IPluginCreatorInterface* const* fr_get_creators_fused_ffn(int32_t& nb)
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_transformer_block(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_rms_condition(int32_t& nb) noexcept;
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_smooth_query(int32_t& nb) noexcept;
+
+nvinfer1::IPluginCreatorInterface* const* fr_get_creators_contour(int32_t& nb) noexcept;
 
 namespace {
 
@@ -71,20 +70,17 @@ void append_group(nvinfer1::IPluginCreatorInterface** dst, int32_t& idx, Collect
 
 struct CreatorRegistry {
     nvinfer1::IPluginCreatorInterface* creators[64];
+    nvinfer1::IPluginCreatorInterface* allowed[16]{};
     int32_t count{0};
 
     CreatorRegistry() noexcept {
         int32_t idx = 0;
         creators[idx++] = fr_stem_pack::get_creator();
-        creators[idx++] = fr_bicubic_output::get_creator();
         creators[idx++] = fr_regional_atd::get_creator();
         fr_tile_routed_attn::collect_creators(creators, idx);
-        fr_bifocal_attn::collect_creators(creators, idx);
         append_group(creators, idx, fr_get_creators_phase_crossing);
         append_group(creators, idx, fr_get_creators_reverse_proj);
         append_group(creators, idx, fr_get_creators_multitap_readout);
-        append_group(creators, idx, fr_get_creators_detail_head_gate);
-        append_group(creators, idx, fr_get_creators_tail_fusion);
         append_group(creators, idx, fr_get_creators_chart_bridge);
         append_group(creators, idx, fr_get_creators_norm_gemm);
         append_group(creators, idx, fr_get_creators_spatial_ffn);
@@ -92,7 +88,42 @@ struct CreatorRegistry {
         append_group(creators, idx, fr_get_creators_transformer_block);
         append_group(creators, idx, fr_get_creators_rms_condition);
         append_group(creators, idx, fr_get_creators_smooth_query);
-        count = idx;
+        append_group(creators, idx, fr_get_creators_contour);
+        // Contour fixed 576x576. Do not expose generic
+        // standalone operators over kernels which now assume a packed QKV.
+        constexpr char const* names[] = {
+            "FR_TransformerBlockAdd",
+            "FR_TileRoutedBlock",
+            "FR_FusedFFNAdd",
+            "FR_PhaseCrossing",
+            "FR_RMSCondition",
+            "FR_ReverseProjAdd",
+            "FR_StemPack",
+            "FR_NormGemmPacked",
+            "FR_SpatialFFNAddPacked",
+            "FR_RegionalATD",
+            "FR_ChartBridge",
+            "FR_MultiTapReadout",
+            "FR_ContourExtend",
+            "FR_ContourWeave",
+            "FR_ContourCodes",
+            "FR_ContourOutput",
+        };
+        static_assert(sizeof(names) / sizeof(*names) == sizeof(allowed) / sizeof(*allowed));
+        int32_t kept = 0;
+        for (auto name : names) {
+            nvinfer1::IPluginCreatorV3One* match = nullptr;
+            for (int32_t j = 0; j < idx; ++j) {
+                auto* op = dynamic_cast<nvinfer1::IPluginCreatorV3One*>(creators[j]);
+                if (op && std::strcmp(name, op->getPluginName()) == 0) {
+                    if (match) return;
+                    match = op;
+                }
+            }
+            if (!match) return; // fail closed: count stays zero
+            allowed[kept++] = match;
+        }
+        count = kept;
     }
 };
 
@@ -101,7 +132,7 @@ struct CreatorRegistry {
 extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
     static CreatorRegistry const reg;
     nb = reg.count;
-    return reg.creators;
+    return reg.allowed;
 }
 
 extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}

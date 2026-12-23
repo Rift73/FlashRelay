@@ -15,48 +15,27 @@ from . import UserError, __version__
 from .checkpoint import detect, read_state
 from .engine import OUTPUT, build_engine, gpu_name, gpu_names, input_name
 from .image import read_image
-from .onnx_export import export_onnx, read_manifest
-from .sizes import (
-    ALIGNMENT,
-    RANGE_OPTIONS,
-    check_indexing,
-    check_order,
-    padded,
-    parse_size,
-    size_text,
-)
+from .onnx_export import STATIC_SIZE, export_onnx, read_manifest
+from .sizes import ALIGNMENT, parse_size, size_text
 
 CHECKPOINTS = (".safetensors", ".pth")
 FIXED_EXAMPLE = "--size 576x576"
-RANGE_EXAMPLE = "--min 256x256 --opt 576x576 --max 1280x720"
-CHOOSE = (
-    f"type --size WxH for one fixed size (e.g. {FIXED_EXAMPLE}) or --min WxH --opt WxH"
-    f" --max WxH for a size range (e.g. {RANGE_EXAMPLE})"
-)
 
 DESCRIPTION = """\
-Convert a FlashRelay image super-resolution model for NVIDIA TensorRT: into a
+Convert a FlashRelay 2x image super-resolution model for NVIDIA TensorRT: into a
 TensorRT-only ONNX file (--onnx), into a self-contained TensorRT engine with
 FlashRelay's CUDA kernels embedded (--engine), or into both (default).
 
 The ONNX holds FlashRelay's TensorRT plugin nodes: only this tool's engine build
-can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O.
+can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O and FP32
+native contour reconstruction.
 
-<input> is a checkpoint (.safetensors or .pth) or an .onnx file written by this tool;
-from an .onnx file only an engine is built."""
+<input> is a raw unfused FlashRelay checkpoint (.safetensors or .pth)
+or an .onnx file written by this tool; from an .onnx file only an engine is built."""
 
 EPILOG = f"""\
-sizes (required; there is no default):
-  Sizes are written WIDTHxHEIGHT in pixels, both multiples of {ALIGNMENT}.
-  From a checkpoint, give one of:
-    --size WxH                       one fixed input size ({FIXED_EXAMPLE})
-    --min WxH --opt WxH --max WxH    a dynamic ONNX and a range engine tuned for --opt
-                                     ({RANGE_EXAMPLE})
-  From an .onnx file:
-    a fixed ONNX carries its size (omit --size, or pass the same size)
-    a dynamic ONNX requires --min WxH --opt WxH --max WxH
-  Rules: --min <= --opt <= --max in width and height; the largest size must satisfy
-  32-bit kernel indexing (448 x (W/2) x (H/2) < 2^31).
+size:
+  Current FlashRelay TensorRT plugins specialize to fixed 576x576 input ({FIXED_EXAMPLE}).
 
 check:
   After building an engine from a checkpoint, the engine is loaded in a fresh process
@@ -69,8 +48,7 @@ check:
 examples:
   flashrelay-convert model.safetensors --size 576x576
   flashrelay-convert model.safetensors --size 576x576 --test photo.png
-  flashrelay-convert net_g_ema.pth --min 256x256 --opt 576x576 --max 1280x720
-  flashrelay-convert model_dynamic.onnx {RANGE_EXAMPLE}"""
+  flashrelay-convert model_576x576.onnx"""
 
 
 def output_name(model: str, shape: str, extension: str) -> str:
@@ -107,20 +85,15 @@ def run_child(
 
 def sidecar_contents(
     manifest: dict[str, Any],
-    profile: tuple[tuple[int, int], ...] | None,
     tensorrt_version: str,
     gpu: str,
     check: dict[str, Any] | None,
 ) -> dict[str, Any]:
     spec = manifest["specialization"]
-    if profile is None:
-        sizes: dict[str, Any] = {"size": size_text((spec["height"], spec["width"]))}
-    else:
-        sizes = {name: size_text(sz) for name, sz in zip(("min", "opt", "max"), profile)}
     return {
         "tool": f"flashrelay-convert {__version__}",
         "model": "flashrelay",
-        "arch_version": int(spec.get("arch_version", 1)),
+        "wiring": manifest.get("structure", {}).get("wiring"),
         "scale": spec["scale"],
         "plugins": "embedded (requires IRuntime::setEngineHostCodeAllowed(true) / runtime.engine_host_code_allowed = True)",
         "input": {
@@ -128,7 +101,7 @@ def sidecar_contents(
             "layout": "NCHW, batch 1, RGB",
             "type": "float32",
             "values": "0 to 1",
-            **sizes,
+            "size": size_text((spec["height"], spec["width"])),
             "size_format": "WIDTHxHEIGHT",
             "multiple_of": spec.get("alignment", ALIGNMENT),
         },
@@ -149,29 +122,22 @@ def sidecar_contents(
 def self_check(
     engine: Path,
     args: argparse.Namespace,
-    profile: tuple[tuple[int, int], ...] | None,
     scale: int,
     state_key: str | None,
-    slow_gains_folded: bool,
-    wn_folded: bool,
-    arch_version: int = 1,
 ) -> dict[str, Any]:
     import numpy as np
 
     from . import reference
 
-    wanted = args.size if profile is None else profile[1]
+    wanted = args.size
     free = reference.free_gib()
 
     def acceptable(candidate: tuple[int, int]) -> bool:
-        memory, seconds = reference.cost(scale, candidate)
-        return reference.fits(memory, free) and (
-            profile is None or seconds <= reference.RANGE_SECONDS
-        )
+        memory, _ = reference.cost(scale, candidate)
+        return reference.fits(memory, free)
 
-    smallest = wanted if profile is None else profile[0]
-    size = reference.check_size(wanted, smallest, acceptable)
-    x = reference.check_input(size or wanted)
+    size = reference.check_size(wanted, wanted, acceptable)
+    x = reference.check_input(wanted)
     with tempfile.TemporaryDirectory(prefix="flashrelay-convert-") as temporary:
         source, result = Path(temporary, "x.npy"), Path(temporary, "y.npy")
         np.save(source, x)
@@ -182,11 +148,10 @@ def self_check(
         output = np.load(result)
 
     if size is None:
-        memory, seconds = reference.cost(scale, smallest)
+        memory, _ = reference.cost(scale, wanted)
         reason = (
             f"the model on CPU would need about {memory:.1f} GiB"
-            + ("" if profile is None else f" and {seconds:.0f} s")
-            + f" at {size_text(smallest)}, and {free:.1f} GiB of memory is free"
+            f" at {size_text(wanted)}, and {free:.1f} GiB of memory is free"
         )
         if not bool(np.isfinite(output).all()):
             return {"passed": False, "compared": False, "failure": "the engine's output is not finite."}
@@ -195,50 +160,35 @@ def self_check(
         )
         return {"passed": True, "compared": False, "smoke_only": True, "reason": reason}
 
-    memory, seconds = reference.cost(scale, size)
-    if size != wanted:
-        print(
-            f"Self-check: at {size_text(size)}, the largest size up to --opt whose CPU"
-            f" reference fits in free memory ({free:.1f} GiB) and takes at most"
-            f" about {reference.RANGE_SECONDS} s"
-        )
+    memory, seconds = reference.cost(scale, wanted)
     print(
-        f"Self-check: running PyTorch FP32 reference on CPU at {size_text(size)},"
+        f"Self-check: running PyTorch FP32 reference on CPU at {size_text(wanted)},"
         f" about {memory:.1f} GiB"
         + (f" and about {seconds:.0f} s" if seconds > 20 else "")
         + " ...",
         flush=True,
     )
-    expected = reference.reference_output(
-        args.input.resolve(),
-        scale,
-        x,
-        state_key=state_key,
-        slow_gains_folded=slow_gains_folded,
-        wn_folded=wn_folded,
-        arch_version=arch_version,
-        legacy_fold_state=args.legacy_fold_state,
-    )
+    expected = reference.reference_output(args.input.resolve(), scale, x, state_key=state_key)
     diff_l2 = reference.relative_l2(output, expected)
     db = reference.psnr_db(output, expected)
-    allowed = reference.limit(size)
+    allowed = reference.limit(wanted)
     check: dict[str, Any] = {
         "passed": bool(np.isfinite(output).all()) and (diff_l2 <= allowed),
         "compared": True,
         "relative_l2": round(diff_l2, 6),
         "psnr_db": round(db, 2),
         "limit": round(allowed, 6),
-        "size": size_text(size),
+        "size": size_text(wanted),
     }
     if not check["passed"]:
         check["failure"] = (
             f"the engine differs from the PyTorch FP32 model by {diff_l2:.5f} (relative L2,"
-            f" {db:.2f} dB PSNR), above the limit {allowed:.5f} at {size_text(size)}."
+            f" {db:.2f} dB PSNR), above the limit {allowed:.5f} at {size_text(wanted)}."
         )
         return check
     print(
         f"Self-check: passed, relative L2 {diff_l2:.5f} ({db:.2f} dB PSNR vs FP32;"
-        f" limit {allowed:.5f} at {size_text(size)})"
+        f" limit {allowed:.5f} at {size_text(wanted)})"
     )
     return check
 
@@ -246,7 +196,7 @@ def self_check(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="flashrelay-convert",
-        usage="flashrelay-convert <input> (--size WxH | --min WxH --opt WxH --max WxH) [options]",
+        usage="flashrelay-convert <input> [--size 576x576] [options]",
         description=DESCRIPTION,
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -258,24 +208,16 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("-onnx", "--onnx", action="store_true", help="write the TensorRT-only ONNX")
     what.add_argument("-engine", "--engine", action="store_true", help="build the self-contained TensorRT engine")
 
-    sizes = parser.add_argument_group("size (required, see 'sizes' below)")
-    sizes.add_argument("-size", "--size", type=parse_size, metavar="WxH", help="one fixed input size")
-    for option, label in zip(RANGE_OPTIONS, ("smallest", "optimal", "largest")):
-        sizes.add_argument(
-            option[1:], option, type=parse_size, metavar="WxH",
-            help=f"the {label} size of a size range",
-        )
+    sizes = parser.add_argument_group("size")
+    sizes.add_argument(
+        "-size", "--size", type=parse_size, default=STATIC_SIZE, metavar="WxH",
+        help="fixed input size (default and required: 576x576)",
+    )
 
     model = parser.add_argument_group("model")
     model.add_argument(
         "-state-key", "--state-key", metavar="KEY",
         help="the entry of a .pth file that holds the weights",
-    )
-    model.add_argument(
-        "-legacy-fold-state", "--legacy-fold-state",
-        choices=("auto", "raw", "slow_gains", "weight_norms", "fully_folded"),
-        default=None,
-        help="explicit fold state for unmarked legacy checkpoints (auto, raw, slow_gains, weight_norms, fully_folded)",
     )
 
     other = parser.add_argument_group("output and checks")
@@ -325,22 +267,11 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("--test and --no-verify apply to an engine build")
     if from_onnx and args.state_key:
         parser.error("--state-key applies only to a checkpoint input")
-    if from_onnx and args.legacy_fold_state is not None:
-        parser.error("--legacy-fold-state applies only to a checkpoint input")
-
-    values = (args.min, args.opt, args.max)
-    given = [option for option, value in zip(RANGE_OPTIONS, values) if value]
-    if args.size and given:
-        parser.error(f"--size and {given[0]} exclude each other: {CHOOSE}")
-    if given and len(given) < len(RANGE_OPTIONS):
-        missing = " and ".join(o for o in RANGE_OPTIONS if o not in given)
-        parser.error(f"a size range needs all of --min, --opt and --max; {missing} missing (e.g. {RANGE_EXAMPLE})")
-    profile: tuple[tuple[int, int], ...] | None = values if given else None
-    if profile is not None:
-        try:
-            check_order(profile)
-        except ValueError as error:
-            parser.error(str(error))
+    if args.size != STATIC_SIZE:
+        parser.error(
+            f"FlashRelay TensorRT plugins require fixed {size_text(STATIC_SIZE)} input, "
+            f"got {size_text(args.size)}."
+        )
 
     out_dir = (args.out or args.input.parent).resolve()
     if out_dir.exists() and not out_dir.is_dir():
@@ -366,89 +297,33 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     onnx_bytes: bytes | None = None
     manifest: dict[str, Any]
     state_key_used: str | None = None
-    slow_gains_folded = False
-    wn_folded = False
-    arch_version = 1
 
     if from_onnx:
         onnx_bytes = args.input.read_bytes()
         manifest = read_manifest(onnx_bytes)
         spec = manifest["specialization"]
         scale = int(spec["scale"])
-        dynamic = bool(spec.get("dynamic", False))
-        if dynamic:
-            if args.size is not None or profile is None:
-                parser.error(f"a dynamic ONNX needs --min WxH --opt WxH --max WxH (e.g. {RANGE_EXAMPLE})")
-            try:
-                check_indexing("--max", profile[2])
-            except ValueError as error:
-                parser.error(str(error))
-        else:
-            fixed_size = (int(spec["height"]), int(spec["width"]))
-            if profile is not None:
-                parser.error(f"this ONNX is fixed to {size_text(fixed_size)}; do not pass --min/--opt/--max")
-            if args.size is not None and args.size != fixed_size:
-                parser.error(f"this ONNX is fixed to {size_text(fixed_size)}, not {size_text(args.size)}")
-            try:
-                check_indexing("--size", fixed_size)
-            except ValueError as error:
-                parser.error(str(error))
-            args.size = fixed_size
+        args.size = (int(spec["height"]), int(spec["width"]))
         base_name = model_name(args.input.stem)
     else:
-        if args.size is None and profile is None:
-            parser.error(f"a size is required: {CHOOSE}")
-        largest = args.size if args.size is not None else profile[2]
-        assert largest is not None
-        try:
-            check_indexing("--size" if args.size is not None else "--max", largest)
-        except ValueError as error:
-            parser.error(str(error))
         state, state_key_used = read_state(args.input, args.state_key)
-        scale, slow_gains_folded, wn_folded, arch_version = detect(
-            state, legacy_fold_state=args.legacy_fold_state
-        )
+        scale = detect(state)
         base_name = args.input.stem
         key_note = f", key {state_key_used!r}" if state_key_used else ""
-        if slow_gains_folded and wn_folded:
-            fold_note = ", folded"
-        elif slow_gains_folded:
-            fold_note = ", slow-gains folded"
-        elif wn_folded:
-            fold_note = ", weight-norms folded"
-        else:
-            fold_note = ""
-        legacy_note = ", legacy" if arch_version < 3 else ""
-        print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note}{fold_note}{legacy_note})")
+        print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note})")
 
     if args.test is not None:
         pixels, _ = read_image(args.test)
         img_sz = pixels.shape[:2]
-        is_fixed_profile = profile is None or profile[0] == profile[2]
-        if is_fixed_profile:
-            fixed_target = args.size if profile is None else profile[0]
-            assert fixed_target is not None
-            if img_sz != fixed_target:
-                raise UserError(
-                    f"{args.test.name} is {size_text(img_sz)}, but the fixed engine takes only"
-                    f" {size_text(fixed_target)} (resize/crop the image or build a range engine)."
-                )
-        else:
-            pad_sz = padded(img_sz)
-            if not all(a <= b <= c for a, b, c in zip(profile[0], pad_sz, profile[2], strict=True)):
-                raise UserError(
-                    f"{args.test.name} is {size_text(img_sz)} (padded to {size_text(pad_sz)}),"
-                    f" outside --min {size_text(profile[0])} to --max {size_text(profile[2])}."
-                )
+        if img_sz != args.size:
+            raise UserError(
+                f"{args.test.name} is {size_text(img_sz)}, but the fixed engine takes only"
+                f" {size_text(args.size)} (resize/crop the image to {size_text(args.size)})."
+            )
 
-    onnx_shape = "dynamic" if profile is not None else size_text(args.size)
-    engine_shape = (
-        f"{size_text(profile[0])}-{size_text(profile[1])}-{size_text(profile[2])}"
-        if profile is not None
-        else size_text(args.size)
-    )
-    onnx_path = out_dir / output_name(base_name, onnx_shape, ".onnx")
-    engine_stem = output_name(base_name, engine_shape, f"_trt{trt_version}")
+    shape_tag = size_text(args.size)
+    onnx_path = out_dir / output_name(base_name, shape_tag, ".onnx")
+    engine_stem = output_name(base_name, shape_tag, f"_trt{trt_version}")
     engine_path = out_dir / f"{engine_stem}.engine"
     failed_path = out_dir / f"{engine_stem}.engine.failed"
     sidecar_path = out_dir / f"{engine_stem}.json"
@@ -465,16 +340,12 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if not from_onnx:
-        print(f"Exporting ONNX ({onnx_shape}) ...", flush=True)
+        print(f"Exporting ONNX ({shape_tag}) ...", flush=True)
         onnx_bytes, manifest = export_onnx(
             args.input,
             scale=scale,
-            size=None if profile is not None else args.size,
+            size=args.size,
             state_key=args.state_key,
-            slow_gains_folded=slow_gains_folded,
-            wn_folded=wn_folded,
-            arch_version=arch_version,
-            legacy_fold_state=args.legacy_fold_state,
         )
         if write_onnx:
             onnx_path.write_bytes(onnx_bytes)
@@ -489,12 +360,11 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         onnx_bytes,
         manifest,
         args.gpu,
-        profile,
+        None,
         verbose=args.verbose,
         plugin_lib=args.plugin_lib,
     )
 
-    # Stage engine and sidecar before promoting so an existing working engine/sidecar pair is never torn.
     fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=f".{engine_stem}.", suffix=".engine.unchecked")
     staged_path = Path(tmp_name)
     staged_sidecar_path: Path | None = None
@@ -504,16 +374,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
         check_record: dict[str, Any] | None = None
         if not from_onnx and not args.no_verify:
-            check_record = self_check(
-                staged_path,
-                args,
-                profile,
-                scale,
-                state_key_used,
-                slow_gains_folded,
-                wn_folded,
-                arch_version=arch_version,
-            )
+            check_record = self_check(staged_path, args, scale, state_key_used)
             if not check_record["passed"]:
                 staged_path.replace(failed_path)
                 raise UserError(
@@ -521,7 +382,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
                     f"Engine kept for inspection as {failed_path}."
                 )
 
-        sidecar = sidecar_contents(manifest, profile, trt_version, gpu_label, check_record)
+        sidecar = sidecar_contents(manifest, trt_version, gpu_label, check_record)
         sidecar_text = json.dumps(sidecar, indent=2) + "\n"
         sfd, stmp = tempfile.mkstemp(dir=out_dir, prefix=f".{engine_stem}.", suffix=".json.tmp")
         staged_sidecar_path = Path(stmp)

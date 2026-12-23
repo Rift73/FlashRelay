@@ -1,13 +1,13 @@
-"""Cross-platform builder and 5-SM zero-spill auditor for the unified FlashRelay TensorRT plugin library.
+"""Cross-platform builder and multi-SM zero-spill auditor for the unified FlashRelay TensorRT plugin library.
 
 Compiles all FlashRelay pure-CUDA IPluginV3 plugins into ONE self-contained
-multi-architecture library (SM75, SM80, SM86, SM89, SM120 + PTX) with static CUDA runtime
-(`--cudart static`) and zero link-time dependency on `nvinfer` (header-only IPluginV3 ABI):
+library with static CUDA runtime (`--cudart static`) and zero link-time dependency
+on `nvinfer` (header-only IPluginV3 ABI):
   - Windows: `../bin/flashrelay_trt_plugins.dll`
   - Linux  : `../bin/libflashrelay_trt_plugins.so`
 
-Usage:
-  python build_plugins.py --trt-include /path/to/tensorrt/include [--arches 75,80,86,89,120] [--audit]
+Note: `fr_contour.cu` is intentionally compiled WITHOUT `--use_fast_math` to preserve
+exact `erff`, `tanhf`, and FP32 opponent-chroma transport precision.
 """
 
 from __future__ import annotations
@@ -20,20 +20,20 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 
 SOURCES = (
     "fr_attn_far_w32.cu",
     "fr_attn_near_w8.cu",
-    "fr_bicubic_output.cu",
+    "fr_attn_near_w8_late.cu",
     "fr_bifocal_attn.cu",
     "fr_chart_bridge.cu",
-    "fr_detail_head_gate.cu",
+    "fr_contour.cu",
     "fr_fused_ffn.cu",
     "fr_multitap_readout.cu",
     "fr_norm_gemm.cu",
+    "fr_norm_gemm_late.cu",
     "fr_phase_crossing.cu",
     "fr_plugin_registry.cu",
     "fr_regional_atd.cu",
@@ -42,10 +42,11 @@ SOURCES = (
     "fr_smooth_query.cu",
     "fr_spatial_ffn.cu",
     "fr_stem_pack.cu",
-    "fr_tail_fusion.cu",
     "fr_tile_routed_attn.cu",
     "fr_transformer_block.cu",
 )
+
+NO_FAST_MATH_SOURCES = frozenset({"fr_contour.cu"})
 
 
 def _cuda_version_key(path: Path) -> tuple[int, ...]:
@@ -176,10 +177,9 @@ def main() -> None:
         top = arches[-1]
         gencodes += ["-gencode", f"arch=compute_{top},code=compute_{top}"]
 
-    common_flags = [
+    base_flags = [
         nvcc,
         "-O3",
-        "--use_fast_math",
         "-std=c++17",
         "-DFR_UNIFIED_PLUGIN_LIB",
         "--cudart", "static",
@@ -189,9 +189,9 @@ def main() -> None:
         *gencodes,
     ]
     if is_win:
-        common_flags += ["-DNOMINMAX", "-Xcompiler", "/MD,/EHsc,/O2"]
+        base_flags += ["-DNOMINMAX", "-Xcompiler", "/MD,/EHsc,/O2"]
     else:
-        common_flags += ["-Xcompiler", "-fPIC"]
+        base_flags += ["-Xcompiler", "-fPIC"]
 
     t0 = time.time()
     print(f"[BUILD] Platform={platform.system()} | nvcc={nvcc} | SMs={','.join(arches)}{'+PTX' if not args.no_ptx else ''}", flush=True)
@@ -203,7 +203,10 @@ def main() -> None:
         def compile_one(cu_name: str) -> tuple[str, Path]:
             src = src_dir / cu_name
             obj = tmp_dir / (Path(cu_name).stem + obj_ext)
-            cmd = [*common_flags, "-c", str(src), "-o", str(obj)]
+            flags = list(base_flags)
+            if cu_name not in NO_FAST_MATH_SOURCES:
+                flags.insert(2, "--use_fast_math")
+            cmd = [*flags, "-c", str(src), "-o", str(obj)]
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0:
                 raise RuntimeError(
@@ -216,9 +219,9 @@ def main() -> None:
             for fut in as_completed(futs):
                 cu_name, obj = fut.result()
                 objs.append(obj)
-                print(f"  [OK] {cu_name:34s} -> {obj.name}", flush=True)
+                fm = "strict" if cu_name in NO_FAST_MATH_SOURCES else "fast_math"
+                print(f"  [OK] {cu_name:30s} ({fm:9s}) -> {obj.name}", flush=True)
 
-        # Deterministic link order
         obj_map = {o.stem: o for o in objs}
         ordered_objs = [obj_map[Path(cu).stem] for cu in SOURCES]
 
@@ -228,6 +231,9 @@ def main() -> None:
             link_cmd += ["-Xcompiler", "/MD"]
         else:
             link_cmd += ["-Xcompiler", "-fPIC"]
+            ver_map = src_dir / "local.map"
+            if ver_map.is_file():
+                link_cmd += [f"-Xlinker=--version-script={ver_map}"]
         link_cmd += [str(o) for o in ordered_objs] + ["-o", str(staged_out)]
         print(f"[LINK] {len(ordered_objs)} objects -> {out_path.name} ...", flush=True)
         res = subprocess.run(link_cmd, capture_output=True, text=True)

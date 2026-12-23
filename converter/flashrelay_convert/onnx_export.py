@@ -1,15 +1,18 @@
-"""Export a FlashRelay checkpoint to a TensorRT-only ONNX graph.
+"""Export a raw FlashRelay checkpoint to a TensorRT-only ONNX graph.
 
 Applies three passes automatically:
-  1. Folds SlowGain x4 and Q/K/Gate weight norms, materializes plugin buffers,
-     and traces the FlashRelay graph (fixed `--size WxH` or dynamic height/width).
-  2. Rewrites stem packing and tail bicubic output cast to fused plugin nodes.
-  3. Applies offline weight packing with shared-bias deduplication and embeds a
-     JSON manifest in `metadata_props["flashrelay.tensorrt.export"]`.
+  1. Folds SlowGain x4, bounded LayerNorms, spectral caps, and Q/K/Gate weight norms,
+     materializes plugin buffers and Contour lift/command kernels, and traces the
+     static 576x576 FlashRelay graph.
+  2. Unties constants, rewrites stem packing to 80-ch padded PU2, applies offline MMA
+     weight packing, FFN/block/RMS fusions, and late-gated 39+9 block repacking.
+  3. Verifies exact Contour wiring fingerprint and embeds a JSON manifest in
+     `metadata_props["flashrelay.tensorrt.export"]`.
 """
 
 from __future__ import annotations
 
+import collections
 from collections import Counter
 from collections.abc import Mapping
 import hashlib
@@ -22,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import onnx
+from onnx import AttributeProto, TensorProto
 from onnx import helper as oh
 from onnx import numpy_helper as nh
 import torch
@@ -38,15 +42,14 @@ from .vendor.flashrelay_arch import (
     FlashRelayGroup,
     PhaseCrossing,
     RegionalFlashATD,
-    SideTappedPhaseHead,
     _fourier_local_and_axis,
 )
 
 MANIFEST_KEY = "flashrelay.tensorrt.export"
 INPUT_NAME = f"input_aligned_{ALIGNMENT}"
 OUTPUT_NAME = "output"
-DYNAMIC_TRACE_SIZE = (256, 256)
-
+STATIC_SIZE = (576, 576)
+WIRING_PIN = "88b22ef48474bc9dee4e71d8ff8ae1e58f9c58ca2c3105fb0df18082afcf78af"
 
 def _sizes4(val: Any) -> list[int | None]:
     sz = val.type().sizes()
@@ -244,118 +247,49 @@ class _MultiTapReadoutOp(torch.autograd.Function):
         ).setType(y_state.type())
 
 
-class _DetailHeadGateOp(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, ab: Tensor, t_act: Tensor, ln_w: Tensor, ln_b: Tensor, dw_w: Tensor, dw_b: Tensor) -> Tensor:
-        return torch.empty(ab.shape[0], ab.shape[1], ab.shape[2], 80, device=ab.device, dtype=ab.dtype)
 
+class _ExtendOp(torch.autograd.Function):
     @staticmethod
-    def symbolic(g, ab, t_act, ln_w, ln_b, dw_w, dw_b):
-        sz = _sizes4(ab)
-        return g.op("FR_DetailHeadGate", ab, t_act, ln_w, ln_b, dw_w, dw_b).setType(
-            ab.type().with_sizes([sz[0], sz[1], sz[2], 80])
-        )
-
-
-class _TailPackInputsOp(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, body_up: Tensor, side_up: Tensor, full: Tensor) -> Tensor:
-        return torch.empty(2, full.shape[1], full.shape[2], 48, device=full.device, dtype=body_up.dtype)
+    def forward(ctx: Any, x: Tensor) -> Tensor:
+        return x.new_zeros((1, 290, 290, 128))
 
     @staticmethod
-    def symbolic(g, body_up, side_up, full):
-        sz = _sizes4(full)
-        return g.op("FR_TailPackInputs", body_up, side_up, full).setType(
-            body_up.type().with_sizes([2, sz[1], sz[2], 48])
-        )
+    def symbolic(g: Any, x: Any) -> Any:
+        return g.op("FR_ContourExtend", x).setType(x.type().with_sizes([1, 290, 290, 128]))
 
 
-class _TailFuseAndHaarOp(torch.autograd.Function):
+class _WeaveOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, raw_t: Tensor, full: Tensor, sp0: Tensor, sp1: Tensor, g_state: Tensor, tail_scale: float = 1.0) -> tuple[Tensor, Tensor, Tensor]:
-        return (
-            torch.empty(1, full.shape[1], full.shape[2], 32, device=full.device, dtype=full.dtype),
-            torch.empty(1, full.shape[1], full.shape[2], 16, device=full.device, dtype=full.dtype),
-            torch.empty_like(g_state),
-        )
+    def forward(ctx: Any, x: Tensor, y: Tensor, t: Tensor) -> Tensor:
+        return x.new_zeros((1, 578, 578, 64))
 
     @staticmethod
-    def symbolic(g, raw_t, full, sp0, sp1, g_state, tail_scale=1.0):
-        sz = _sizes4(full)
-        ts = float(tail_scale)
-        if ts != 1.0:
-            t, p, s = g.op("FR_TailFuseAndHaar", raw_t, full, sp0, sp1, g_state, tail_scale_f=ts, outputs=3)
-        else:
-            t, p, s = g.op("FR_TailFuseAndHaar", raw_t, full, sp0, sp1, g_state, outputs=3)
-        t.setType(full.type().with_sizes([1, sz[1], sz[2], 32]))
-        p.setType(full.type().with_sizes([1, sz[1], sz[2], 16]))
-        s.setType(g_state.type())
-        return t, p, s
+    def symbolic(g: Any, x: Any, y: Any, t: Any) -> Any:
+        return g.op("FR_ContourWeave", x, y, t).setType(x.type().with_sizes([1, 578, 578, 64]))
 
 
-class _TailFuseAndHaarV3Op(torch.autograd.Function):
+class _CodesOp(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx,
-        raw_t: Tensor,
-        full: Tensor,
-        sp0: Tensor,
-        sp1: Tensor,
-        g_state: Tensor,
-        origin_bias: Tensor,
-        tail_scale: float = 1.0,
-        tail_linear_blend: float = 0.25,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        return (
-            torch.empty(1, full.shape[1], full.shape[2], 32, device=full.device, dtype=full.dtype),
-            torch.empty(1, full.shape[1], full.shape[2], 16, device=full.device, dtype=full.dtype),
-            torch.empty_like(g_state),
-        )
+    def forward(ctx: Any, x: Tensor, y: Tensor) -> Tensor:
+        return torch.zeros_like(x)
 
     @staticmethod
-    def symbolic(g, raw_t, full, sp0, sp1, g_state, origin_bias, tail_scale=1.0, tail_linear_blend=0.25):
-        sz = _sizes4(full)
-        attrs: dict[str, Any] = {
-            "has_bias_i": 1,
-            "tail_linear_blend_f": float(tail_linear_blend),
-        }
-        ts = float(tail_scale)
-        if ts != 1.0:
-            attrs["tail_scale_f"] = ts
-        t, p, s = g.op(
-            "FR_TailFuseAndHaar", raw_t, full, sp0, sp1, g_state, origin_bias, outputs=3, **attrs
-        )
-        t.setType(full.type().with_sizes([1, sz[1], sz[2], 32]))
-        p.setType(full.type().with_sizes([1, sz[1], sz[2], 16]))
-        s.setType(g_state.type())
-        return t, p, s
+    def symbolic(g: Any, x: Any, y: Any) -> Any:
+        return g.op("FR_ContourCodes", x, y).setType(x.type())
 
 
-class _DetailHeadPackOp(torch.autograd.Function):
+class _OutputOp(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, t_act: Tensor, dv_pu: Tensor, full: Tensor, p_bar: Tensor, scale: float) -> Tensor:
-        return torch.empty(1, full.shape[1], full.shape[2], 64, device=full.device, dtype=full.dtype)
+    def forward(ctx: Any, t: Tensor, w: Tensor) -> Tensor:
+        return t.new_zeros((1, 3, 1152, 1152))
 
     @staticmethod
-    def symbolic(g, t_act, dv_pu, full, p_bar, scale):
-        sz = _sizes4(full)
-        return g.op("FR_DetailHeadPack", t_act, dv_pu, full, p_bar, scale_f=float(scale)).setType(
-            full.type().with_sizes([1, sz[1], sz[2], 64])
-        )
+    def symbolic(g: Any, t: Any, w: Any) -> Any:
+        return g.op("FR_ContourOutput", t, w).setType(t.type().with_sizes([1, 3, 1152, 1152]))
 
 
-class _BicubicAddRawOp(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x_lr: Tensor, res16_nhwc: Tensor) -> Tensor:
-        return torch.empty(x_lr.shape[0], x_lr.shape[1], x_lr.shape[2] * 2, x_lr.shape[3] * 2, device=x_lr.device, dtype=torch.float32)
-
-    @staticmethod
-    def symbolic(g, x_lr, res16_nhwc):
-        sz = _sizes4(x_lr)
-        return g.op("FR_BicubicAddRaw", x_lr, res16_nhwc).setType(
-            x_lr.type().with_sizes([sz[0], sz[1], _double_dim(sz[2]), _double_dim(sz[3])])
-        )
-
+def _nhwc_conv(block: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
+    return F.conv2d(block.permute(0, 3, 1, 2), weight, bias).permute(0, 2, 3, 1)
 
 class _TileRoutedSeedOp(torch.autograd.Function):
     @staticmethod
@@ -447,46 +381,6 @@ class _RegionalATDOp(torch.autograd.Function):
 # Graph binding & precomputed buffer installation
 # ---------------------------------------------------------------------------
 
-def _qk_half_fits(
-    w_q: Tensor, b_q: Tensor, g_q: Tensor, off_q: Tensor,
-    w_k: Tensor, b_k: Tensor, g_k: Tensor, off_k: Tensor,
-    pq: Tensor, pk: Tensor, n_heads: int, limit: float = 16000.0,
-) -> int:
-    """Rigorous spectral worst-case upper bound on scaled FP16 Q@K^T logits (incl. both k=16 MMA halves)."""
-    c_in = float(w_q.shape[1])
-    sqrt_c = math.sqrt(c_in)
-    log2e_inv_sqrt24 = 1.4426950408889634 / math.sqrt(24.0)
-
-    def _prep(w: Tensor, b: Tensor, g: Tensor, off: Tensor) -> tuple[Tensor, Tensor]:
-        wd, bd, gd, od = w.double(), b.double(), g.double(), off.double()
-        m = wd * gd
-        m = m - m.mean(dim=1, keepdim=True)
-        ctr = wd @ od + bd
-        return m.view(n_heads, 24, -1), ctr.view(n_heads, 24)
-
-    mq, cq = _prep(w_q, b_q, g_q, off_q)
-    mk, ck = _prep(w_k, b_k, g_k, off_k)
-    pqd, pkd = pq.double(), pk.double()
-
-    worst = 0.0
-    for h in range(n_heads):
-        pos_b = float((pqd[h].abs().max(dim=0).values * pkd[h].abs().max(dim=0).values).sum().item())
-        for sl in (slice(0, 24), slice(0, 16), slice(16, 24)):
-            mqs, mks = mq[h, sl], mk[h, sl]
-            cqs, cks = cq[h, sl], ck[h, sl]
-            smax = float(torch.linalg.svdvals(mqs.t() @ mks)[0].item())
-            val = (
-                c_in * smax
-                + sqrt_c * float((mqs.t() @ cks).norm().item())
-                + sqrt_c * float((mks.t() @ cqs).norm().item())
-                + float((cqs @ cks).abs().item())
-            )
-            if sl.stop == 24:
-                val += pos_b
-            worst = max(worst, val * log2e_inv_sqrt24)
-    return 1 if worst < limit else 0
-
-
 def _run_phase_crossing(cr: PhaseCrossing, s: Tensor, x_primary: Tensor) -> Tensor:
     v2_rms = 1 if getattr(cr, "rms_cond", False) else 0
     b_s, gelu_b = _PhaseCrossingOp.apply(x_primary, cr.norm_x.weight, cr.norm_x.bias, cr.exp_w_ph, cr.exp_b_ph, s, v2_rms)
@@ -541,15 +435,6 @@ def _group_fwd_dense(group: FlashRelayGroup, x: Tensor) -> Tensor:
     hn = h.permute(0, 3, 1, 2)
     hc = _RMSConditionOp.apply(h).permute(0, 3, 1, 2) if rms_cond else hn
     return (hn + group.conv(hc)).permute(0, 2, 3, 1)
-
-
-def _run_feedback_pair(blk1: BifocalBlock, blk2: BifocalBlock, src: Tensor) -> Tensor:
-    x1, _ = _run_dense_blocks([blk1], src)
-    qn2 = 1 if getattr(blk2, "qk_norm", False) else 0
-    qkvg2 = _NormGemmOp.apply(x1, blk2.norm1.weight, blk2.norm1.bias, blk2.qkvg.weight, blk2.qkvg.bias, 448, 0, qn2)
-    a2 = _run_bifocal_attn(blk2, qkvg2)
-    h2, z2 = _ProjFuseOp.apply(a2, blk2.proj.weight, blk2.proj.bias, x1, blk2.norm2.weight, blk2.norm2.bias, blk2.ffn.fc1.weight, blk2.ffn.fc1.bias, 256, 1)
-    return _SpatialFFNSubOp.apply(h2, blk2.ffn.exp_ln_w, blk2.ffn.exp_ln_b, blk2.ffn.exp_dw_w, blk2.ffn.exp_dw_b, blk2.ffn.exp_fc2_wt, blk2.ffn.fc2.bias, z2, src)
 
 
 def _explore_needs_emit(roles: Mapping[int, str], exp_idx: int, n_blks: int) -> bool:
@@ -653,102 +538,6 @@ def _run_regional_atd(mod: RegionalFlashATD, x: Tensor) -> Tensor:
     return _RegionalATDOp.apply(x, mod.exp_dk_hat, mod.exp_dv, mod.exp_gate, mod.exp_s_pool, mod.exp_s_read)
 
 
-def _flashrelay_trt_fwd(self: FlashRelay, x: Tensor) -> Tensor:
-    feat = x - self.mean.to(x.dtype)
-
-    raw_full_nhwc = self.stem_full(feat).permute(0, 2, 3, 1)
-    full_nhwc, pack0_nhwc, pack1_nhwc = _StemPackRawOp.apply(feat, raw_full_nhwc)
-    first = self.stem_pack(pack0_nhwc.permute(0, 3, 1, 2))
-    state = first.permute(0, 2, 3, 1)
-    s_state = self.stem_pack(pack1_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-
-    x_g2: Tensor | None = None
-    s_g2: Tensor | None = None
-    for g_idx, group in enumerate(self.groups):
-        assert isinstance(group, FlashRelayGroup)
-        if group.iet_roles:
-            state = _group_fwd_routed(group, state)
-        else:
-            state = _group_fwd_dense(group, state)
-        if g_idx == 0:
-            s_state = _run_phase_crossing(self.cross_g0, s_state, state)
-        elif g_idx == 2:
-            s_state = _run_phase_crossing(self.cross_g2, s_state, state)
-            s_g2 = s_state
-            state = _ReverseProjAddOp.apply(s_state, self.rev_proj_g2.weight, self.rev_proj_g2.bias, state, 1)
-            x_g2 = state
-        elif g_idx == 4:
-            h_s = _NormGemmOp.apply(
-                s_state, self.side_norm_g4.weight, self.side_norm_g4.bias,
-                self.side_ffn_g4.fc1.weight, self.side_ffn_g4.fc1.bias, 256, 1,
-            )
-            s_state = _SpatialFFNAddOp.apply(
-                h_s, self.side_ffn_g4.exp_ln_w, self.side_ffn_g4.exp_ln_b,
-                self.side_ffn_g4.exp_dw_w, self.side_ffn_g4.exp_dw_b,
-                self.side_ffn_g4.exp_fc2_wt, self.side_ffn_g4.fc2.bias, s_state,
-            )
-            s_state = _run_phase_crossing(self.cross_g4, s_state, state)
-            state = _ReverseProjAddOp.apply(s_state, self.rev_proj_g4.weight, self.rev_proj_g4.bias, state, 1)
-            state = _run_regional_atd(self.atd_g4, state)
-
-    is_v2 = int(getattr(self, "arch_version", 1)) >= 2
-    sn = state.permute(0, 3, 1, 2)
-    sc = _RMSConditionOp.apply(state).permute(0, 3, 1, 2) if is_v2 else sn
-    y_state = (sn + self.mid_conv_g5(sc)).permute(0, 2, 3, 1)
-    dy = self.chart_d(y_state)
-    z0 = _ChartBridgeOp.apply(dy, full_nhwc, self.chart_e.weight)
-
-    base_g5 = [blk for blk in self.g5_blocks if isinstance(blk, BifocalBlock)]
-    alpha_u = float(self.exp_alpha_u)
-    h13, cap = _run_g5_blocks(base_g5, z0, {3, 7, 11}, self.g5_roles)
-    x5_prime = _MultiTapReadoutOp.apply(
-        y_state, z0, cap[3], cap[7], cap[11], self.exp_multitap_w, h13, alpha_u,
-    )
-
-    xn5 = x5_prime.permute(0, 3, 1, 2)
-    xc5 = _RMSConditionOp.apply(x5_prime).permute(0, 3, 1, 2) if is_v2 else xn5
-    g_state = (xn5 + self.conv_g5(xc5)).permute(0, 2, 3, 1)
-    s_state = _run_phase_crossing(self.cross_g5, s_state, g_state)
-
-    assert x_g2 is not None and s_g2 is not None
-    fp32_tail = bool(getattr(self, "exp_fp32_tail", False))
-    tail_scale = float(getattr(self, "exp_tail_scale", 1.0))
-    g_in = _RMSConditionOp.apply(g_state) if is_v2 else g_state
-    s_in = _RMSConditionOp.apply(s_state) if is_v2 else s_state
-    if fp32_tail:
-        body = self.conv_after(g_in.float().permute(0, 3, 1, 2)) + first.float()
-        side_up_nhwc = self.side_unpack(s_in.float())
-    else:
-        body = self.conv_after(g_in.permute(0, 3, 1, 2)) + first
-        side_up_nhwc = self.side_unpack(s_in)
-    body_in = _RMSConditionOp.apply(body.permute(0, 2, 3, 1)).permute(0, 3, 1, 2) if is_v2 else body
-    body_up_nhwc = self.tail_unpack(body_in).permute(0, 2, 3, 1)
-    ph = self.phase_head
-    sp0_nhwc = ph.side_tap(x_g2.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-
-    cat01_nhwc = _TailPackInputsOp.apply(body_up_nhwc, side_up_nhwc, full_nhwc)
-    raw_t01_nhwc = self.tail_mix(cat01_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-    sp1_nhwc = ph.side_tap(s_g2.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-
-    if getattr(self, "tail_origin_bias", None) is not None:
-        t_act_nhwc, p_bar_nhwc, src_b = _TailFuseAndHaarV3Op.apply(
-            raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state,
-            self.exp_tail_origin_bias, tail_scale, float(getattr(self, "tail_linear_blend", 0.25)),
-        )
-    else:
-        t_act_nhwc, p_bar_nhwc, src_b = _TailFuseAndHaarOp.apply(
-            raw_t01_nhwc, full_nhwc, sp0_nhwc, sp1_nhwc, g_state, tail_scale,
-        )
-    ds = _run_feedback_pair(self.priv_block, self.priv_block_2, src_b)
-    dv_pu = F.linear(ds, self.exp_v_perm)
-    in_conv_nhwc = _DetailHeadPackOp.apply(t_act_nhwc, dv_pu, full_nhwc, p_bar_nhwc, 0.125)
-
-    ab_nhwc = ph.in_conv(in_conv_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-    cat80_nhwc = _DetailHeadGateOp.apply(ab_nhwc, t_act_nhwc, ph.exp_ln_w, ph.exp_ln_b, ph.exp_dw_w, ph.exp_dw_b)
-    res16_nhwc = F.conv2d(cat80_nhwc.permute(0, 3, 1, 2), self.exp_merged16_w, self.exp_merged16_b, padding=1).permute(0, 2, 3, 1)
-    return _BicubicAddRawOp.apply(x.float(), res16_nhwc.half()).to(x.dtype)
-
-
 def _attach_iet_tables(blk: BifocalBlock) -> None:
     """Attach resolution-independent intra-tile Fourier tables and 2D frequencies [2, 4, 2]."""
     assert isinstance(blk, BifocalBlock) and blk.far_pos is not None
@@ -759,128 +548,94 @@ def _attach_iet_tables(blk: BifocalBlock) -> None:
     blk.register_buffer("exp_iet_freq", freq, persistent=False)
 
 
-def _condition_tail_range(model: FlashRelay) -> dict[str, Any]:
-    """Calibrate the folded FP32 tail bridge and apply exact (A=1, U=T) FP16 prescaling or FP32 fallback."""
-    peaks = {"body": 0.0, "up": 0.0, "tm": 0.0, "tact": 0.0}
-    first_ref: list[Tensor | None] = [None]
-    tm_call = [0]
-    handles = []
 
-    def _rec_stem_pack(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
-        if first_ref[0] is None:
-            first_ref[0] = out.detach().float()
+def _contour_trt_fwd(self: FlashRelay, rgb: Tensor) -> Tensor:
+    feat = (rgb - self.mean).half()
 
-    def _rec_body(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
-        out_f = out.detach().float()
-        peaks["body"] = max(peaks["body"], float(out_f.abs().max().item()))
-        if first_ref[0] is not None and first_ref[0].shape == out_f.shape:
-            body_f = out_f + first_ref[0]
-            peaks["body"] = max(peaks["body"], float(body_f.abs().max().item()))
+    raw_full_nhwc = self.stem_full(feat).permute(0, 2, 3, 1)
+    full_nhwc, pack0_nhwc, pack1_nhwc = _StemPackRawOp.apply(feat, raw_full_nhwc)
+    first = self.stem_pack(pack0_nhwc.permute(0, 3, 1, 2))
+    state = first.permute(0, 2, 3, 1)
+    s_state = self.stem_pack(pack1_nhwc.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
 
-    def _rec_up(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
-        peaks["up"] = max(peaks["up"], float(out.detach().float().abs().max().item()))
-
-    def _rec_tm(_mod: nn.Module, _inp: tuple[Tensor, ...], out: Tensor) -> None:
-        t = out.detach().float()
-        peaks["tm"] = max(peaks["tm"], float(t.abs().max().item()))
-        idx = tm_call[0]
-        tm_call[0] = idx + 1
-        tob = getattr(model, "tail_origin_bias", None)
-        if tob is not None and idx < int(tob.shape[0]):
-            t_post = t + tob[idx].detach().float().view(1, 32, 1, 1)
+    for g_idx, group in enumerate(self.groups):
+        assert isinstance(group, FlashRelayGroup)
+        if group.iet_roles:
+            state = _group_fwd_routed(group, state)
         else:
-            t_post = t
-        tlb = float(getattr(model, "tail_linear_blend", 0.0))
-        act = (1.0 - tlb) * F.gelu(t_post) + tlb * t_post if tlb != 0.0 else F.gelu(t_post)
-        peaks["tact"] = max(peaks["tact"], float(act.abs().max().item()))
+            state = _group_fwd_dense(group, state)
+        if g_idx == 0:
+            s_state = _run_phase_crossing(self.cross_g0, s_state, state)
+        elif g_idx == 2:
+            s_state = _run_phase_crossing(self.cross_g2, s_state, state)
+            state = _ReverseProjAddOp.apply(
+                s_state, self.rev_proj_g2.weight, self.rev_proj_g2.bias, state, 1
+            )
+        elif g_idx == 4:
+            h_s = _NormGemmOp.apply(
+                s_state,
+                self.side_norm_g4.weight,
+                self.side_norm_g4.bias,
+                self.side_ffn_g4.fc1.weight,
+                self.side_ffn_g4.fc1.bias,
+                256,
+                1,
+            )
+            s_state = _SpatialFFNAddOp.apply(
+                h_s,
+                self.side_ffn_g4.exp_ln_w,
+                self.side_ffn_g4.exp_ln_b,
+                self.side_ffn_g4.exp_dw_w,
+                self.side_ffn_g4.exp_dw_b,
+                self.side_ffn_g4.exp_fc2_wt,
+                self.side_ffn_g4.fc2.bias,
+                s_state,
+            )
+            s_state = _run_phase_crossing(self.cross_g4, s_state, state)
+            state = _ReverseProjAddOp.apply(
+                s_state, self.rev_proj_g4.weight, self.rev_proj_g4.bias, state, 1
+            )
+            state = _run_regional_atd(self.atd_g4, state)
 
-    def _rec_tact(_mod: nn.Module, inp: tuple[Tensor, ...], _out: Tensor) -> None:
-        if inp and torch.is_tensor(inp[0]):
-            peaks["tact"] = max(peaks["tact"], float(inp[0].detach().float().abs().max().item()))
+    sn = state.permute(0, 3, 1, 2)
+    sc = _RMSConditionOp.apply(state).permute(0, 3, 1, 2)
+    y_state = (sn + self.mid_conv_g5(sc)).permute(0, 2, 3, 1)
+    dy = self.chart_d(y_state)
+    z0 = _ChartBridgeOp.apply(dy, full_nhwc, self.chart_e.weight)
 
-    handles.append(model.stem_pack.register_forward_hook(_rec_stem_pack))
-    handles.append(model.conv_after.register_forward_hook(_rec_body))
-    handles.append(model.tail_unpack.register_forward_hook(_rec_up))
-    handles.append(model.side_unpack.register_forward_hook(_rec_up))
-    handles.append(model.tail_mix.register_forward_hook(_rec_tm))
-    handles.append(model.tail_last.register_forward_hook(_rec_tact))
+    base_g5 = [blk for blk in self.g5_blocks if isinstance(blk, BifocalBlock)]
+    alpha_u = float(self.exp_alpha_u)
+    h13, cap = _run_g5_blocks(base_g5, z0, {3, 7, 11}, self.g5_roles)
+    x5_prime = _MultiTapReadoutOp.apply(
+        y_state,
+        z0,
+        cap[3],
+        cap[7],
+        cap[11],
+        self.exp_multitap_w,
+        h13,
+        alpha_u,
+    )
 
-    try:
-        # Three small 64x64 calibration patches covering smooth gradients, flat 0/1 DC, and sharp 4px stripes.
-        yy, xx = torch.meshgrid(
-            torch.linspace(0.0, 1.0, 64, dtype=torch.float32),
-            torch.linspace(0.0, 1.0, 64, dtype=torch.float32),
-            indexing="ij",
-        )
-        p0 = torch.stack(
-            (
-                0.5 + 0.35 * torch.sin(6.0 * yy) * torch.cos(5.0 * xx),
-                0.45 + 0.35 * torch.cos(8.0 * xx + 3.0 * yy),
-                0.5 + 0.30 * (xx - yy),
-            ),
-            dim=0,
-        ).clamp(0.0, 1.0)
-        p1 = torch.where(xx < 0.5, torch.zeros_like(xx), torch.ones_like(xx)).unsqueeze(0).repeat(3, 1, 1)
-        iy = torch.arange(64).view(64, 1)
-        ix = torch.arange(64).view(1, 64)
-        p2 = (((ix // 4 + iy // 4) & 1).float()).unsqueeze(0).repeat(3, 1, 1)
-        probe = torch.stack((p0, p1, p2), dim=0)
-        with torch.inference_mode():
-            model.eval()
-            model(probe)
-    finally:
-        for h in handles:
-            h.remove()
+    xn5 = x5_prime.permute(0, 3, 1, 2)
+    xc5 = _RMSConditionOp.apply(x5_prime).permute(0, 3, 1, 2)
+    g_state = (xn5 + self.conv_g5(xc5)).permute(0, 2, 3, 1)
 
-    if not all(math.isfinite(v) for v in peaks.values()):
-        raise UserError(f"Non-finite tail activations detected during export calibration: {peaks}.")
-    # FR_TailFuseAndHaar writes t_act as kHALF even when upstream tail convs use FP32.
-    if peaks["tact"] > 60000.0:
-        raise UserError(
-            f"Checkpoint tail activation peak ({peaks['tact']:.1f}) exceeds the safe FP16 output boundary "
-            "(60000) of FR_TailFuseAndHaar and would overflow in TensorRT."
-        )
-
-    # Keep >= 4x headroom under FP16 max (65504) for both unpack and pre-GELU tail_mix activations.
-    safe_lim = 12000.0
-    if peaks["body"] <= 16000.0 and peaks["up"] <= 16000.0 and peaks["tm"] <= 16000.0:
-        model.exp_fp32_tail = False
-        model.exp_tail_scale = 1.0
-        return {"fp32_tail": False, "tail_precision": "fp16", "tail_scale": 1.0, "peaks": peaks}
-
-    if peaks["body"] <= 32000.0 and peaks["tact"] <= 32000.0:
-        peak_ut = max(peaks["up"], peaks["tm"])
-        scale_ut: float | None = None
-        for cand in (2.0, 4.0, 8.0, 16.0, 32.0, 64.0):
-            if peak_ut / cand <= safe_lim:
-                scale_ut = cand
-                break
-        if scale_ut is not None:
-            with torch.no_grad():
-                inv_s = 1.0 / scale_ut
-                # Exact algebraic prescale with A=1, U=T=scale_ut:
-                # tail_unpack & side_unpack /= U; tail_mix[:, :32] *= (U/T)=1 (unchanged!);
-                # tail_mix[:, 32:] /= T; tail_mix.bias /= T; TailOutSource restores * T before exact_gelu.
-                model.tail_unpack.weight.data.mul_(inv_s)
-                if model.tail_unpack.bias is not None:
-                    model.tail_unpack.bias.data.mul_(inv_s)
-                model.side_unpack.weight.data.mul_(inv_s)
-                if model.side_unpack.bias is not None:
-                    model.side_unpack.bias.data.mul_(inv_s)
-                model.tail_mix.weight.data[:, 32:].mul_(inv_s)
-                if model.tail_mix.bias is not None:
-                    model.tail_mix.bias.data.mul_(inv_s)
-            model.exp_fp32_tail = False
-            model.exp_tail_scale = scale_ut
-            return {"fp32_tail": False, "tail_precision": "fp16_prescaled", "tail_scale": scale_ut, "peaks": peaks}
-
-    model.exp_fp32_tail = True
-    model.exp_tail_scale = 1.0
-    return {"fp32_tail": True, "tail_precision": "fp32", "tail_scale": 1.0, "peaks": peaks}
+    body = self.conv_after(_RMSConditionOp.apply(g_state).permute(0, 3, 1, 2)) + first
+    body, _ = _run_g5_blocks(list(self.refine), body.permute(0, 2, 3, 1), set(), {})
+    source = _ExtendOp.apply(_RMSConditionOp.apply(body))
+    lift = _nhwc_conv(source, self.lift_w, self.lift_b)
+    lanes = _WeaveOp.apply(lift, full_nhwc, rgb)
+    mix = self.finish.mix(lanes.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+    read = _CodesOp.apply(lanes, mix)
+    controls = _nhwc_conv(read, self.read_w, self.read_b)
+    return _OutputOp.apply(rgb, controls)
 
 
-def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[str, int]:
-    """Fold gains and weight norms, materialize plugin buffers, and bind the TRT graph."""
+@torch.no_grad()
+def install_trt_export(model: FlashRelay) -> dict[str, int]:
+    """Fold training wrappers, materialize FP16 TRT buffers, and attach the Contour TRT forward."""
+    model.eval().requires_grad_(False)
     model.prepare_for_export()
     total_blks = hq_cnt = w8_cnt = w32_cnt = 0
     for m in model.modules():
@@ -897,35 +652,21 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
                 pqf, pkf = m.far_pos.factors_rect(32, 32)
                 m.register_buffer("exp_pqf", pqf.half().contiguous().detach(), persistent=False)
                 m.register_buffer("exp_pkf", pkf.half().contiguous().detach(), persistent=False)
-                if getattr(m, "qk_norm", False):
-                    hq = 1 if allow_half_qk else 0
-                else:
-                    hq = int(bool(
-                        _qk_half_fits(
-                            m.qkvg.weight[: 24 * m.n_near], m.qkvg.bias[: 24 * m.n_near], m.norm1.weight, m.norm1.bias,
-                            m.qkvg.weight[96 : 96 + 24 * m.n_near], m.qkvg.bias[96 : 96 + 24 * m.n_near], m.norm1.weight, m.norm1.bias,
-                            pqn, pkn, n_heads=m.n_near,
-                        )
-                        and _qk_half_fits(
-                            m.qkvg.weight[24 * m.n_near : 96], m.qkvg.bias[24 * m.n_near : 96], m.norm1.weight, m.norm1.bias,
-                            m.qkvg.weight[96 + 24 * m.n_near : 192], m.qkvg.bias[96 + 24 * m.n_near : 192], m.norm1.weight, m.norm1.bias,
-                            pqf, pkf, n_heads=m.n_far,
-                        )
-                    )) if allow_half_qk else 0
             else:
-                m.register_buffer("exp_pqf", torch.zeros((1, 1, 8), dtype=torch.float16, device=pqn.device), persistent=False)
-                m.register_buffer("exp_pkf", torch.zeros((1, 1, 8), dtype=torch.float16, device=pqn.device), persistent=False)
-                if getattr(m, "qk_norm", False):
-                    hq = 1 if allow_half_qk else 0
-                else:
-                    hq = int(bool(
-                        _qk_half_fits(
-                            m.qkvg.weight[:96], m.qkvg.bias[:96], m.norm1.weight, m.norm1.bias,
-                            m.qkvg.weight[96:192], m.qkvg.bias[96:192], m.norm1.weight, m.norm1.bias, pqn, pkn, n_heads=4,
-                        )
-                    )) if allow_half_qk else 0
-            m.exp_half_qk = hq
-            hq_cnt += hq
+                m.register_buffer(
+                    "exp_pqf",
+                    torch.zeros((1, 1, 8), dtype=torch.float16, device=pqn.device),
+                    persistent=False,
+                )
+                m.register_buffer(
+                    "exp_pkf",
+                    torch.zeros((1, 1, 8), dtype=torch.float16, device=pqn.device),
+                    persistent=False,
+                )
+            if not getattr(m, "qk_norm", False):
+                raise ValueError("Packed kernels require QK normalization throughout")
+            m.exp_half_qk = 1
+            hq_cnt += 1
             m.register_buffer("exp_proj_wt", m.proj.weight.t().half().contiguous().detach(), persistent=False)
             if m.smooth_q_gate is not None:
                 m.register_buffer(
@@ -935,7 +676,9 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
                 m.register_buffer("exp_sq_b", m.smooth_q_gate.bias.detach().half().contiguous(), persistent=False)
             m.ffn.register_buffer("exp_ln_w", m.ffn.norm_g.weight.float().contiguous().detach(), persistent=False)
             m.ffn.register_buffer("exp_ln_b", m.ffn.norm_g.bias.float().contiguous().detach(), persistent=False)
-            m.ffn.register_buffer("exp_dw_w", m.ffn.dw.weight.squeeze(1).permute(1, 2, 0).float().contiguous().detach(), persistent=False)
+            m.ffn.register_buffer(
+                "exp_dw_w", m.ffn.dw.weight.squeeze(1).permute(1, 2, 0).float().contiguous().detach(), persistent=False
+            )
             m.ffn.register_buffer("exp_dw_b", m.ffn.dw.bias.float().contiguous().detach(), persistent=False)
             m.ffn.register_buffer("exp_fc2_wt", m.ffn.fc2.weight.t().half().contiguous().detach(), persistent=False)
         elif isinstance(m, PhaseCrossing):
@@ -943,15 +686,6 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
             b_ = m.proj_x.bias.detach().half()
             m.register_buffer("exp_w_ph", torch.stack([w[ph::4] for ph in range(4)], dim=0).contiguous(), persistent=False)
             m.register_buffer("exp_b_ph", torch.stack([b_[ph::4] for ph in range(4)], dim=0).contiguous(), persistent=False)
-        elif isinstance(m, SideTappedPhaseHead):
-            w_dw, b_dw = m.effective_gate_dw()
-            w12, b12 = m.effective_haar_out()
-            m.register_buffer("exp_ln_w", m.gate_norm.weight.float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_ln_b", m.gate_norm.bias.float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_dw_w", w_dw.squeeze(1).permute(1, 2, 0).float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_dw_b", b_dw.float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_haar_w", w12.float().contiguous().detach(), persistent=False)
-            m.register_buffer("exp_haar_b", b12.float().contiguous().detach(), persistent=False)
 
     sf = model.side_ffn_g4
     sf.register_buffer("exp_ln_w", sf.norm_g.weight.float().contiguous().detach(), persistent=False)
@@ -960,25 +694,10 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
     sf.register_buffer("exp_dw_b", sf.dw.bias.float().contiguous().detach(), persistent=False)
     sf.register_buffer("exp_fc2_wt", sf.fc2.weight.t().half().contiguous().detach(), persistent=False)
 
-    w12 = torch.cat((model.tail_last.weight.detach().float(), model.phase_head.exp_haar_w.detach().float()), dim=1).half().contiguous()
-    b12 = (model.tail_last.bias.detach().float() + model.phase_head.exp_haar_b.detach().float()).half().contiguous()
-    w16 = torch.zeros((16, w12.shape[1], 3, 3), dtype=w12.dtype, device=w12.device)
-    b16 = torch.zeros((16,), dtype=b12.dtype, device=b12.device)
-    w16[:12] = w12
-    b16[:12] = b12
-    model.register_buffer("exp_merged16_w", w16, persistent=False)
-    model.register_buffer("exp_merged16_b", b16, persistent=False)
-    if model.tail_origin_bias is not None:
-        model.register_buffer(
-            "exp_tail_origin_bias", model.tail_origin_bias.detach().float().contiguous(), persistent=False
-        )
-
     w0 = (0.5 * model.synth_0.weight.detach()).half().contiguous()
     w1 = (0.5 * model.synth_1.weight.detach()).half().contiguous()
     w13 = (0.25 * model.g5_proj13.weight.detach()).half().contiguous()
     model.register_buffer("exp_multitap_w", torch.stack([w0, w1, w13], dim=0).contiguous(), persistent=False)
-    perm_v = torch.tensor([ch * 4 + uv for uv in range(4) for ch in range(32)], dtype=torch.long, device=w0.device)
-    model.register_buffer("exp_v_perm", model.priv_proj.weight.detach().half()[perm_v].contiguous(), persistent=False)
     model.exp_alpha_u = float(1.0 + 0.5 * torch.tanh(model.cell2_theta.detach().float()).item())
 
     iet_cnt = 0
@@ -1003,7 +722,26 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
     atd.register_buffer("exp_s_pool", s_pool.float().contiguous().detach(), persistent=False)
     atd.register_buffer("exp_s_read", s_read.float().contiguous().detach(), persistent=False)
 
-    model.forward = MethodType(_flashrelay_trt_fwd, model)
+    for name, (w, b) in (
+        ("lift", model.finish.context.kernel()),
+        ("read", model.finish.kernels()),
+    ):
+        if name == "lift":
+            # PyTorch pixel_shuffle reads 4*c+p; CUDA reads contiguous phase 32*p+c.
+            order = torch.arange(128, device=w.device).view(32, 4).T.reshape(-1)
+            w, b = w[order], b[order]
+        model.register_buffer(name + "_w", w.half().contiguous(), persistent=False)
+        model.register_buffer(name + "_b", b.half().contiguous(), persistent=False)
+
+    model.forward = MethodType(_contour_trt_fwd, model)
+    for name, p in model.named_parameters():
+        if p.is_floating_point():
+            p.data = p.data.half()
+    for name, p in [*model.named_parameters(), *model.named_buffers()]:
+        if p.is_floating_point() and not torch.isfinite(p).all().item():
+            raise UserError(f"Model parameter or buffer {name!r} overflowed to non-finite values in FP16.")
+    if (total_blks, hq_cnt, iet_cnt) != (48, 48, 9):
+        raise ValueError(f"Expected 48 normalized blocks and 9 routed blocks, got {(total_blks, hq_cnt, iet_cnt)}")
     return {
         "blocks": total_blks,
         "w8": w8_cnt,
@@ -1014,20 +752,30 @@ def install_trt_export(model: FlashRelay, allow_half_qk: bool = True) -> dict[st
     }
 
 
-class _MixedIO(nn.Module):
-    def __init__(self, inner: nn.Module) -> None:
-        super().__init__()
-        self.inner = inner
+def _untie_constants(g: onnx.GraphProto) -> None:
+    """Undo ONNX constant deduplication before mutating packed weights."""
+    values = {p.name: p for p in g.initializer}
+    killed: set[str] = set()
+    keep = []
+    for n in g.node:
+        if n.op_type == "Identity" and n.input[0] in values:
+            name = n.output[0]
+            buf = g.initializer.add()
+            buf.CopyFrom(values[n.input[0]])
+            buf.name = name
+            values[name] = buf
+            killed.add(name)
+        else:
+            keep.append(n)
+    if killed:
+        del g.node[:]
+        g.node.extend(keep)
+        left = [v for v in g.value_info if v.name not in killed]
+        del g.value_info[:]
+        g.value_info.extend(left)
 
-    def forward(self, t: Tensor) -> Tensor:
-        return self.inner(t.to(torch.float16)).float()
 
-
-# ---------------------------------------------------------------------------
-# Graph rewriters: Stem/Output fusion + offline MMA weight packing + block fusion
-# ---------------------------------------------------------------------------
-
-def _rewrite_stem_and_output(model: onnx.ModelProto) -> None:
+def _rewrite_stem_pad(model: onnx.ModelProto) -> None:
     g = model.graph
     nodes = list(g.node)
     init_map = {t.name: t for t in g.initializer}
@@ -1053,7 +801,11 @@ def _rewrite_stem_and_output(model: onnx.ModelProto) -> None:
                     queue.extend(cnode.output)
         return convs
 
-    id_map = {n.output[0]: n.input[0] for n in nodes if n.op_type == "Identity" and len(n.input) >= 1 and len(n.output) >= 1}
+    id_map = {
+        n.output[0]: n.input[0]
+        for n in nodes
+        if n.op_type == "Identity" and len(n.input) >= 1 and len(n.output) >= 1
+    }
 
     def _resolve_init(name: str) -> str:
         while name in id_map:
@@ -1061,19 +813,22 @@ def _rewrite_stem_and_output(model: onnx.ModelProto) -> None:
         return name
 
     stem_rewritten = 0
+    padded_w: set[str] = set()
     for n in nodes:
         if n.op_type == "FR_StemPackRaw" and len(n.output) == 3:
             n.op_type = "FR_StemPack"
             stem_rewritten += 1
             p0_name, p1_name = n.output[1], n.output[2]
-            padded_w: set[str] = set()
             for cnode in _downstream_convs((p0_name, p1_name)):
                 if len(cnode.input) >= 2:
                     wname = _resolve_init(cnode.input[1])
                     if wname in init_map and wname not in padded_w:
                         w_arr = nh.to_array(init_map[wname])
                         if w_arr.ndim == 4 and w_arr.shape[1] == 76:
-                            w80 = np.zeros((w_arr.shape[0], 80, w_arr.shape[2], w_arr.shape[3]), dtype=w_arr.dtype)
+                            w80 = np.zeros(
+                                (w_arr.shape[0], 80, w_arr.shape[2], w_arr.shape[3]),
+                                dtype=w_arr.dtype,
+                            )
                             w80[:, :76, :, :] = w_arr
                             init_map[wname].CopyFrom(nh.from_array(w80, name=wname))
                             padded_w.add(wname)
@@ -1083,60 +838,8 @@ def _rewrite_stem_and_output(model: onnx.ModelProto) -> None:
                     if len(dims) == 4 and dims[3].dim_value == 76:
                         dims[3].dim_value = 80
 
-    out_names = {o.name for o in g.output}
-    in_names = {i.name for i in g.input}
-    drop: set[int] = set()
-    tail_rewritten = 0
-    for idx, n in enumerate(nodes):
-        if n.op_type == "FR_BicubicAddRaw" and len(n.output) == 1:
-            y0 = n.output[0]
-            c1 = cmap.get(y0, [])
-            tail_fused = False
-            if y0 in out_names:
-                n.op_type = "FR_BicubicOutput"
-                tail_fused = True
-            elif len(c1) == 1 and nodes[c1[0]].op_type == "Cast":
-                y1 = nodes[c1[0]].output[0]
-                c2 = cmap.get(y1, [])
-                if len(c2) == 1 and nodes[c2[0]].op_type == "Cast" and nodes[c2[0]].output[0] in out_names:
-                    n.op_type = "FR_BicubicOutput"
-                    n.output[0] = nodes[c2[0]].output[0]
-                    drop.add(c1[0])
-                    drop.add(c2[0])
-                    tail_fused = True
-                elif y1 in out_names:
-                    n.op_type = "FR_BicubicOutput"
-                    n.output[0] = y1
-                    drop.add(c1[0])
-                    tail_fused = True
-            if tail_fused:
-                tail_rewritten += 1
-                prod = {nd.output[0]: nd for nd in nodes if len(nd.output) == 1}
-                cur = n.input[0]
-                while cur not in in_names:
-                    pnd = prod.get(cur)
-                    if pnd is not None and pnd.op_type in ("Cast", "Identity"):
-                        cur = pnd.input[0]
-                    else:
-                        break
-                if cur in in_names:
-                    n.input[0] = cur
-    if drop:
-        kept = [nd for i, nd in enumerate(nodes) if i not in drop]
-        del g.node[:]
-        g.node.extend(kept)
-
-    # Enforce strict postconditions so export never silently emits temporary or miswired plugins.
-    remaining_tmp = [nd.op_type for nd in g.node if nd.op_type in ("FR_StemPackRaw", "FR_BicubicAddRaw")]
-    if remaining_tmp or stem_rewritten != 1 or tail_rewritten != 1:
-        raise RuntimeError(
-            f"ONNX stem/tail rewrite postcondition failed "
-            f"(stem={stem_rewritten}, tail={tail_rewritten}, remaining={remaining_tmp})."
-        )
-    tail_nodes = [nd for nd in g.node if nd.op_type == "FR_BicubicOutput"]
-    if len(tail_nodes) != 1 or tail_nodes[0].input[0] not in in_names or tail_nodes[0].output[0] not in out_names:
-        raise RuntimeError("ONNX tail rewrite failed to wire FR_BicubicOutput directly to FP32 graph I/O.")
-
+    if stem_rewritten != 1 or not padded_w:
+        raise ValueError("Did not lower stem or find PU2 weights")
 
 _PACKED_GEMM_SITES = {
     "FR_NormGemm":      ((3, 0),),
@@ -1426,120 +1129,6 @@ def _fuse_ffn_graph(model: onnx.ModelProto) -> dict[str, int]:
     return {"fused_ffn_add": fused_add, "fused_ffn_sub": fused_sub}
 
 
-def _rewrite_hwc8_graph(model: onnx.ModelProto) -> dict[str, int]:
-    """Eliminate 4D layout Transposes by running plugins in logical [N,C,H,W] TensorFormat::kHWC8."""
-    g = model.graph
-    init_map = {t.name: t for t in g.initializer}
-    const_map: dict[str, onnx.TensorProto] = {}
-    for n in g.node:
-        if n.op_type == "Constant" and len(n.output) == 1:
-            for a in n.attribute:
-                if a.name == "value":
-                    const_map[n.output[0]] = a.t
-
-    def get_np(name: str) -> np.ndarray:
-        if name in init_map:
-            return nh.to_array(init_map[name])
-        if name in const_map:
-            return nh.to_array(const_map[name])
-        raise KeyError(f"Weight tensor not found during HWC8 rewrite: {name}")
-
-    remap: dict[str, str] = {}
-
-    def resolve(x: str) -> str:
-        while x in remap:
-            x = remap[x]
-        return x
-
-    nodes_after_tr: list[onnx.NodeProto] = []
-    tr_removed = 0
-    for n in g.node:
-        if n.op_type == "Transpose":
-            perm = None
-            for a in n.attribute:
-                if a.name == "perm":
-                    perm = list(a.ints)
-            if perm in ([0, 2, 3, 1], [0, 3, 1, 2]):
-                remap[n.output[0]] = resolve(n.input[0])
-                tr_removed += 1
-                continue
-        for i, inp in enumerate(n.input):
-            n.input[i] = resolve(inp)
-        nodes_after_tr.append(n)
-
-    for out in g.output:
-        if out.name in remap:
-            out.name = resolve(out.name)
-
-    cons_map: dict[str, list[onnx.NodeProto]] = {}
-    for n in nodes_after_tr:
-        for inp in n.input:
-            cons_map.setdefault(inp, []).append(n)
-
-    skip_ids: set[int] = set()
-    final_nodes: list[onnx.NodeProto] = []
-    mm_to_conv = 0
-    for n in nodes_after_tr:
-        if id(n) in skip_ids:
-            continue
-        if n.op_type == "MatMul":
-            x_name, w_name = n.input[0], n.input[1]
-            w_arr = get_np(w_name)
-            if w_arr.ndim != 2:
-                raise RuntimeError(f"Expected 2D MatMul weight for {n.name}, got {w_arr.shape}")
-            w_conv = np.ascontiguousarray(w_arr.T[:, :, None, None])
-            w_conv_name = f"{n.name}_conv1x1_w"
-            g.initializer.append(nh.from_array(w_conv, name=w_conv_name))
-            out_name = n.output[0]
-            conv_inputs = [x_name, w_conv_name]
-
-            cs = cons_map.get(out_name, [])
-            if len(cs) == 1 and cs[0].op_type == "Add":
-                add_n = cs[0]
-                other = add_n.input[0] if add_n.input[1] == out_name else add_n.input[1]
-                if other in init_map or other in const_map:
-                    b_arr = get_np(other)
-                    if b_arr.ndim == 1 and b_arr.shape[0] == w_conv.shape[0]:
-                        b_conv_name = f"{n.name}_conv1x1_b"
-                        g.initializer.append(nh.from_array(np.ascontiguousarray(b_arr), name=b_conv_name))
-                        conv_inputs.append(b_conv_name)
-                        out_name = add_n.output[0]
-                        skip_ids.add(id(add_n))
-
-            final_nodes.append(
-                oh.make_node(
-                    "Conv",
-                    inputs=conv_inputs,
-                    outputs=[out_name],
-                    name=f"{n.name}_as_conv1x1",
-                    kernel_shape=[1, 1],
-                    pads=[0, 0, 0, 0],
-                    strides=[1, 1],
-                    dilations=[1, 1],
-                    group=1,
-                )
-            )
-            mm_to_conv += 1
-            continue
-
-        if n.op_type in _HWC8_PLUGIN_OPS:
-            _set_int_attr(n, "hwc8", 1)
-        final_nodes.append(n)
-
-    used = {o.name for o in g.output}
-    for n in final_nodes:
-        used.update(n.input)
-    pruned_nodes = [n for n in final_nodes if not (n.op_type == "Constant" and n.output[0] not in used)]
-    kept_inits = [t for t in g.initializer if t.name in used]
-
-    del g.node[:]
-    g.node.extend(pruned_nodes)
-    del g.value_info[:]
-    del g.initializer[:]
-    g.initializer.extend(kept_inits)
-    return {"transposes_removed": tr_removed, "matmuls_to_conv1x1": mm_to_conv}
-
-
 def _fuse_transformer_blocks(model: onnx.ModelProto) -> dict[str, int]:
     """Fuse FR_NormGemmAttn + FR_BifocalAttnFast + FR_FusedFFN{Add,Sub} into FR_TransformerBlock{Add,Sub}."""
     g = model.graph
@@ -1742,131 +1331,303 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+
+def check_contour_attention(g: onnx.GraphProto, *, packed: bool) -> None:
+    dense = ("FR_TransformerBlockAdd", "FR_TransformerBlockSub")
+    routed = "FR_TileRoutedBlock"
+    ffn = "FR_FusedFFNAdd"
+    allowed = {
+        "FR_StemPack",
+        "FR_PhaseCrossing",
+        ffn,
+        "FR_ReverseProjAdd",
+        "FR_NormGemmPacked",
+        "FR_SpatialFFNAddPacked",
+        "FR_RegionalATD",
+        "FR_ChartBridge",
+        "FR_MultiTapReadout",
+        "FR_RMSCondition",
+        "FR_ContourExtend",
+        "FR_ContourWeave",
+        "FR_ContourCodes",
+        "FR_ContourOutput",
+        *dense,
+        routed,
+    }
+    counts = collections.Counter(n.op_type for n in g.node)
+    if (counts[dense[0]], counts[dense[1]], counts[routed]) != (39, 0, 9):
+        raise ValueError("Expected exactly 39 Add, 0 Sub and 9 routed blocks")
+    for op in ("FR_ContourExtend", "FR_ContourWeave", "FR_ContourCodes", "FR_ContourOutput"):
+        if counts[op] != 1:
+            raise ValueError("Expected native exit: " + op)
+    seen: dict[str, list[str]] = collections.defaultdict(list)
+    for n in g.node:
+        for source in n.input:
+            seen[source].append(n.op_type)
+    ends = [n for n in g.node if n.op_type in (dense[0], ffn)]
+    stops = [n for n in g.node if n.op_type == "FR_RMSCondition"]
+    if len(stops) != 1 or [seen[n.output[0]] for n in stops] != [["Transpose"]]:
+        raise ValueError("Missing pre-conv_after RMS conditioning")
+    expected = [ends[i] for i in (2, 6, 12, 15, 19, 25, 32)]
+    expected += [n for n in g.node if n.op_type in ("FR_RegionalATD", "FR_MultiTapReadout")]
+    expected.append(ends[47])
+    observed = [n for n in g.node if any(a.name == "out_rms" and a.i == 1 for a in n.attribute)]
+    if (
+        len(expected) != 10
+        or observed != expected
+        or any(
+            len(n.output) != 2
+            or seen[n.output[1]] != (["FR_ContourExtend"] if n is expected[-1] else ["Transpose"])
+            for n in expected
+        )
+    ):
+        raise ValueError("Missing or misplaced fused conditioning")
+    want_ffn_inputs = 18 if packed else 14
+    if sum(n.op_type == ffn and len(n.input) == want_ffn_inputs for n in g.node) != 9:
+        raise ValueError("Missing or unpacked routed FFNs")
+    for n in g.node:
+        if n.op_type.startswith("FR") and (n.domain or n.op_type not in allowed):
+            raise ValueError("Unsupported plugin: " + n.op_type)
+        if n.op_type not in (*dense, routed):
+            continue
+        attrs = {a.name: a for a in n.attribute}
+        if len(attrs) != len(n.attribute):
+            raise ValueError("Duplicate attributes: " + n.op_type)
+        required: dict[str, tuple[int, ...]] = dict(
+            half_qk=(1,), pack_qk=(1,), qk_norm=(1,), v_perm=(1,), hwc8=(0,)
+        )
+        if n.op_type in dense:
+            required["n_near"] = (1, 2, 4)
+        for name, values in required.items():
+            a = attrs.get(name)
+            if a is None or a.type != AttributeProto.INT or a.i not in values:
+                raise ValueError(f"Unsupported {name} for {n.op_type}")
+
+
+def _apply_late_packing(m: onnx.ModelProto) -> onnx.ModelProto:
+    g = m.graph
+    check_contour_attention(g, packed=False)
+    init = {p.name: p for p in g.initializer}
+    uses = collections.Counter(name for n in g.node for name in n.input)
+    i = np.arange(448)
+    holes = i[:256].reshape(8, 32)[:, 24:32].flatten()
+    a = i.copy()
+    a[holes] = i[256:320]
+    a[256:320] = i[320:384]
+    a[320:384] = holes
+    if not np.array_equal(np.sort(a), i):
+        raise ValueError("Unexpected QKV ordering or attention geometry in 48-block export")
+    pending = []
+    for n in g.node:
+        if n.op_type not in ("FR_TransformerBlockAdd", "FR_TransformerBlockSub", "FR_TileRoutedBlock"):
+            continue
+        for j in (3, 4):
+            k = n.input[j]
+            if uses[k] != 1 or k not in init or init[k].data_type != TensorProto.FLOAT16:
+                raise ValueError("Unexpected QKV ordering or attention geometry in 48-block export")
+            x = nh.to_array(init[k])
+            if not (x.shape == ((448, 128) if j == 3 else (448,))):
+                raise ValueError("Unexpected QKV ordering or attention geometry in 48-block export")
+            p = i.reshape(-1, 4, 4, 2).transpose(0, 2, 1, 3).reshape(-1) if j == 3 else i
+            pending.append((init[k], nh.from_array(x[p[a[p]]].copy(), name=k)))
+    routed = {n.output[0]: n for n in g.node if n.op_type == "FR_TileRoutedBlock"}
+    out = {o.name for o in g.output}
+    ffns = [n for n in g.node if n.op_type == "FR_FusedFFNAdd"]
+    if len(ffns) != 9 or len(routed) != 9:
+        raise ValueError("wrong routed count")
+    for f in ffns:
+        if len(f.input) != 14 or f.input[0] not in routed or f.input[0] in out or uses[f.input[0]] != 1:
+            raise ValueError("bad projection geometry")
+        n = routed[f.input[0]]
+        if n.input[0] != f.input[3]:
+            raise ValueError("skip must be exact layer input")
+        for name in n.input[1:3]:
+            if name not in init or list(init[name].dims) != [128] or init[name].data_type != TensorProto.FLOAT16:
+                raise ValueError("bad gate scale or bias")
+        if any(a_.name not in ("hwc8", "out_rms") or (a_.name == "hwc8" and a_.i != 0) for a_ in f.attribute):
+            raise ValueError("bad projection attrs")
+    for f in ffns:
+        n = routed[f.input[0]]
+        f.input.extend(n.input[1:5])
+    for tensor, new in pending:
+        tensor.CopyFrom(new)
+    if (
+        sum(n.op_type == "FR_TileRoutedBlock" for n in g.node) != 9
+        or sum(n.op_type == "FR_FusedFFNAdd" and len(n.input) == 18 for n in g.node) != 9
+    ):
+        raise ValueError("Incomplete late routing")
+    check_contour_attention(g, packed=True)
+    return m
+
+
+def _guard_tensor(t: onnx.TensorProto) -> list[Any]:
+    if t.external_data or t.data_location == onnx.TensorProto.EXTERNAL:
+        raise ValueError("Not a single-file export")
+    if t.data_type not in (onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT16):
+        raise ValueError("Unsupported parameter format")
+    value = nh.to_array(t)
+    if not np.isfinite(value).all():
+        raise ValueError("Non-finite weight: " + t.name)
+    return ["const", int(t.data_type), list(t.dims)]
+
+
+def _guard_io(t: onnx.ValueInfoProto) -> tuple[str, int, list[int]]:
+    v = t.type.tensor_type
+    return (t.name, v.elem_type, [s.dim_value for s in v.shape.dim])
+
+
+def contour_wiring_fingerprint(m: onnx.ModelProto) -> dict[str, Any]:
+    g = m.graph
+    if g.sparse_initializer or m.functions or m.training_info or len(g.input) != 1 or len(g.output) != 1:
+        raise ValueError("Expected a single-input/output frozen graph")
+    sources: dict[str, Any] = {g.input[0].name: ["input"]}
+
+    def add(k: str, v: Any) -> None:
+        if not k or k in sources:
+            raise ValueError("Duplicate or empty producer: " + k)
+        sources[k] = v
+
+    for w in g.initializer:
+        add(w.name, _guard_tensor(w))
+    program = []
+    gain: float | None = None
+    for n in g.node:
+        if n.domain or n.overload:
+            raise ValueError("Unexpected domain or overload: " + n.name)
+        if n.op_type == "Constant":
+            if (
+                n.input
+                or len(n.output) != 1
+                or len(n.attribute) != 1
+                or n.attribute[0].name != "value"
+                or n.attribute[0].type != AttributeProto.TENSOR
+            ):
+                raise ValueError("Unexpected constant node")
+            add(n.output[0], _guard_tensor(n.attribute[0].t))
+            continue
+        attr: dict[str, Any] = {}
+        for a in n.attribute:
+            if a.name in attr or a.ref_attr_name:
+                raise ValueError("Duplicate or deferred attribute")
+            if n.op_type == "FR_MultiTapReadout" and a.name == "alpha_u":
+                if gain is not None or a.type != AttributeProto.FLOAT or not 0.5 <= a.f <= 1.5:
+                    raise ValueError("Bad learned readout coefficient")
+                gain = a.f
+                attr[a.name] = "derived"
+            else:
+                if a.type not in (
+                    AttributeProto.FLOAT,
+                    AttributeProto.INT,
+                    AttributeProto.STRING,
+                    AttributeProto.INTS,
+                ):
+                    raise ValueError("Unexpected attribute " + a.name)
+                attr[a.name] = a.SerializeToString(deterministic=True).hex()
+        args = [sources[k] if k else ["empty"] for k in n.input]
+        for j, k in enumerate(n.output):
+            add(k, ["port", len(program), j])
+        program.append([n.op_type, attr, args, len(n.output)])
+    if gain is None:
+        raise ValueError("Missing readout coefficient")
+    desc = dict(
+        inputs=_guard_io(g.input[0]),
+        output=_guard_io(g.output[0]),
+        src=sources[g.output[0].name],
+        opsets=sorted((v.domain, v.version) for v in m.opset_import),
+        program=program,
+    )
+    h = hashlib.sha256(json.dumps(desc, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return dict(wiring=h, alpha_u=gain)
+
+
+def verify_contour_wiring(m: onnx.ModelProto, alpha: float) -> dict[str, Any]:
+    info = contour_wiring_fingerprint(m)
+    if info["wiring"] != WIRING_PIN:
+        raise ValueError(f"Unrecognized Contour wiring/attributes {info['wiring']}; expected {WIRING_PIN}")
+    if info["alpha_u"] != float(np.float32(alpha)):
+        raise ValueError("Readout coefficient does not match cell2_theta")
+    return info
+
+
 def export_onnx(
     checkpoint: Path,
     *,
-    scale: int,
-    size: tuple[int, int] | None,
-    state_key: str | None,
-    slow_gains_folded: bool,
-    wn_folded: bool,
-    arch_version: int = 1,
-    legacy_fold_state: str | None = None,
+    scale: int = 2,
+    size: tuple[int, int] | None = STATIC_SIZE,
+    state_key: str | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Export `checkpoint` to TensorRT-only ONNX bytes and manifest.
-
-    `size`: `(height, width)` for a fixed-shape ONNX, or `None` for a dynamic-shape ONNX.
-    """
+    """Export raw unfused FlashRelay checkpoint to static 576x576 TensorRT-only ONNX bytes + manifest."""
     if scale != 2:
         raise UserError("FlashRelay currently supports scale 2 only.")
-    if size is not None:
-        check_indexing("--size", size)
+    if size is None:
+        size = STATIC_SIZE
+    if size != STATIC_SIZE:
+        raise UserError(f"FlashRelay TensorRT plugins require fixed 576x576 input, got {size[1]}x{size[0]}.")
+    check_indexing("--size", size)
 
     state, _ = read_state(checkpoint, state_key)
-    eff_legacy_fold = legacy_fold_state
-    if (
-        (eff_legacy_fold is None or eff_legacy_fold == "auto")
-        and arch_version == 1
-        and "_flashrelay_schema" not in state
-    ):
-        eff_legacy_fold = {
-            (False, False): "raw",
-            (True, False): "slow_gains",
-            (False, True): "weight_norms",
-            (True, True): "fully_folded",
-        }[(bool(slow_gains_folded), bool(wn_folded))]
     try:
         with torch.device("cpu"):
-            model: FlashRelay = arch.FlashRelay.from_state_dict(
-                state,
-                arch_version=arch_version,
-                scale=scale,
-                legacy_fold_state=eff_legacy_fold,
-            )
+            model: FlashRelay = arch.FlashRelay.from_state_dict(state, scale=scale)
     except (RuntimeError, ValueError) as error:
         lines = [ln for ln in str(error).strip().splitlines() if ln.strip()]
         detail = "\n  ".join(lines[:8]) if lines else "state dict mismatch"
         raise UserError(f"Checkpoint weights do not match FlashRelay:\n  {detail}") from error
-    model.eval().requires_grad_(False)
 
-    # Fold once on CPU FP32, then calibrate the tail bridge range (A=1, U=T algebraic prescaling
-    # or FP32 fallback) BEFORE installing the TRT graph and casting weights to FP16.
-    model.prepare_for_export()
-    tail_meta = _condition_tail_range(model)
-    graph_stats = install_trt_export(model, allow_half_qk=True)
-    graph_stats["tail_precision"] = tail_meta["tail_precision"]
-    graph_stats["tail_scale"] = tail_meta["tail_scale"]
-    fp32_tail_prefixes = ("conv_after.", "tail_unpack.", "side_unpack.", "tail_mix.") if tail_meta["fp32_tail"] else ()
-    with torch.no_grad():
-        for pname, param in model.named_parameters():
-            if param.is_floating_point():
-                if pname.startswith(fp32_tail_prefixes):
-                    param.data = param.data.to(dtype=torch.float32)
-                else:
-                    param.data = param.data.to(dtype=torch.float16)
-                if not torch.isfinite(param.data).all().item():
-                    raise UserError(f"Model parameter {pname!r} overflowed to non-finite values after export conversion.")
-        model.mean = model.mean.to(dtype=torch.float16)
-        for bname, buf in model.named_buffers():
-            if buf.is_floating_point() and not torch.isfinite(buf).all().item():
-                raise UserError(f"Derived export buffer {bname!r} contains non-finite values.")
-    model.eval()
-
-    trace_h, trace_w = size if size is not None else DYNAMIC_TRACE_SIZE
-    dummy = torch.zeros((1, 3, trace_h, trace_w), dtype=torch.float32)
-    dynamic_axes = (
-        {
-            INPUT_NAME: {2: "height", 3: "width"},
-            OUTPUT_NAME: {2: "out_height", 3: "out_width"},
-        }
-        if size is None
-        else None
-    )
+    graph_stats = install_trt_export(model)
+    dummy = torch.zeros((1, 3, size[0], size[1]), dtype=torch.float32)
 
     with tempfile.TemporaryDirectory(prefix="flashrelay-onnx-") as tmp:
         raw_path = Path(tmp, "raw.onnx")
         with torch.inference_mode():
             torch.onnx.export(
-                _MixedIO(model).eval(),
+                model,
                 dummy,
                 str(raw_path),
                 input_names=[INPUT_NAME],
                 output_names=[OUTPUT_NAME],
-                dynamic_axes=dynamic_axes,
                 opset_version=20,
                 do_constant_folding=True,
                 dynamo=False,
             )
         proto = onnx.load(str(raw_path))
 
-    _rewrite_stem_and_output(proto)
+    _untie_constants(proto.graph)
+    _rewrite_stem_pad(proto)
     pack_stats = _pack_gemm_weights(proto, pack_qk=True, pack_v=True)
-    fused_ffn_stats = _fuse_ffn_graph(proto)
-    fused_block_stats = _fuse_transformer_blocks(proto)
-    rms_stats = _fuse_rms_condition_graph(proto)
-    pack_stats.update(fused_ffn_stats)
+    pack_stats.update(_fuse_ffn_graph(proto))
+    pack_stats.update(_fuse_transformer_blocks(proto))
+    pack_stats.update(_fuse_rms_condition_graph(proto))
     pack_stats["activation_layout"] = "nhwc_linear"
-    pack_stats.update(fused_block_stats)
-    pack_stats.update(rms_stats)
+    _apply_late_packing(proto)
+
+    for node in proto.graph.node:
+        if (
+            node.op_type in ("FR_ContourOutput", "FR_ContourWeave")
+            and node.input[0 if node.op_type == "FR_ContourOutput" else 2] != INPUT_NAME
+        ):
+            raise RuntimeError("Unrounded FP32 input not wired directly to native contour exit")
+
+    structure = verify_contour_wiring(proto, model.exp_alpha_u)
 
     spec: dict[str, Any] = {
         "model": "flashrelay",
-        "arch_version": int(arch_version),
         "scale": scale,
-        "dynamic": size is None,
+        "dynamic": False,
+        "height": size[0],
+        "width": size[1],
         "alignment": ALIGNMENT,
         "input_name": INPUT_NAME,
         "output_name": OUTPUT_NAME,
     }
-    if size is not None:
-        spec["height"], spec["width"] = size
-
     manifest: dict[str, Any] = {
-        "format": "flashrelay-trt-v1",
+        "format": "flashrelay-trt",
         "specialization": spec,
+        "structure": structure,
         "checkpoint_sha256": _file_sha256(checkpoint),
         "graph": graph_stats,
         "packing": pack_stats,
+        "ops": dict(Counter(n.op_type for n in proto.graph.node)),
     }
     entry = proto.metadata_props.add()
     entry.key = MANIFEST_KEY
@@ -1875,7 +1636,7 @@ def export_onnx(
 
 
 def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
-    """Read and validate the FlashRelay export manifest and graph I/O contract."""
+    """Read and strictly validate the FlashRelay ONNX manifest, attention packing, and wiring."""
     try:
         proto = onnx.load_from_string(onnx_bytes)
     except Exception as error:
@@ -1886,84 +1647,29 @@ def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
                 manifest = json.loads(prop.value)
             except json.JSONDecodeError as error:
                 raise UserError(f"ONNX manifest is corrupted: {error}") from error
-            if not isinstance(manifest, dict) or manifest.get("format") != "flashrelay-trt-v1":
-                raise UserError("Unsupported or corrupted FlashRelay ONNX manifest format.")
+            if not isinstance(manifest, dict) or manifest.get("format") != "flashrelay-trt":
+                raise UserError("Unsupported FlashRelay ONNX manifest format.")
             sha = manifest.get("checkpoint_sha256")
             if not (isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdefABCDEF" for c in sha)):
                 raise UserError("ONNX manifest is missing a valid checkpoint_sha256 digest.")
             spec = manifest.get("specialization")
-            if not isinstance(spec, dict) or spec.get("model") != "flashrelay" or spec.get("scale") != 2:
-                raise UserError("ONNX manifest does not match FlashRelay x2.")
-            if "arch_version" in spec:
-                av = spec["arch_version"]
-                if not (isinstance(av, int) and not isinstance(av, bool) and av in (1, 2, 3)):
-                    raise UserError(f"ONNX manifest has an unsupported arch_version: {av!r}.")
-            if not isinstance(spec.get("dynamic"), bool):
-                raise UserError("ONNX manifest is missing a valid dynamic specialization flag.")
-            g = proto.graph
-            if len(g.input) != 1 or len(g.output) != 1:
-                raise UserError(f"Expected 1 ONNX input and 1 output, got {len(g.input)} and {len(g.output)}.")
-            in_info, out_info = g.input[0], g.output[0]
             if (
-                in_info.type.tensor_type.elem_type != onnx.TensorProto.FLOAT
-                or out_info.type.tensor_type.elem_type != onnx.TensorProto.FLOAT
+                not isinstance(spec, dict)
+                or spec.get("model") != "flashrelay"
+                or spec.get("scale") != 2
+                or spec.get("dynamic") is not False
+                or (spec.get("height"), spec.get("width")) != STATIC_SIZE
             ):
-                raise UserError("FlashRelay ONNX graph must have FP32 input and FP32 output.")
-            spec_in = spec.get("input_name")
-            if not isinstance(spec_in, str) or not spec_in or in_info.name != spec_in:
-                raise UserError(
-                    f"ONNX graph input name {in_info.name!r} does not match manifest {spec_in!r}."
-                )
-            spec_out = spec.get("output_name", OUTPUT_NAME)
-            if not isinstance(spec_out, str) or out_info.name != spec_out or out_info.name != OUTPUT_NAME:
-                raise UserError(
-                    f"ONNX graph output name {out_info.name!r} does not match manifest {spec_out!r}."
-                )
-            in_dims = list(in_info.type.tensor_type.shape.dim)
-            out_dims = list(out_info.type.tensor_type.shape.dim)
-            if len(in_dims) != 4 or len(out_dims) != 4:
-                raise UserError(
-                    f"FlashRelay ONNX graph must have 4D NCHW I/O, got ranks {len(in_dims)} and {len(out_dims)}."
-                )
-            if in_dims[0].dim_value != 1 or in_dims[1].dim_value != 3:
-                raise UserError("FlashRelay ONNX graph input must have batch=1 and channels=3.")
-            if (out_dims[0].dim_value not in (0, 1)) or (out_dims[1].dim_value not in (0, 3)):
-                raise UserError("FlashRelay ONNX graph output must have batch=1 and channels=3.")
-            if not spec["dynamic"]:
-                h, w = spec.get("height"), spec.get("width")
-                if not (
-                    isinstance(h, int)
-                    and not isinstance(h, bool)
-                    and isinstance(w, int)
-                    and not isinstance(w, bool)
-                    and h >= 32
-                    and w >= 32
-                    and h % ALIGNMENT == 0
-                    and w % ALIGNMENT == 0
-                ):
-                    raise UserError(f"ONNX manifest has an invalid fixed size: {w}x{h}.")
-                if (
-                    in_dims[2].dim_param
-                    or in_dims[3].dim_param
-                    or in_dims[2].dim_value != h
-                    or in_dims[3].dim_value != w
-                ):
-                    raise UserError(
-                        f"Fixed ONNX graph input shape ({in_dims[3].dim_value}x{in_dims[2].dim_value}) "
-                        f"does not match manifest size {w}x{h}."
-                    )
-                if out_dims[2].dim_value > 0 and out_dims[2].dim_value != h * 2:
-                    raise UserError(
-                        f"Fixed ONNX graph output height ({out_dims[2].dim_value}) does not match 2x manifest height ({h * 2})."
-                    )
-                if out_dims[3].dim_value > 0 and out_dims[3].dim_value != w * 2:
-                    raise UserError(
-                        f"Fixed ONNX graph output width ({out_dims[3].dim_value}) does not match 2x manifest width ({w * 2})."
-                    )
-            else:
-                if (not in_dims[2].dim_param and in_dims[2].dim_value > 0) or (
-                    not in_dims[3].dim_param and in_dims[3].dim_value > 0
-                ):
-                    raise UserError("Dynamic ONNX manifest contradicts a fixed-shape ONNX graph input.")
+                raise UserError("ONNX manifest does not match static 576x576 FlashRelay 2x.")
+            structure = manifest.get("structure")
+            if not isinstance(structure, dict) or "alpha_u" not in structure:
+                raise UserError("ONNX manifest is missing Contour wiring metadata.")
+            try:
+                check_contour_attention(proto.graph, packed=True)
+                actual_structure = verify_contour_wiring(proto, float(structure["alpha_u"]))
+            except ValueError as error:
+                raise UserError(f"ONNX graph integrity check failed: {error}") from error
+            if actual_structure != structure:
+                raise UserError("ONNX graph structure does not match manifest.")
             return manifest
     raise UserError("This .onnx file was not written by flashrelay-convert.")

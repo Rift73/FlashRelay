@@ -60,7 +60,7 @@ __device__ __forceinline__ int qk_off_packed(int r, int c) {
     return ((r >> 3) * 1536) + ((c >> 3) * 64) + ((r & 7) * 8) + (c & 7);
 }
 __device__ __forceinline__ size_t vg_off_packed(int M, int r, int c) {
-    return static_cast<size_t>(M) * 192 + static_cast<size_t>(r) * 256 + (c - 192);
+    return static_cast<size_t>(M) * 192 + static_cast<size_t>(r) * 128 + (c - 192);
 }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
     unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
@@ -383,17 +383,7 @@ __global__ __launch_bounds__(H_PER_CTA * 128, (H_PER_CTA == 2) ? 3 : 4) void nea
     auto gate_store = [&](int r_loc, uint4 yq) FR_LAMBDA_INLINE {
         int const ry = origin_y + (r_loc >> 3), rx = origin_x + (r_loc & 7);
         if (ry >= 0 && ry < H && rx >= 0 && rx < W) {
-            size_t const mp = static_cast<size_t>(ry - p0) * W + rx;
-            uint4 gq = __ldg(reinterpret_cast<uint4 const*>(
-                PACK_QK ? (qkvg + vg_off_packed(M_tot, static_cast<int>(mp), 320 + gh * 32 + t4 * 8))
-                        : (qkvg + mp * 448 + 320 + gh * 32 + t4 * 8)));
-            __half2* yh = reinterpret_cast<__half2*>(&yq);
-            __half2 const* gh2 = reinterpret_cast<__half2 const*>(&gq);
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                float2 yf = __half22float2(yh[k]), gf = __half22float2(gh2[k]);
-                yh[k] = __floats2half2_rn(yf.x / (1.0f + __expf(-gf.x)), yf.y / (1.0f + __expf(-gf.y)));
-            }
+            // late gate, fixed SM120 path.
             int const o_ry = (o_ring_mask >= 0) ? (ry & o_ring_mask) : ry;
             size_t const o_mp = static_cast<size_t>(o_ry) * W + rx;
             *reinterpret_cast<uint4*>(out + o_mp * 128 + gh * 32 + t4 * 8) = yq;

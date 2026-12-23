@@ -20,7 +20,7 @@
 #include <new>
 #include <vector>
 
-namespace fr_norm_gemm_host {
+namespace lg_norm_gemm_host {
 int init_norm_gemm_attn() noexcept;
 int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
@@ -34,16 +34,16 @@ int launch_norm_gemm_near2(
     int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept;
-}  // namespace fr_norm_gemm_host
+}  // namespace lg_norm_gemm_host
 
-namespace fr_attn_near_host {
+namespace lg_attn_near_host {
 void launch_near_band(
     int n_near, int shift, int pack_qk, int v_perm,
     const __half* qkvg, const __half* pq, const __half* pk,
     __half* out, int H, int W,
     int wy_off, int nwin_band, int p0, int M_band, int o_ring_mask,
     cudaStream_t stream);
-}  // namespace fr_attn_near_host
+}  // namespace lg_attn_near_host
 
 namespace fr_attn_far_host {
 void launch_w32_band(
@@ -89,6 +89,7 @@ int launch_smooth_q_w32_band(
 namespace fr_fused_ffn {
 int init_fused_ffn() noexcept;
 int launch_fused_ffn_band(
+    __half const* gw, __half const* gb, __half const* GW, __half const* GB,
     bool do_sub,
     __half const* O_base, int o_ring_mask,
     __half const* X_global, __half const* sub_global,
@@ -564,7 +565,12 @@ public:
                           PluginTensorDesc const*, int32_t) noexcept override {
         l2_bytes_ = query_l2_bytes();
         { int dev = 0, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) sm_major_ = maj; }
-        if (fr_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
+        // This packed block is only validated for the static SM120 plan.
+        int dev4 = -1, minor4 = -1;
+        if (sm_major_ != 12 || cudaGetDevice(&dev4) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor4, cudaDevAttrComputeCapabilityMinor, dev4) != cudaSuccess ||
+            minor4 != 0) return 1;
+        if (lg_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
         if (fr_fused_ffn::init_fused_ffn() != 0) return 1;
         if (n_near_ < 4 && !aux_stream_) {
             cudaStream_t st = nullptr;
@@ -613,7 +619,10 @@ public:
         int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
         int const H = static_cast<int>(inDesc[0].dims.d[hd]);
         int const W = static_cast<int>(inDesc[0].dims.d[wd]);
-        if (H != last_H_ || W != last_W_) return 1;
+        if (H != last_H_ || W != last_W_ || H != 288 || W != 288 ||
+            inDesc[0].dims.d[0] != 1 || plan_.bands.size() != 1 || plan_.o_ring_mask >= 0 ||
+            !half_qk_ || !pack_qk_ || !v_perm_ || !qk_norm_ ||
+            (n_near_ != 1 && n_near_ != 2 && n_near_ != 4)) return 1;
 
         auto* X      = static_cast<__half const*>(in[0]);
         auto* ng_lw  = static_cast<__half const*>(in[1]);
@@ -665,7 +674,7 @@ public:
             bool const use_ng_near = (B == 1) && (plan_.o_ring_mask < 0) && (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) &&
                                      (n_near_ == 1 || n_near_ == 2 || n_near_ == 4) && eff_pack && v_perm_ && half_qk_ && !qk_norm_ && (smooth_q_head_ < 0);
             if (use_ng_near) {
-                if (fr_norm_gemm_host::launch_norm_gemm_near_any(
+                if (lg_norm_gemm_host::launch_norm_gemm_near_any(
                         n_near_, nsh, X, ng_lw, ng_lb, ng_W, ng_B, pq_n, pk_n, ws_shared, ws_o, H, W, stream) != 0) {
                     return 1;
                 }
@@ -677,7 +686,7 @@ public:
                 }
             } else {
             __half const* X_band = X + static_cast<size_t>(bs.p0) * W * 128u;
-            if (fr_norm_gemm_host::launch_norm_gemm_attn(
+            if (lg_norm_gemm_host::launch_norm_gemm_attn(
                     X_band,
                     ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream, qk_norm_) != 0) {
                 return 1;
@@ -702,7 +711,7 @@ public:
                         ws_shared, pq_f, pk_f, d_desc_ + bs.far_off, bs.far_cnt, ws_o,
                         H, W, bs.p0, M_band, plan_.o_ring_mask, aux_stream_);
                     if (half_qk_) {
-                        fr_attn_near_host::launch_near_band(
+                        lg_attn_near_host::launch_near_band(
                             n_near_, nsh, eff_pack, v_perm_,
                             ws_shared, pq_n, pk_n, ws_o, H, W,
                             bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
@@ -728,7 +737,7 @@ public:
                         H, W, bs.p0, M_band, plan_.o_ring_mask, stream);
                 } else if (do_near) {
                     if (half_qk_) {
-                        fr_attn_near_host::launch_near_band(
+                        lg_attn_near_host::launch_near_band(
                             n_near_, nsh, eff_pack, v_perm_,
                             ws_shared, pq_n, pk_n, ws_o, H, W,
                             bs.wy0, nwin_band, bs.p0, M_band, plan_.o_ring_mask, stream);
@@ -751,6 +760,7 @@ public:
                 bool const can_fuse_rms = (Y_rms != nullptr) && (B == 1) && (plan_.o_ring_mask < 0)
                                        && (bs.ffn_r0 == 0) && (bs.ffn_r1 == H) && (bs.proj_r0 == 0) && (bs.proj_r1 == H);
                 if (fr_fused_ffn::launch_fused_ffn_band(
+                        ng_lw, ng_lb, ng_W + 320*128, ng_B + 320,
                         DO_SUB, ws_o, plan_.o_ring_mask, X, sub_in,
                         p_W1, p_B1, ln1_w, ln1_b, fc1_W, fc1_B,
                         ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,

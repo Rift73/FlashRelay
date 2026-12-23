@@ -58,36 +58,15 @@ def reference_output(
     scale: int,
     x: np.ndarray,
     *,
-    state_key: str | None,
-    slow_gains_folded: bool,
-    wn_folded: bool,
-    arch_version: int = 1,
-    legacy_fold_state: str | None = None,
+    state_key: str | None = None,
 ) -> np.ndarray:
     """Compute the PyTorch FP32 reference output for `x` on CPU."""
     import torch
 
     torch.set_num_threads(os.cpu_count() or 1)
     state, _ = read_state(checkpoint, state_key)
-    eff_legacy_fold = legacy_fold_state
-    if (
-        (eff_legacy_fold is None or eff_legacy_fold == "auto")
-        and arch_version == 1
-        and "_flashrelay_schema" not in state
-    ):
-        eff_legacy_fold = {
-            (False, False): "raw",
-            (True, False): "slow_gains",
-            (False, True): "weight_norms",
-            (True, True): "fully_folded",
-        }[(bool(slow_gains_folded), bool(wn_folded))]
     with torch.device("cpu"):
-        model = arch.FlashRelay.from_state_dict(
-            state,
-            arch_version=arch_version,
-            scale=scale,
-            legacy_fold_state=eff_legacy_fold,
-        )
+        model = arch.FlashRelay.from_state_dict(state, scale=scale)
     model.eval().requires_grad_(False)
     model.prepare_for_export()
     with torch.inference_mode():
@@ -150,18 +129,15 @@ def check_size(
     fit: Callable[[tuple[int, int]], bool],
 ) -> tuple[int, int] | None:
     height, width = wanted
-    # 1. Aspect-preserving height sweep from wanted down to smallest[0].
     for candidate in range(height, smallest[0] - 1, -ALIGNMENT):
         across = round(width * candidate / height / ALIGNMENT) * ALIGNMENT
         size = (candidate, max(smallest[1], min(across, width)))
         if fit(size):
             return size
-    # 2. Width sweep at minimum height (handles wide profiles like min=512x512, opt=1920x512).
     for across in range(width, smallest[1] - 1, -ALIGNMENT):
         size = (smallest[0], across)
         if fit(size):
             return size
-    # 3. Always try the profile minimum directly before giving up.
     return smallest if fit(smallest) else None
 
 
