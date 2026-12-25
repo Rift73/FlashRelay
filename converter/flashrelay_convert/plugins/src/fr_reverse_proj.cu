@@ -160,7 +160,8 @@ void reverse_proj_add_kernel(
         for (int it = 0; it < 2; ++it) {
             int const u4 = tid + it * 256;
             int const r = u4 >> 2, c8 = u4 & 3;
-            int const gr = m0 + r;
+            int const gr = MODE==1 && W_img==288 && M==82944 ?
+                ((blockIdx.x/18)*8 + (r>>4))*288 + (blockIdx.x%18)*16+(r&15) : m0+r;
             uint4 valA = make_uint4(0, 0, 0, 0);
             if (gr < M) {
                 if constexpr (MODE == 0 || MODE == 2) {
@@ -180,15 +181,14 @@ void reverse_proj_add_kernel(
                 } else {
                     int const iy = gr / W_img, ix = gr - iy * W_img;
                     int const ch0 = k_off + c8 * 8;
-                    __half* pa = reinterpret_cast<__half*>(&valA);
-                    #pragma unroll
-                    for (int q = 0; q < 2; ++q) {
-                        int const c_out = (ch0 >> 2) + q;
-                        pa[q*4+0] = (iy > 0 && ix > 0) ? __ldg(X + ((iy-1)*W_img + (ix-1))*128 + c_out*4 + 3) : __float2half_rn(0.f);
-                        pa[q*4+1] = (iy > 0)           ? __ldg(X + ((iy-1)*W_img + ix)*128     + c_out*4 + 2) : __float2half_rn(0.f);
-                        pa[q*4+2] = (ix > 0)           ? __ldg(X + (iy*W_img     + (ix-1))*128 + c_out*4 + 1) : __float2half_rn(0.f);
-                        pa[q*4+3] =                      __ldg(X + (iy*W_img     + ix)*128     + c_out*4 + 0);
-                    }
+                    auto sample=[&](int sy,int sx) FR_LAMBDA_INLINE {
+                        if(sy<0||sx<0)return make_uint4(0,0,0,0);
+                        return __ldg(reinterpret_cast<uint4 const*>(X+((sy*W_img+sx)*128+ch0)));
+                    };
+                    const uint4 a=sample(iy-1,ix-1), b=sample(iy-1,ix);
+                    const uint4 c=sample(iy,ix-1), d=sample(iy,ix);
+                    valA=make_uint4(__byte_perm(a.y,b.y,0x5432),__byte_perm(c.x,d.x,0x5432),
+                                    __byte_perm(a.w,b.w,0x5432),__byte_perm(c.z,d.z,0x5432));
                 }
             }
             reinterpret_cast<uint4*>(sm.ab.A[st][r])[swz32(r, c8)] = valA;
@@ -243,8 +243,8 @@ void reverse_proj_add_kernel(
                 int const col = c_base + ni * 8;
                 float2 b = make_float2(0.f, 0.f);
                 if constexpr (MODE != 3) b = __half22float2(__ldg(reinterpret_cast<__half2 const*>(B + col)));
-                *reinterpret_cast<__half2*>(&sm.epi[r0][col]) = __floats2half2_rn(acc[mi][ni][0] + b.x, acc[mi][ni][1] + b.y);
-                *reinterpret_cast<__half2*>(&sm.epi[r1][col]) = __floats2half2_rn(acc[mi][ni][2] + b.x, acc[mi][ni][3] + b.y);
+                *reinterpret_cast<__half2*>(&sm.epi[r0][col ^ ((r0 & 7)<<3)]) = __floats2half2_rn(acc[mi][ni][0] + b.x, acc[mi][ni][1] + b.y);
+                *reinterpret_cast<__half2*>(&sm.epi[r1][col ^ ((r0 & 7)<<3)]) = __floats2half2_rn(acc[mi][ni][2] + b.x, acc[mi][ni][3] + b.y);
             }
         }
     }
@@ -254,9 +254,10 @@ void reverse_proj_add_kernel(
     for (int it = 0; it < 8; ++it) {
         int const u4 = tid + it * 256;
         int const r = u4 >> 4, c8 = u4 & 15;
-        int const gr = m0 + r;
+            int const gr = MODE==1 && W_img==288 && M==82944 ?
+                ((blockIdx.x/18)*8 + (r>>4))*288 + (blockIdx.x%18)*16+(r&15) : m0+r;
         if (gr < M) {
-            uint4 const pv = reinterpret_cast<uint4 const*>(sm.epi[r])[c8];
+            uint4 const pv = reinterpret_cast<uint4 const*>(sm.epi[r])[c8 ^ (r&7)];
             uint4 const sk = ld_u4_cs(reinterpret_cast<uint4 const*>(SKIP + static_cast<size_t>(gr) * 128) + c8);
             __half2 const* ph = reinterpret_cast<__half2 const*>(&pv);
             __half2 const* sh = reinterpret_cast<__half2 const*>(&sk);

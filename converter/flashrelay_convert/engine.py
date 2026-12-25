@@ -9,6 +9,7 @@ with no external plugin file.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
 WORKSPACE_GIB = 8
 OPTIMIZATION_LEVEL = 5
+MAX_AUX_STREAMS = 1
 OUTPUT = OUTPUT_NAME
 
 
@@ -45,6 +47,7 @@ def logger(verbose: bool) -> trt.ILogger:
 
 
 def _set_device(gpu: int) -> None:
+    os.environ.setdefault("NVIDIA_TF32_OVERRIDE", "0")
     try:
         from cuda.bindings import runtime as cudart
 
@@ -113,7 +116,7 @@ def build_engine(
 
     config = builder.create_builder_config()
     config.builder_optimization_level = OPTIMIZATION_LEVEL
-    config.max_aux_streams = 0
+    config.max_aux_streams = MAX_AUX_STREAMS
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_GIB << 30)
     if hasattr(trt.BuilderFlag, "DIRECT_IO"):
         config.set_flag(trt.BuilderFlag.DIRECT_IO)
@@ -132,7 +135,10 @@ def build_engine(
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
         raise RuntimeError("TensorRT failed to build the engine (see its errors above).")
-    return bytes(serialized)
+    buf = bytes(serialized)
+    if buf.count(lib_path.read_bytes()) != 1:
+        raise RuntimeError("Built engine is missing its embedded plugin library.")
+    return buf
 
 
 def gpu_names() -> list[str]:

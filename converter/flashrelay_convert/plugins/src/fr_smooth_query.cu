@@ -47,7 +47,7 @@ __device__ __forceinline__ size_t qkvg_u4_byte_off(int r_band, int c_col) {
 
 // Single-pass fused kernel for 32-aligned (H%32==0 && W%32==0) shapes where all W32 windows are disjoint.
 template <bool PACK_QK>
-__global__ __launch_bounds__(192, 4)
+__global__ __launch_bounds__(1024, 1)
 void smooth_query_w32_fused_kernel(
     __half* __restrict__ qkvg,
     __half const* __restrict__ X_band,
@@ -80,6 +80,9 @@ void smooth_query_w32_fused_kernel(
     }
 
     // 2. Accumulate exact W32 window mean of Q[head_idx] across all 1024 pixels
+    // Preserve the exact 192-lane mean and its reduction order. Give the
+    // independent LN/blend stage all 64 half-warps instead of only twelve.
+    if (tid < 192) {
     int const pix_lane = tid / 3;
     int const g = tid - pix_lane * 3;
     int const c_col = head_idx * 24 + g * 8;
@@ -104,6 +107,7 @@ void smooth_query_w32_fused_kernel(
     sm_red[pix_lane][g8 + 2] = a2; sm_red[pix_lane][g8 + 3] = a3;
     sm_red[pix_lane][g8 + 4] = a4; sm_red[pix_lane][g8 + 5] = a5;
     sm_red[pix_lane][g8 + 6] = a6; sm_red[pix_lane][g8 + 7] = a7;
+    }
     __syncthreads();
 
     if (tid < 24) {
@@ -124,7 +128,8 @@ void smooth_query_w32_fused_kernel(
     float4 const w0 = reinterpret_cast<float4 const*>(sm_w_eff)[lane16 * 2 + 0];
     float4 const w1 = reinterpret_cast<float4 const*>(sm_w_eff)[lane16 * 2 + 1];
 
-    for (int idx = hw_id; idx < 1024; idx += 12) {
+    #pragma unroll 1
+    for (int idx = hw_id; idx < 1024; idx += 64) {
         int const dy = idx >> 5;
         int const dx = idx & 31;
         int const r_band = (oy + dy - p0) * W + (ox + dx);
@@ -347,10 +352,10 @@ int launch_smooth_q_w32_band(
     bool const aligned32 = ((H & 31) == 0) && ((W & 31) == 0) && ((r0 & 31) == 0) && ((r1 & 31) == 0);
     if (aligned32) {
         if (pack_qk) {
-            smooth_query_w32_fused_kernel<true><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_fused_kernel<true><<<nwin, 1024, 0, stream>>>(
                 qkvg, X_band, ln_w, ln_b, sq_w, sq_b, H, W, p0, r0, nw_total, head_idx);
         } else {
-            smooth_query_w32_fused_kernel<false><<<nwin, 192, 0, stream>>>(
+            smooth_query_w32_fused_kernel<false><<<nwin, 1024, 0, stream>>>(
                 qkvg, X_band, ln_w, ln_b, sq_w, sq_b, H, W, p0, r0, nw_total, head_idx);
         }
     } else {

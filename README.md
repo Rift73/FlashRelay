@@ -1,6 +1,6 @@
 # FlashRelay: Fast, High-Fidelity 2× Image Super-Resolution
 
-Rift73 | Technical guide & architecture overview | Updated 24 December 2026
+Rift73 | Technical guide & architecture overview | Updated 25 December 2026
 
 [Typeset paper (PDF)](FlashRelay.pdf) · [Research compendium (PDF)](research.pdf) · [Architecture (`flashrelay_arch.py`)](flashrelay_arch.py) · [TensorRT converter](converter/README.md) · [License](LICENSE)
 
@@ -8,38 +8,40 @@ Rift73 | Technical guide & architecture overview | Updated 24 December 2026
 
 ### What is FlashRelay?
 
-**FlashRelay** is a 2× single-image super-resolution Transformer built to recover sharp line art, delicate halftone and screentone patterns, and clean smooth gradients — while running fast enough for real-time use (**~12.1 ms** per `576×576 → 1152×1152` frame on an RTX 5090 in TensorRT, with **8.53M** raw / **8.51M** export-folded parameters).
+**FlashRelay** is a 2× single-image super-resolution Transformer built to recover crisp line art, fine halftone and screentone patterns, and smooth tonal gradients — while running fast enough for real-time use (**12.22 ms** median per `576×576 → 1152×1152` frame on an RTX 5090 in TensorRT 11.4, with **8.81M** trainable / **8.80M** export-folded parameters).
 
-Super-resolution models usually hit four hard trade-offs:
-- Working on every individual pixel is accurate, but painfully slow for attention layers.
-- Grouping `2×2` pixels into half-resolution tiles makes attention 4× faster, but introduces subtle grid seams along diagonal edges.
+Super-resolution models usually run into four hard trade-offs:
+- Running attention on every individual pixel is accurate, but far too slow.
+- Packing `2×2` pixels into half-resolution tokens makes attention 4× faster, but leaves subtle grid seams along diagonal edges.
 - Small local windows keep speed high, but miss repeating textures across the image.
-- Unconstrained RGB output heads learn to paint color from sharp brightness edges — which looks fine on clean edges, but leaks false color onto neutral dark halftone dots overlapping soft color gradients (such as blush over screentone).
+- Unconstrained RGB output heads can learn to infer missing color from sharp brightness edges — which looks fine on clean objects, but can bleed false color onto neutral dark halftone dots sitting over soft color gradients.
 
-FlashRelay solves all four at once with **five clean building blocks** explained below in plain language alongside their exact math and dimensions.
+FlashRelay addresses all four with **five clean building blocks**, explained below in plain language alongside their exact math and dimensions.
 
 ```mermaid
 flowchart TB
   X["Input RGB image<br/>B × 3 × H × W"] --> M["Subtract RGB mean + 3×3 full-res stem (16 ch)"]
   M --> P0["Primary grid: Origin (0,0)<br/>2×2 pixel-packed · C=128 · H/2 × W/2"]
-  M --> P1["Companion grid: Origin (1,1)<br/>shifted +1 px diagonally · synced at G0, G2, G4"]
+  M --> P1["Companion grid: Origin (1,1)<br/>shifted +1 px diagonally · synced at G0, G2, G4, G5"]
   P0 --> TRUNK["Main Trunk: Groups G0–G4 (33 blocks)<br/>Near (8×8) + Far (32×32) Bifocal Attention & 5× Tile-Routed Attention"]
   P1 <-->|"Phase Crossings & Reverse Projections"| TRUNK
   TRUNK --> ATD["Regional Texture Dictionary (Flash-ATD)<br/>64 learned texture slots over 192×192 input-pixel regions"]
   ATD --> G5["Synthesis Stage: Group G5 (13 blocks)<br/>Full-res feature bridge · 4× Tile-Routed Attention · 3-tap readout"]
-  G5 --> REF["Serial Refinement Pair (2 blocks)<br/>Joint synthesis state refinement (48 blocks total)"]
-  REF --> HEAD["Native-Lattice Contour Head<br/>Affine-locked luma + chroma-anchored opponent transport"]
-  X -->|"Native 3×3 & 7×7 color cues + 2× Bicubic base"| HEAD
-  HEAD --> OUT["Upscaled RGB image<br/>B × 3 × 2H × 2W"]
+  G5 --> TAIL["Paired Dual-Origin Tail + 2-Block Exit Refinement Tower<br/>Haar feedback into 2 private bifocal blocks (48 blocks total)"]
+  TAIL --> LUMA["Gated Haar Luma Head<br/>Direct dual-origin tail + 48-ch gated Haar sub-pixel luma"]
+  TAIL --> CHROMA["Primary-Origin Chroma-Anchored Color Transport<br/>Signed opponent transport driven by local input color differences"]
+  X -->|"Native 3×3 & 7×7 color cues + 2× Bicubic base"| CHROMA
+  LUMA --> OUT["Upscaled RGB image<br/>B × 3 × 2H × 2W"]
+  CHROMA --> OUT
 ```
 
-*Figure 1. End-to-end data flow in FlashRelay: two overlapping half-resolution grids drive a 33-block trunk, a regional 64-slot texture dictionary, a 13-block multi-tap synthesis stage, 2 serial refinement blocks, and a native-lattice contour reconstruction head.*
+*Figure 1. End-to-end data flow in FlashRelay: two overlapping half-resolution grids drive a 33-block trunk, a regional 64-slot texture dictionary, a 13-block multi-tap synthesis stage, a paired dual-origin tail with a 2-block private exit refinement tower, a gated Haar brightness head, and a primary-origin chroma-anchored color transport branch.*
 
 ---
 
 ## 1  Overview and Model Spec
 
-Instead of predicting a full output image from scratch, FlashRelay starts from a standard 2× bicubic upscale of the input and focuses all 48 Transformer blocks on predicting the missing high-frequency detail (**residual learning**). Internally, any input `x` of shape `B × 3 × H × W` is reflect-padded to a multiple of 4 (where boundaries allow), mean-shifted by RGB `(0.4488, 0.4371, 0.4040)`, processed by the backbone and native-lattice reconstruction head `R`, and added to the FP32 2× bicubic base:
+Instead of predicting an entire upscaled image from scratch, FlashRelay starts from a standard FP32 2× bicubic upscale of the input and dedicates all 48 Transformer blocks to predicting the missing high-frequency detail (**residual learning**). Internally, any input `x` of shape `B × 3 × H × W` is padded to a multiple of 4 (`reflect` when boundaries allow, else `replicate`), mean-shifted by RGB `(0.4488, 0.4371, 0.4040)`, processed by the backbone and separated brightness/color reconstruction heads `R`, and added to the FP32 2× bicubic base:
 
 $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 
@@ -50,10 +52,11 @@ $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 | Width & FFN | `128` channels; `128`-channel `3×3` depthwise spatial-gated FFN |
 | Attention heads | `4` heads (`24` content dims + `8` 2D Fourier wave dims = `32` Q/K dims; `32` V dims) |
 | Trunk (`G0–G4`) | `5` groups, depths `(7, 6, 7, 6, 7)` — `33` blocks |
-| Synthesis (`G5`) | `13` blocks with full-resolution chart bridge and 3-tap difference readout |
-| Refinement (`refine`) | `2` serial bifocal blocks operating directly on the joint synthesis state |
-| Reconstruction (`finish`) | Single native-lattice `ContourHead` (affine-locked luma + signed chroma-anchored transport) |
-| Total depth & size | `48` active blocks · **`8.53M`** raw trainable (`8,527,745`) / **`8.51M`** folded (`8,512,385`) parameters |
+| Synthesis (`G5`) | `13` blocks with full-resolution chart bridge, 4 tile-routed blocks, and 3-tap difference readout |
+| Exit tower (`priv_block`, `priv_block_2`) | `2` private bifocal refinement blocks fed by Haar-packed tail/tap/stem feedback |
+| Brightness readout | Paired dual-origin tail (`tail_y`) + `48`-channel gated Haar detail head (`phase_head.out_y`) |
+| Color readout | Primary-origin chroma-anchored opponent transport (`InkRead` + `NativeTransport`) |
+| Total depth & size | `48` active blocks · **`8.81M`** raw trainable (`8,813,327`) / **`8.80M`** export-folded (`8,799,815`) parameters |
 
 ---
 
@@ -61,12 +64,12 @@ $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 
 ### 2.1  Two Overlapping Pixel Grids (Dual-Origin Packing)
 
-- **Plain-English idea:** Packing every `2×2` block of input pixels into one token (`PixelUnshuffle(2)`) shrinks the image grid by 4× so the Transformer runs at high speed. The catch is that tile borders always fall on even pixel coordinates `(0, 0)`, which can split a thin line or fine dot pattern right down the middle. FlashRelay fixes this by running a **second, companion grid shifted diagonally by 1 pixel** `(1, 1)` — like laying two sheets of graph paper half a square apart so no edge ever falls exclusively on a seam.
-- **Exact mechanics:** A `3×3` full-resolution stem extracts `16` channels and concatenates them with the `3` mean-shifted RGB channels (`19` channels total). A shared `3×3` stem convolution packs this into two `128`-channel `H/2 × W/2` streams: the **primary stream** at origin `(0, 0)` and the **companion stream** shifted by `(+1, +1)`. The companion stream stays synchronized with the primary trunk through `PhaseCrossing` modules after groups `G0`, `G2`, and `G4`, refines through a dedicated FFN before `G4` crossing, and injects reverse-projected updates back into the primary trunk at `G2` and `G4`.
+- **Plain-English idea:** Packing every `2×2` block of input pixels into one token (`PixelUnshuffle(2)`) shrinks the image grid by 4× so the Transformer runs at high speed. The catch is that tile borders always fall on even pixel coordinates `(0, 0)`, which can split a thin line or fine dot pattern right down the middle. FlashRelay solves this by running a **second, companion grid shifted diagonally by 1 pixel** `(1, 1)` — like laying two sheets of graph paper half a square apart so no edge ever falls exclusively on a seam.
+- **Exact mechanics:** A `3×3` full-resolution stem extracts `16` channels and concatenates them with the `3` mean-shifted RGB channels (`19` channels total). A shared `3×3` stem convolution packs this into two `128`-channel `H/2 × W/2` streams: the **primary stream** at origin `(0, 0)` and the **companion stream** shifted by `(+1, +1)`. The companion stream stays synchronized with the primary trunk through `PhaseCrossing` modules after groups `G0`, `G2`, `G4`, and synthesis `G5`, refines through a dedicated FFN (`side_norm_g4` + `side_ffn_g4`) before `G4` crossing, and injects reverse-projected updates back into the primary trunk at `G2` and `G4`.
 
 ### 2.2  Near + Far Vision in Every Block (Bifocal Attention)
 
-- **Plain-English idea:** Restoring an image needs two kinds of sight simultaneously: a magnifying glass for crisp edges and a wide-angle view for repeating textures, shadows, and halftones. Rather than forcing every layer to choose one or pay for both everywhere, each FlashRelay block splits its 4 attention heads into **near-sighted heads** (tiny `8×8` token windows) and **far-sighted heads** (wide `32×32` token windows).
+- **Plain-English idea:** Restoring an image needs two kinds of sight at once: a magnifying glass for crisp edges and a wide-angle view for repeating textures, shading, and halftones. Rather than forcing every layer to choose one or pay for both everywhere, each FlashRelay block splits its 4 attention heads into **near-sighted heads** (tiny `8×8` token windows) and **far-sighted heads** (wide `32×32` token windows).
 - **Exact mechanics:**
   - Each block normalizes tokens in FP32 and produces `Q`, `K`, `V`, and a sigmoid output gate through one unified linear layer (`448` channels) with per-row weight normalization on `Q`, `K`, and the gate.
   - **Near heads (`8×8` windows = `16×16` input pixels):** capture fine edge geometry, alternating shifts of `0` and `4` tokens across consecutive blocks.
@@ -114,29 +117,27 @@ $$B(u,\, v + \Delta) = \sum_{f=1}^{4} \Big[\, a_f \cos\!\big(\omega_f^\top (u - 
 - **Plain-English idea:** Large image areas share recurring building blocks — paper grain, skin tones, foliage, or regular halftone grids. At the end of the main trunk (`G4`), FlashRelay builds a **64-slot texture palette** over wide `192×192` input-pixel regions and blends matching textures back into every token, without expensive sorting operations.
 - **Exact mechanics:** `RegionalFlashATD` [3] normalizes tokens inside each `32×32` tile, computes soft cosine affinities against 64 learned dictionary keys (inverse-temperature headroom up to `16.0`, initialized at `4.0`), accumulates weighted token sums and weights over a `3×3` neighborhood of tiles (`96×96` tokens = `192×192` input pixels), adds learned residual dictionary values, and broadcasts the result back through a bounded per-channel gate ($3\tanh(g / 3)$, folded cleanly at export).
 
-### 2.5  Multi-Tap Synthesis, Serial Refinement & Native-Lattice Contour Head
+### 2.5  Paired Dual-Origin Luma Head & Chroma-Anchored Color Transport
 
-- **Plain-English idea:** Before writing final pixels, FlashRelay pulls full-resolution stem details back into the deep features, takes three intermediate snapshots across a 13-block synthesis stage, runs two serial refinement blocks directly on the joint synthesis state, and decodes through a **single native-lattice contour head** where brightness and color follow strict physical rules:
-  - **Clean brightness without grid artifacts:** `AffineConv` lifts half-resolution features to native resolution and predicts direct luminance using an orthonormal 27-basis filter that cancels phase-dependent subpixel bias on smooth slopes, preventing checkerboard/grid shimmer.
-  - **Color anchored strictly to real color evidence:** instead of letting mixed brightness features paint arbitrary RGB deltas, `NativeTransport` builds color corrections strictly from signed local input color differences (`R−G`, `B−G`) over an inner `3×3` and outer `7×7` stencil, plus a bounded pixel-axis correction and common subpixel shift (for 4:2:0 chroma realignment). When the input color is constant, every color correction collapses identically to zero — preventing dark halftone dots from inventing false colored spots while still sharpening genuine colored strokes and fine screentones.
+- **Plain-English idea:** At the exit of the network, FlashRelay deliberately separates **brightness** from **color** so each follows the physical rules that suit it best:
+  - **Sharp, seam-free brightness:** Both the primary `(0,0)` and companion `(1,1)` streams unpack back to full input resolution and blend into a paired tail feature map. A compact Haar summary of that tail, the `G2` side taps, and the stem feeds two private refinement blocks before a 48-channel gated Haar head predicts all four sub-pixel brightness details per input pixel.
+  - **Color anchored strictly to real color evidence:** Instead of letting unrestricted RGB convolutions invent color out of brightness edges, `NativeTransport` and `InkRead` construct every color correction from signed local opponent-color differences (`R−G`, `B−G`) over an inner `3×3` and outer `7×7` stencil, plus a bounded pixel-axis shift (for subsampled chroma alignment) and affine-locked color-turn terms. When the input has constant or neutral grayscale color, all color differences are zero and the predicted opponent color correction collapses **identically to zero** — preventing neutral luminance patterns alone from synthesizing false color.
 - **Exact mechanics:**
-  - **Feature-chart bridge & 3-tap synthesis (`G5`):** A bridge combines the pixel-shuffled trunk with the 16-channel full-resolution stem map (`chart_e`, spectral cap $\rho = 8.0$) and repacks to `H/2 × W/2`. Thirteen blocks emit taps at blocks `4, 8, 12, 13` into a 3-tap difference residual (`synth_0`, `synth_1`, `g5_proj13`, `cell2_theta`). Residual convolutions are preceded by affine-free FP32 RMS conditioning ($x / \sqrt{1 + \operatorname{mean}(x^2)}$) and training-time Schatten-8 spectral caps ($\rho = 2.0$ trunk/synthesis, $\rho = 4.0$ `conv_after` and `finish.mix`, $\rho = 6.0$ `finish.commands`).
-  - **Serial refinement (`refine`):** `conv_after` combines the conditioned synthesis output with the packed stem skip (`first`), followed by two serial `BifocalBlock` layers (`refine.0` unshifted, `refine.1` shifted).
-  - **Native-lattice reconstruction (`finish` = `ContourHead`):**
-    1. `AffineConv(128, 32)` lifts the RMS-conditioned refinement state to native LR resolution (`32` ch), concatenated with the `16`-ch full-res stem and `16`-ch native contrast cues (`8` luma + `8` signed opponent-chroma hints) → `64` ch.
-    2. A gated `3×3` mixer (`mix`, `64 → 96` ch with non-dying activation $0.75\,\operatorname{GELU}(a) + 0.25\,a$) updates the `32`-ch hidden state and emits a `16`-ch guide, concatenated with the `16`-ch stem (`64` ch).
-    3. One unified `136`-channel FP32 command readout (`4` affine-locked direct luma + `64` luma transport + `2` common chroma flow + `2` inner/outer apertures + `56` signed opponent-chroma transport with ink DC attenuation + `8` affine-locked balance turn channels) drives `NativeTransport` in FP32 to produce the exact 2× RGB residual added onto the FP32 2× bicubic base.
+  - **Feature-chart bridge & 3-tap synthesis (`G5`):** A bridge merges the pixel-shuffled trunk with the `16`-ch full-resolution stem map (`chart_d` + `chart_e`, spectral cap $\rho = 8.0$) and repacks to `H/2 × W/2`. Thirteen blocks emit taps at blocks `4, 8, 12, 13` into a 3-tap difference residual (`synth_0`, `synth_1`, `g5_proj13`, `cell2_theta`), followed by `cross_g5`. Residual convolutions are preceded by affine-free FP32 RMS conditioning ($x / \sqrt{1 + \operatorname{mean}(x^2)}$) and training-time Schatten-8 spectral caps ($\rho = 2.0$ trunk/synthesis, $\rho = 4.0$ `conv_after`/`tail_unpack`/`tail_mix`, $\rho = 6.0$ `ink.read`).
+  - **Paired dual-origin tail & 2-block exit tower:** `tail_unpack` (`(0,0)`) and `side_unpack` (`(1,1)`) unpack to `32` channels, pass through shared `tail_mix` with per-origin biases and non-dying activation ($0.75\,\operatorname{GELU}(a) + 0.25\,a$) to produce `t0` (primary) and `t = 0.5 * (t0 + t1)` (paired average). A `32`-ch slice (`t[:16]`, averaged `G2` side tap `p[:8]`, `full[:8]`) is Haar-packed to `128` ch, normalized, signed-permuted, and blended ($\sqrt{7/8}\,g + \sqrt{1/8}\,\hat{h}$) into two serial `BifocalBlock` layers (`priv_block`, `priv_block_2`), whose projection adds `0.125 * PixelShuffle(dv)` to `t` (`prime`).
+  - **Gated Haar brightness head:** `SideTappedPhaseHead` processes `concat(prime, full, p)` into `48` value and `48` normalized/depthwise-gated channels (`32` learned `3×3` luma gates + `16` smooth binomial gates), emitting `3` Haar AC channels lifted by the inverse Haar transform and added to the `4`-channel direct tail readout (`tail_y(t)`). At export, `tail_y` and the lifted Haar head merge losslessly into one `80 → 4` convolution.
+  - **Primary-origin chroma-anchored color transport:** `NativeTransport` analyzes each input pixel's local luminance and opponent color (`R−G`, `B−G`) on an orthonormal `16`-site (`3×3` + `7×7`) slope/curvature basis in FP32. `InkRead` takes `concat(t0, full, geometry)` (`32 + 16 + 16 = 64` ch — `8` absolute luma cues + `8` signed chroma-only orientation hints) and produces `67` FP32 transport commands (`2` common chroma flow + `1` outer aperture + `56` signed inner/outer opponent-chroma transport with ink DC attenuation + `8` affine-locked `BalanceRead` turn channels). Finally, luma and opponent color residuals recombine into RGB and add to the FP32 2× bicubic base.
 
 ---
 
-## 3  Training Stability & Lossless Export Folding
+## 3  Training Stability, Deterministic Triton Speedup & Export Folding
 
-Long super-resolution training runs (especially GAN fine-tuning) fail in two classic ways: tiny structural parameters move too slowly under a shared learning rate, while unbounded normalization gains and convolutions slowly inflate gradients over tens of thousands of steps. FlashRelay addresses both **at training time only**, then folds everything away for deployment:
+Long super-resolution training runs (especially GAN fine-tuning) fail in two classic ways: low-fan-in structural parameters move too slowly under a shared learning rate, while unbounded normalization gains and convolutions slowly inflate gradients over tens of thousands of steps. FlashRelay handles both **at training time only**, then folds everything away losslessly for deployment:
 
-- **SlowGain ×4:** Low-fan-in structural parameters (`3×3` depthwise convolutions, far Fourier wave amplitudes, and `stem_full`) are stored at `1/4` scale and multiplied by `4` on the fly ($W_{\text{eff}} = 4 W_{\text{opt}}$), letting them learn at the right pace under one uniform AdamW learning rate.
-- **Smooth positive gain bounds:** LayerNorm weights and Q/K/Gate weight norms are smoothly bounded inside $(0.1,\, 2.5)$ with $f(1) = 1$ and $f'(1) = 1$, preventing runaway gain growth without hard clipping.
-- **Training-time spectral caps & command DC attenuation:** Schatten-8 spectral caps ($\rho = 2.0$ trunk/synthesis, $\rho = 4.0$ tail/mix, $\rho = 6.0$ command readout, $\rho = 8.0$ chart bridge) and ink-command DC attenuation keep reconstruction gains well conditioned throughout training.
-- **Zero-cost export folding:** Calling `prepare_for_export()` on a private eval copy collapses every SlowGain factor, smooth gain bound, spectral cap, ink DC attenuation, and row weight norm losslessly into plain static tensors — adding **zero** runtime overhead (`prepare_for_export()` is irreversible; always keep raw unfused checkpoints for training and resuming).
+- **SlowGain ×4:** Low-fan-in structural parameters (`3×3` depthwise convolutions, far Fourier wave amplitudes, and `stem_full`) are stored at `1/4` scale and multiplied by `4` on the fly ($W_{\text{eff}} = 4 W_{\text{opt}}$), letting them train cleanly under one uniform AdamW learning rate.
+- **Smooth positive gain bounds & spectral caps:** LayerNorm weights and Q/K/Gate weight norms are smoothly bounded inside $(0.1,\, 2.5)$ with $f(1) = 1$ and $f'(1) = 1$, alongside training-time Schatten-8 spectral caps ($\rho = 2.0 / 4.0 / 6.0 / 8.0$) and ink-command DC attenuation.
+- **Built-in exact deterministic Triton backward:** During deterministic CUDA BF16 training on calibrated tile-routed shapes, the 4-donor far-attention K/V tile gather automatically uses a built-in Triton backward kernel (`flashrelay_train::tile_vjp`) that reproduces PyTorch's deterministic CUDA accumulation order **word-for-word** (verified: `0` differing bits across outputs, loss, input gradients, and all `1,199` trainable parameter gradient tensors under `torch.compile(mode="default", fullgraph=True)` on `B4 LQ128`), cutting warmed compiled step time by roughly 3× with zero change to forward math or checkpoint keys. On CPU, FP32, or systems without Triton, it falls back seamlessly to PyTorch.
+- **Non-mutating lossless export folding:** Calling `deploy = model.eval().prepare_for_export()` on a CPU FP32 eval model returns a fresh deep-copied, frozen FP32 inference copy (`FoldedFlashRelay`) with every SlowGain factor, gain bound, spectral cap, ATD gain, Q/K/Gate row norm, merged luma head, and materialized color-command kernel folded into plain static tensors. Keep raw unfused checkpoints for training and resuming; folded weights are rejected if loaded back into a trainable model.
 
 ---
 
@@ -144,57 +145,37 @@ Long super-resolution training runs (especially GAN fine-tuning) fail in two cla
 
 ### PyTorch and `traiNNer`
 
-[flashrelay_arch.py](flashrelay_arch.py) is a single self-contained file requiring only PyTorch, and automatically registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` when placed in `traiNNer/archs/` (`network_g: { type: flashrelay, scale: 2, use_check: true }`):
+[flashrelay_arch.py](flashrelay_arch.py) is a **single self-contained file** requiring only PyTorch (plus optional Triton on CUDA for faster deterministic BF16 training). Placing it in `traiNNer/archs/` automatically registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` (`network_g: { type: flashrelay, scale: 2, use_check: false }`):
 
 ```python
-import copy
 import torch
 from flashrelay_arch import flashrelay
 
 model = flashrelay(scale=2)                         # Training (SlowGain x4 & bounds active)
-model_lowmem = flashrelay(scale=2, use_check=True)  # Selective checkpointing (recommended for large patches)
+model_lowmem = flashrelay(scale=2, use_check=True)  # Selective checkpointing across all 48 blocks
 
-# Fold SlowGain, bounds, spectral caps, and weight norms on a private eval copy before inference/export:
-deploy = copy.deepcopy(model).eval()
-deploy.prepare_for_export()
+# Non-mutating lossless folding on a CPU FP32 eval model before inference/export:
+deploy = model.eval().prepare_for_export()
 with torch.inference_mode():
     sr = deploy(torch.rand(1, 3, 256, 256))
 ```
 
-Keep the raw unfused model and checkpoint for training and resuming; fold only private inference/export copies.
-
-### CUDA Training Kernels & Selective Checkpointing
-
-Optional portable CUDA training ops and kernels follow `traiNNer`'s directory layout ([traiNNer/ops/](traiNNer/ops/) and [traiNNer/csrc/flashrelay/](traiNNer/csrc/flashrelay/)), accelerating mixed-precision training (BF16 on RTX 30/40/50 and FP16 + `GradScaler` on RTX 20/30/40/50) with zero local-memory register spills across `sm_75, sm_80, sm_86, sm_89, sm_120 + PTX`.
-
-To install in `traiNNer-redux` / `traiNNer-GUI`: copy `flashrelay_arch.py` into `traiNNer/archs/`, and copy `traiNNer/ops/` and `traiNNer/csrc/flashrelay/` into your `traiNNer/` folder (no `__init__.py` files are included, so existing files are not overwritten). Prebuild the 5-SM binary once, or let `flashrelay_ops.py` JIT-compile on first CUDA training run:
-
-```bash
-python traiNNer/csrc/flashrelay/build.py --audit
-```
-
-`FlashRelay` dispatches to the compiled kernels automatically during CUDA BF16 training and falls back cleanly to pure PyTorch otherwise (CPU, FP32 eval, ONNX/TensorRT export, or environments without `nvcc`). Setting `use_check=True` enables non-reentrant selective activation checkpointing across all 48 blocks (recomputing SDPA inside backward for exact compiled consistency, with zero graph breaks under `torch.compile(..., mode="default", fullgraph=True)`):
-
-| Training mode (`4 × 192×192 → 384×384`, RTX 5090) | Peak allocated VRAM | Gradient rel-L2 vs FP32 | Cosine vs FP32 |
-|---|---:|---:|---:|
-| Pure PyTorch FP32 (`use_check=False`) | `22.21 GiB` | *(reference)* | `1.000000` |
-| Compiled BF16 (`mode="default"`, `use_check=False`) | `10.27 GiB` | `0.0034` | `0.999994` |
-| Compiled BF16 (`mode="default"`, `use_check=True`) | **`1.60 GiB`** | `0.0039` | `0.999993` |
+Keep the raw unfused model and checkpoint for training and resuming. Both `use_check=False` and `use_check=True` compile cleanly with zero graph breaks under `torch.compile(..., mode="default", fullgraph=True, dynamic=False)`.
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports any raw trained FlashRelay checkpoint into a self-contained `.engine` file with FlashRelay's bundled 5-SM CUDA plugin library (`SM75, SM80, SM86, SM89, SM120 + PTX`; 16 registered `FR_*` plugins, with `fr_contour.cu` compiled without `--use_fast_math` for exact FP32 transport precision) embedded directly inside the engine — so any application on the same TensorRT version loads it with **no external DLL or `.so`**:
+The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports any raw trained FP32 FlashRelay checkpoint into a self-contained `.engine` file with FlashRelay's bundled **SM 12.0 + PTX** (NVIDIA RTX 50-series / Blackwell) CUDA plugin library (**34 registered plugins** across **23 CUDA source units**, with `fr_chroma_transport.cu` and `fr_plugin_registry.cu` compiled without `--use_fast_math` for exact FP32 color transport) embedded directly inside the engine — so any application on the same TensorRT version loads it with **no external `.dll` or `.so`**:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
 flashrelay-convert model.safetensors --size 576x576 --test photo.png
 ```
 
-Verified RTX 5090 FP32-I/O solo CUDA-graph replay performance (TensorRT 11.4, all 48 blocks + native FP32 contour epilogue fused):
+Verified RTX 5090 FP32-I/O solo CUDA-graph replay performance (WSL2 Linux, TensorRT `11.4.0.106`, `1,000` unprofiled frames after `100` warm-up frames; the bundled Windows `.dll` is prebuilt with MSVC 2022 + CUDA 13.4 + TensorRT `11.4.0.106` headers and verified to export all 34 plugin creators):
 
-| Build / Platform | Input → Output | Median Latency | Min / Mean / p95 | Constant-Ink Exactness (8-bit levels) | Replay Determinism |
-|---|---|---:|---:|---:|---|
-| Fixed `576×576` (WSL2 TRT 11.4, RTX 5090) | `576×576 → 1152×1152` | **`12.08 ms`** | `11.41 / 12.11 / 12.57 ms` | `0.000030` (`<= 0.002`) | Bit-exact across sessions |
+| Build / Platform | Input → Output | Median / Mean Latency | Min / p95 (`>13 ms` share) | Accuracy vs CPU FP32 | Neutral-Grayscale Opponent Error | Replay Determinism |
+|---|---|---:|---:|---:|---:|---|
+| Fixed `576×576` (WSL2 TRT 11.4, RTX 5090) | `576×576 → 1152×1152` | **`12.22 / 12.19 ms`** | `10.73 / 13.37 ms` (`10.7%`) | **`83.42 dB`** (`rel-L2 0.00014`) | **`0.0`** (constant fields exact) | Bit-exact across sessions |
 
 ---
 
@@ -209,7 +190,8 @@ Verified RTX 5090 FP32-I/O solo CUDA-graph replay performance (TensorRT 11.4, al
 | **Flash-IET (Tile-Routed Attention)** | Groups tokens into `16×16` tiles and attends only to self + the top-3 most similar tiles using *Seed → Reuse → Explore* two-hop search. |
 | **Regional Flash-ATD** | A 64-slot learned texture palette pooled across `3×3` neighborhoods of `32×32` tiles (`192×192` input pixels), with zero token sorting. |
 | **SlowGain** | A training-only 4× weight scaling trick that helps small structural layers train smoothly, then folds away losslessly before inference. |
-| **Native-lattice Contour Head** | Decodes directly on the input pixel grid with an affine-locked brightness branch (no grid shimmer on smooth ramps) and a signed opponent-color transport branch anchored strictly to local input color differences (cannot invent false color on neutral dark dots). |
+| **Gated Haar Luma Head** | Predicts all four sub-pixel brightness details per input pixel by combining a paired dual-origin tail with a 48-channel gated Haar detail branch fed by a 2-block private exit refinement tower. |
+| **Chroma-Anchored Color Transport** | Reconstructs color exclusively from signed local opponent-color differences (`R−G`, `B−G`) on `3×3` and `7×7` stencils, guaranteeing zero opponent color shift on constant or neutral grayscale inputs. |
 
 ---
 

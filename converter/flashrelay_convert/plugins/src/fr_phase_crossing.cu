@@ -90,7 +90,7 @@ __device__ __forceinline__ int swz64(int row, int c8) { return c8 ^ (row & 7); }
 __device__ __forceinline__ int jc_swz(int r, int c) { return c ^ ((r & 3) << 1) ^ ((r & 4) << 3); }
 
 template <bool V2_RMS = false>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 3)
 void phase_crossing_8x8_kernel(
     __half const* __restrict__ X,      // [H, W, 128]
     __half const* __restrict__ G,      // [128]

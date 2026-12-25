@@ -1,1 +1,4 @@
-{ global: getCreators; setLoggerFinder; local: *; };
+{
+    global: getCreators; setLoggerFinder;
+    local: *;
+};

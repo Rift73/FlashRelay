@@ -66,11 +66,11 @@ def reference_output(
     torch.set_num_threads(os.cpu_count() or 1)
     state, _ = read_state(checkpoint, state_key)
     with torch.device("cpu"):
-        model = arch.FlashRelay.from_state_dict(state, scale=scale)
-    model.eval().requires_grad_(False)
-    model.prepare_for_export()
+        model = arch.FlashRelay(scale=scale).eval().requires_grad_(False)
+        model.load_state_dict(state, strict=True)
+        folded = model.prepare_for_export()
     with torch.inference_mode():
-        return model(torch.from_numpy(x)).numpy()
+        return folded(torch.from_numpy(x)).numpy()
 
 
 def cost(scale: int, size: tuple[int, int]) -> tuple[float, float]:

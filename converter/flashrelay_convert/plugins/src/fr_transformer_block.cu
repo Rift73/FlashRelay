@@ -1,7 +1,7 @@
 #include "fr_plugin_common.h"
 // =========================================================================
 // L2-Resident Whole-Block Strip-Fused Transformer Plugin (SM75..SM120 Zero-Spill)
-//   - FR_TransformerBlockAdd / FR_TransformerBlockSub
+//   - FR316_TransformerAdd / FR319_TransformerExit
 //   - Fuses FR_NormGemmAttn + FR_BifocalAttnFast + FR_FusedFFN{Add,Sub}
 //   - Exact horizontal band schedule along complete Far-window boundaries:
 //       * Exact mirror-bounding-interval producer span [p0, p1) for all 4 shift combos
@@ -102,7 +102,7 @@ int launch_fused_ffn_band(
     __half* Y_out, __half* ws_scratch,
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
     cudaStream_t stream,
-    __half* Y_rms_out = nullptr) noexcept;
+    float* Y_rms_out, __half const* exit_w) noexcept;
 }  // namespace fr_fused_ffn
 
 namespace fr_transformer_block {
@@ -471,7 +471,7 @@ class TransformerBlockPlugin final : public IPluginV3,
 
     int off_ffn() const noexcept { return (n_near_ < 4) ? 9 : 7; }
     int off_sq() const noexcept { return off_ffn() + 12 + (DO_SUB ? 1 : 0); }
-    int nb_in() const noexcept { return off_sq() + (smooth_q_head_ >= 0 ? 2 : 0); }
+    int nb_in() const noexcept { return off_sq() + (smooth_q_head_ >= 0 ? 2 : 0) + (DO_SUB ? 1 : 0); }
     int nb_out() const noexcept { return (!DO_SUB && out_rms_) ? 2 : 1; }
 
 public:
@@ -499,7 +499,7 @@ public:
     }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override {
-        return DO_SUB ? "FR_TransformerBlockSub" : "FR_TransformerBlockAdd";
+        return DO_SUB ? "FR319_TransformerExit" : "FR316_TransformerAdd";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -508,14 +508,14 @@ public:
     int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
         if (!out || no != nb_out() || ni != nb_in()) return 1;
         out[0] = DataType::kHALF;
-        if (no == 2) out[1] = DataType::kHALF;
+        if (no == 2) out[1] = DataType::kFLOAT;
         return 0;
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns,
-                            DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
+                            DimsExprs* out, int32_t no, IExprBuilder& eb) noexcept override {
         if (!in || !out || ni != nb_in() || no != nb_out() || ns != 0 || in[0].nbDims != 4) return 1;
         out[0] = in[0];
-        if (no == 2) out[1] = in[0];
+        if (no == 2) {out[1] = in[0];out[1].d[3]=eb.constant(1);}
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
@@ -523,6 +523,7 @@ public:
         int const req_no = nb_out();
         if (!io || ni != req_ni || no != req_no || p < 0 || p >= req_ni + req_no) return false;
         int const of = off_ffn();
+        if (p == ni+1) return !hwc8_ && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kFLOAT;
         bool const is_act = (p == 0) || (DO_SUB && p == of + 12) || (p >= req_ni);
         if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
         bool const is_fp32 = (p >= of + 6 && p <= of + 9);
@@ -531,6 +532,11 @@ public:
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
                             DynamicPluginTensorDesc const*, int32_t no) noexcept override {
         if (!in || ni != nb_in() || no != nb_out()) return 1;
+        if constexpr (DO_SUB) {
+            auto const& d=in[ni-1].desc.dims;
+            if (hwc8_ || d.nbDims!=2 || d.d[0]!=128 || d.d[1]!=128 ||
+                in[0].desc.dims.nbDims!=4 || in[0].desc.dims.d[1]!=288 || in[0].desc.dims.d[2]!=288) return 1;
+        }
         if (smooth_q_head_ >= 0 && (far_shift_ != 0 || smooth_q_head_ < n_near_ || smooth_q_head_ >= 4)) return 1;
         int const cd = hwc8_ ? 1 : 3;
         return (in[0].desc.dims.nbDims == 4 && in[0].desc.dims.d[0] == 1 && in[0].desc.dims.d[cd] == 128) ? 0 : 1;
@@ -563,6 +569,12 @@ public:
     }
     int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn,
                           PluginTensorDesc const*, int32_t) noexcept override {
+        if constexpr (DO_SUB) {
+            if (!inDesc || nbIn!=nb_in() || hwc8_) return 1;
+            auto const& e=inDesc[nbIn-1];
+            if (e.type!=DataType::kHALF || e.format!=TensorFormat::kLINEAR || e.dims.nbDims!=2 ||
+                e.dims.d[0]!=128 || e.dims.d[1]!=128) return 1;
+        }
         l2_bytes_ = query_l2_bytes();
         { int dev = 0, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) sm_major_ = maj; }
         // This packed block is only validated for the static SM120 plan.
@@ -647,12 +659,14 @@ public:
         auto* dw_b   = static_cast<float  const*>(in[of + 9]);
         auto* fc2_W  = static_cast<__half const*>(in[of + 10]);
         auto* fc2_B  = static_cast<__half const*>(in[of + 11]);
+        auto* const exit_w = DO_SUB ? static_cast<__half const*>(in[nb_in()-1]) : nullptr;
+        if (DO_SUB && !exit_w) return 1;
         auto* sub_in = DO_SUB ? static_cast<__half const*>(in[of + 12]) : nullptr;
         int const osq = off_sq();
         auto* sq_w   = (smooth_q_head_ >= 0) ? static_cast<__half const*>(in[osq + 0]) : nullptr;
         auto* sq_b   = (smooth_q_head_ >= 0) ? static_cast<__half const*>(in[osq + 1]) : nullptr;
         auto* Y_out  = static_cast<__half*>(out[0]);
-        auto* Y_rms  = (!DO_SUB && out_rms_) ? static_cast<__half*>(out[1]) : nullptr;
+        auto* Y_rms  = (!DO_SUB && out_rms_) ? static_cast<float*>(out[1]) : nullptr;
 
         auto* ws_raw = static_cast<char*>(workspace);
         auto* ws_shared = reinterpret_cast<__half*>(ws_raw);
@@ -759,6 +773,7 @@ public:
             if (bs.ffn_r1 > bs.ffn_r0) {
                 bool const can_fuse_rms = (Y_rms != nullptr) && (B == 1) && (plan_.o_ring_mask < 0)
                                        && (bs.ffn_r0 == 0) && (bs.ffn_r1 == H) && (bs.proj_r0 == 0) && (bs.proj_r1 == H);
+                if (Y_rms && !can_fuse_rms) return 1;
                 if (fr_fused_ffn::launch_fused_ffn_band(
                         ng_lw, ng_lb, ng_W + 320*128, ng_B + 320,
                         DO_SUB, ws_o, plan_.o_ring_mask, X, sub_in,
@@ -766,13 +781,13 @@ public:
                         ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,
                         Y_out, ws_shared, H, W,
                         bs.ffn_r0, bs.ffn_r1, bs.proj_r0, bs.proj_r1, stream,
-                        can_fuse_rms ? Y_rms : nullptr) != 0) {
+                        can_fuse_rms ? Y_rms : nullptr, exit_w) != 0) {
                     return 1;
                 }
             }
         }
         if (Y_rms != nullptr && !(B == 1 && plan_.o_ring_mask < 0)) {
-            return fr_rms_condition::launch_rms_cond_fp16(Y_out, Y_rms, H * W, stream);
+            return 1; // FR316 requires fused scalar output, not a normalized map.
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
@@ -799,7 +814,7 @@ public:
         f_[10] = {"smooth_q_head", nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
-        return DO_SUB ? "FR_TransformerBlockSub" : "FR_TransformerBlockAdd";
+        return DO_SUB ? "FR319_TransformerExit" : "FR316_TransformerAdd";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }

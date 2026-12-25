@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,7 +14,7 @@ from typing import Any
 
 from . import UserError, __version__
 from .checkpoint import detect, read_state
-from .engine import OUTPUT, build_engine, gpu_name, gpu_names, input_name
+from .engine import MAX_AUX_STREAMS, OUTPUT, build_engine, gpu_name, gpu_names, input_name
 from .image import read_image
 from .onnx_export import STATIC_SIZE, export_onnx, read_manifest
 from .sizes import ALIGNMENT, parse_size, size_text
@@ -26,16 +27,16 @@ Convert a FlashRelay 2x image super-resolution model for NVIDIA TensorRT: into a
 TensorRT-only ONNX file (--onnx), into a self-contained TensorRT engine with
 FlashRelay's CUDA kernels embedded (--engine), or into both (default).
 
-The ONNX holds FlashRelay's TensorRT plugin nodes: only this tool's engine build
-can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O and FP32
-native contour reconstruction.
+The ONNX holds FlashRelay's fused TensorRT plugin nodes: only this tool's engine
+build can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O,
+split-precision centered RGB stem input, and FP32 chroma-anchored reconstruction.
 
-<input> is a raw unfused FlashRelay checkpoint (.safetensors or .pth)
+<input> is a raw unfused FP32 FlashRelay checkpoint (.safetensors or .pth)
 or an .onnx file written by this tool; from an .onnx file only an engine is built."""
 
 EPILOG = f"""\
 size:
-  Current FlashRelay TensorRT plugins specialize to fixed 576x576 input ({FIXED_EXAMPLE}).
+  FlashRelay TensorRT plugins specialize to fixed 576x576 input ({FIXED_EXAMPLE}).
 
 check:
   After building an engine from a checkpoint, the engine is loaded in a fresh process
@@ -62,6 +63,8 @@ def model_name(onnx_stem: str) -> str:
 def run_child(
     mode: str, engine: Path, args: argparse.Namespace, source: Path, target: Path, *, raise_on_error: bool = False
 ) -> None:
+    env = dict(os.environ)
+    env.setdefault("NVIDIA_TF32_OVERRIDE", "0")
     done = subprocess.run(
         [
             sys.executable,
@@ -74,6 +77,7 @@ def run_child(
             str(source),
             str(target),
         ],
+        env=env,
         stdin=subprocess.DEVNULL,
         check=False,
     )
@@ -93,8 +97,11 @@ def sidecar_contents(
     return {
         "tool": f"flashrelay-convert {__version__}",
         "model": "flashrelay",
-        "wiring": manifest.get("structure", {}).get("wiring"),
+        "schema": manifest.get("schema"),
+        "backend_revision": manifest.get("backend_revision"),
+        "topology": manifest.get("structure", {}).get("topology"),
         "scale": spec["scale"],
+        "max_aux_streams": MAX_AUX_STREAMS,
         "plugins": "embedded (requires IRuntime::setEngineHostCodeAllowed(true) / runtime.engine_host_code_allowed = True)",
         "input": {
             "name": input_name(spec),
@@ -233,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    os.environ.setdefault("NVIDIA_TF32_OVERRIDE", "0")
     parser = build_parser()
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):

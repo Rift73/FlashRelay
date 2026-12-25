@@ -1,5 +1,5 @@
 #include "fr_plugin_common.h"
-// Multi-Arch (SM75..SM120) Fused Multi-Tap Residual Difference Readout TRT IPluginV3 (FR_MultiTapReadout)
+// Multi-Arch (SM75..SM120) Fused Multi-Tap Residual Difference Readout TRT IPluginV3 (FR317_MultiTap)
 // Eliminates 85-170 MB cat_d intermediate + both Myelin Reshape copies with exact FP16-rounded diff math!
 // Inputs:
 //   0: y_state [1, H2, W2, 128] FP16
@@ -144,7 +144,7 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
     __half* __restrict__ out,
     int M,
     float delta_a,
-    __half* __restrict__ out_rms = nullptr) {
+    float* __restrict__ out_rms = nullptr) {
     constexpr int BM = 128, BN = 128, BK = 32;
     constexpr int N_TERMS = 2 + N_EXTRA;
     constexpr int K_SLICES = N_TERMS * 4; // 4 slices of BK=32 per 128-ch term
@@ -320,16 +320,16 @@ void catdiff_gemm_bm128_bn128_bk32_kernel(
             #pragma unroll
             for (int off = 8; off > 0; off >>= 1) sq += __shfl_xor_sync(hw_mask, sq, off, 16);
             float const inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, 1.0f));
-            __half2 const r0 = __floats2half2_rn(v0.x * inv, v0.y * inv);
-            __half2 const r1 = __floats2half2_rn(v1.x * inv, v1.y * inv);
-            __half2 const r2 = __floats2half2_rn(v2.x * inv, v2.y * inv);
-            __half2 const r3 = __floats2half2_rn(v3.x * inv, v3.y * inv);
-            uint4 const rq = make_uint4(
-                *reinterpret_cast<unsigned const*>(&r0),
-                *reinterpret_cast<unsigned const*>(&r1),
-                *reinterpret_cast<unsigned const*>(&r2),
-                *reinterpret_cast<unsigned const*>(&r3));
-            st_u4_cs(out_rms + goff, rq);
+            if(c8==0)out_rms[gr]=inv;
+
+
+
+
+
+
+
+
+
         }
     }
 }
@@ -361,7 +361,7 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override { return new (std::nothrow) CatDiffGemmPlugin(n_extra_, alpha_u_, sub_mode_, hwc8_, out_rms_); }
-    char const* getPluginName() const noexcept override { return "FR_MultiTapReadout"; }
+    char const* getPluginName() const noexcept override { return "FR317_MultiTap"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     int32_t getNbOutputs() const noexcept override { return nb_out(); }
@@ -370,6 +370,7 @@ public:
     }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         if (!io || no != nb_out() || pos < 0 || pos >= ni + no) return false;
+        if(pos==ni+1) return !hwc8_ && io[pos].desc.format==TensorFormat::kLINEAR && io[pos].desc.type==DataType::kFLOAT;
         bool const is_act = (pos != 5);
         if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         return io[pos].desc.type == DataType::kHALF;
@@ -377,13 +378,13 @@ public:
     int32_t getOutputDataTypes(DataType* dt, int32_t no, DataType const*, int32_t) const noexcept override {
         if (!dt || no != nb_out()) return 1;
         dt[0] = DataType::kHALF;
-        if (no == 2) dt[1] = DataType::kHALF;
+        if (no == 2) dt[1] = DataType::kFLOAT;
         return 0;
     }
-    int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
+    int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t, DimsExprs* out, int32_t no, IExprBuilder& eb) noexcept override {
         if (!in || !out || no != nb_out()) return 1;
         out[0] = in[0];
-        if (no == 2) out[1] = in[0];
+        if (no == 2) {out[1]=in[0];out[1].d[3]=eb.constant(1);}
         return 0;
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
@@ -400,7 +401,7 @@ public:
         auto const* u  = static_cast<__half const*>(in[4]);
         auto const* w  = static_cast<__half const*>(in[5]);
         auto* o = static_cast<__half*>(out[0]);
-        auto* o_rms = out_rms_ ? static_cast<__half*>(out[1]) : nullptr;
+        auto* o_rms = out_rms_ ? static_cast<float*>(out[1]) : nullptr;
         if (n_extra_ == 1 && sub_mode_ == 1 && o_rms != nullptr) {
             auto const* du1 = static_cast<__half const*>(in[6]);
             catdiff_gemm_bm128_bn128_bk32_kernel<1, 1, true><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, nullptr, o, M, delta_a, o_rms);
@@ -418,7 +419,7 @@ public:
             if (sub_mode_ == 1) catdiff_gemm_bm128_bn128_bk32_kernel<2, 1, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
             else                catdiff_gemm_bm128_bn128_bk32_kernel<2, 0, false><<<grid, 256, 0, stream>>>(ys, z0, h1, h2, u, w, du1, du2, o, M, delta_a);
         }
-        if (o_rms != nullptr) return fr_rms_condition::launch_rms_cond_fp16(o, o_rms, M, stream);
+        if(o_rms!=nullptr)return 1;
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
@@ -451,7 +452,7 @@ public:
         return new (std::nothrow) CatDiffGemmPlugin(ne, au, sm, h, orms);
     }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    char const* getPluginName() const noexcept override { return "FR_MultiTapReadout"; }
+    char const* getPluginName() const noexcept override { return "FR317_MultiTap"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 };
