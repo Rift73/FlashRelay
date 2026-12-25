@@ -20,12 +20,16 @@ Training and export:
     Low-fan-in structural weights (3x3 depthwise convs, far Fourier amplitudes, and
     `stem_full`) use SlowGain x4 reparameterization during training (exact identity at
     step 0), paired with strictly positive `(0.1, 2.5)` gain bounds and Schatten-8
-    spectral caps. During deterministic CUDA BF16 training on calibrated tile shapes,
-    the four-donor far-attention gather uses an exact Triton backward reduction that
-    matches ATen's deterministic order word-for-word without altering forward math or
-    checkpoint keys. Before inference or TensorRT export, call `prepare_for_export()`
-    on a CPU FP32 eval model to fold all gains, norms, and static output kernels into a
-    frozen inference copy. Keep the raw `[312, 0, 0]` checkpoint for training.
+    spectral caps. During CUDA BF16 training on Ampere+ GPUs, FlashRelay uses built-in
+    Triton kernels for centered W8 attention, online-LSE tile-mass routing, single-pass
+    `LayerNorm32` backward, and coalesced four-donor tile-gather backward, alongside
+    exact compact shifted W32 attention; deterministic mode and FP32 evaluation
+    automatically fall back to the exact reference paths (keeping the word-exact
+    deterministic Triton tile-gather reduction on calibrated tile shapes) without
+    altering forward math or checkpoint keys. Before inference or TensorRT export, call
+    `prepare_for_export()` on a CPU FP32 eval model to fold all gains, norms, and static
+    output kernels into a frozen inference copy. Keep the raw `[312, 0, 0]` checkpoint
+    for training.
 """
 
 from __future__ import annotations
@@ -94,6 +98,19 @@ _HAS_TRITON_TILE_GATHER = (
     and find_spec("triton") is not None
 )
 
+_BF16_TRITON_CAP_CACHE: dict[int, bool] = {}
+
+
+def _cuda_bf16_triton_ok(device: torch.device) -> bool:
+    if not _HAS_TRITON_TILE_GATHER or device.type != "cuda":
+        return False
+    idx = torch.cuda.current_device() if device.index is None else int(device.index)
+    ok = _BF16_TRITON_CAP_CACHE.get(idx)
+    if ok is None:
+        ok = torch.cuda.get_device_capability(idx)[0] >= 8
+        _BF16_TRITON_CAP_CACHE[idx] = ok
+    return ok
+
 if _HAS_TRITON_TILE_GATHER:
     import triton
     import triton.language as tl
@@ -141,13 +158,249 @@ if _HAS_TRITON_TILE_GATHER:
             acc += tl.load(grad + src * D + cols).to(tl.float32)
         tl.store(Out + row * D + cols, acc)
 
+    _LOG2_E = 1.4426950408889634
+
+    @triton.jit
+    def _sum_rows_fast(Grad, Inverse, Out, N: tl.constexpr, D: tl.constexpr, C: tl.constexpr):
+        row = tl.program_id(1)
+        cols = tl.program_id(0) * C + tl.arange(0, C)
+        grad = Grad + (row // N) * (4 * N * D)
+        meta = Inverse + row * (4 * N + 1)
+        count = tl.load(meta)
+        acc = tl.zeros((C,), dtype=tl.float32)
+        for k in range(0, count):
+            src = tl.load(meta + 1 + k)
+            acc += tl.load(grad + src * D + cols).to(tl.float32)
+        tl.store(Out + row * D + cols, acc.to(tl.bfloat16))
+
+    @triton.jit
+    def _w8_attn_fwd_kernel(Q, K, V, Out, Oc, LSE, scale_log2, stride_m, CENTER: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        offs_m = tl.arange(0, 64)
+        offs_d = tl.arange(0, 32)
+        ptrs = pid * stride_m + offs_m[:, None] * 32 + offs_d[None, :]
+
+        q = tl.load(Q + ptrs)
+        k = tl.load(K + ptrs)
+        v = tl.load(V + ptrs)
+
+        if CENTER:
+            kf = k.to(tl.float32)
+            vf = v.to(tl.float32)
+            k_mean = tl.sum(kf, axis=0) * (1.0 / 64.0)
+            v_mean = tl.sum(vf, axis=0) * (1.0 / 64.0)
+            kc = (kf - k_mean[None, :]).to(tl.bfloat16)
+            vc = (vf - v_mean[None, :]).to(tl.bfloat16)
+        else:
+            kc = k
+            vc = v
+
+        s = tl.dot(q, tl.trans(kc), out_dtype=tl.float32) * scale_log2
+        m = tl.max(s, axis=1)
+        p = tl.math.exp2(s - m[:, None])
+        l = tl.sum(p, axis=1)
+        lse = m + tl.math.log2(l)
+        p_norm = (p / l[:, None]).to(tl.bfloat16)
+
+        oc = tl.dot(p_norm, vc, out_dtype=tl.float32)
+        oc_bf16 = oc.to(tl.bfloat16)
+        if CENTER:
+            tl.store(Oc + ptrs, oc_bf16)
+            tl.store(Out + ptrs, (oc_bf16.to(tl.float32) + v_mean[None, :]).to(tl.bfloat16))
+        else:
+            tl.store(Out + ptrs, oc_bf16)
+        tl.store(LSE + pid * 64 + offs_m, lse)
+
+    @triton.jit
+    def _w8_attn_bwd_kernel(Q, K, V, Oc, dO, LSE, dQ, dK, dV, scale, scale_log2, stride_m, CENTER: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        offs_m = tl.arange(0, 64)
+        offs_d = tl.arange(0, 32)
+        ptrs = pid * stride_m + offs_m[:, None] * 32 + offs_d[None, :]
+
+        q = tl.load(Q + ptrs)
+        k = tl.load(K + ptrs)
+        v = tl.load(V + ptrs)
+        oc = tl.load(Oc + ptrs).to(tl.float32)
+        do = tl.load(dO + ptrs)
+        lse = tl.load(LSE + pid * 64 + offs_m)
+
+        if CENTER:
+            kf = k.to(tl.float32)
+            vf = v.to(tl.float32)
+            k_mean = tl.sum(kf, axis=0) * (1.0 / 64.0)
+            v_mean = tl.sum(vf, axis=0) * (1.0 / 64.0)
+            kc = (kf - k_mean[None, :]).to(tl.bfloat16)
+            vc = (vf - v_mean[None, :]).to(tl.bfloat16)
+        else:
+            kc = k
+            vc = v
+
+        dof = do.to(tl.float32)
+        D = tl.sum(dof * oc, axis=1)
+
+        s = tl.dot(q, tl.trans(kc), out_dtype=tl.float32) * scale_log2
+        p = tl.math.exp2(s - lse[:, None])
+        p_bf16 = p.to(tl.bfloat16)
+
+        dvc = tl.dot(tl.trans(p_bf16), do, out_dtype=tl.float32)
+        if CENTER:
+            dvc_m = tl.sum(dvc, axis=0) * (1.0 / 64.0)
+            do_m = tl.sum(dof, axis=0) * (1.0 / 64.0)
+            dv = dvc - dvc_m[None, :] + do_m[None, :]
+        else:
+            dv = dvc
+        tl.store(dV + ptrs, dv.to(tl.bfloat16))
+
+        dp = tl.dot(do, tl.trans(vc), out_dtype=tl.float32)
+        ds = (p * (dp - D[:, None]) * scale).to(tl.bfloat16)
+
+        dq = tl.dot(ds, kc, out_dtype=tl.float32)
+        tl.store(dQ + ptrs, dq.to(tl.bfloat16))
+
+        dkc = tl.dot(tl.trans(ds), q, out_dtype=tl.float32)
+        if CENTER:
+            dkc_m = tl.sum(dkc, axis=0) * (1.0 / 64.0)
+            dk = dkc - dkc_m[None, :]
+        else:
+            dk = dkc
+        tl.store(dK + ptrs, dk.to(tl.bfloat16))
+
+    @triton.jit
+    def _tile_masses_kernel(
+        Q, K, Out, scale_log2,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr,
+        CENTER_K: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs_d = tl.arange(0, 32)
+        q_base = Q + pid * (256 * 32)
+        k_base = K + pid * (1024 * 32)
+
+        k_mean = tl.zeros((32,), dtype=tl.float32)
+        if CENTER_K:
+            for k0 in range(0, 1024, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                kv = tl.load(k_base + offs_k[:, None] * 32 + offs_d[None, :]).to(tl.float32)
+                k_mean += tl.sum(kv, axis=0)
+            k_mean = k_mean * (1.0 / 1024.0)
+
+        acc0 = 0.0
+        acc1 = 0.0
+        acc2 = 0.0
+        acc3 = 0.0
+
+        for q0 in range(0, 256, BLOCK_Q):
+            offs_q = q0 + tl.arange(0, BLOCK_Q)
+            qv = tl.load(q_base + offs_q[:, None] * 32 + offs_d[None, :]).to(tl.float32)
+
+            m0 = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+            l0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            for k0 in range(0, 256, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                kv = tl.load(k_base + offs_k[:, None] * 32 + offs_d[None, :]).to(tl.float32) - k_mean[None, :]
+                s = tl.dot(qv, tl.trans(kv), out_dtype=tl.float32, input_precision="tf32") * scale_log2
+                mn = tl.maximum(m0, tl.max(s, axis=1))
+                l0 = l0 * tl.math.exp2(m0 - mn) + tl.sum(tl.math.exp2(s - mn[:, None]), axis=1)
+                m0 = mn
+            lse0 = m0 + tl.math.log2(l0)
+
+            m1 = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+            l1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            for k0 in range(256, 512, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                kv = tl.load(k_base + offs_k[:, None] * 32 + offs_d[None, :]).to(tl.float32) - k_mean[None, :]
+                s = tl.dot(qv, tl.trans(kv), out_dtype=tl.float32, input_precision="tf32") * scale_log2
+                mn = tl.maximum(m1, tl.max(s, axis=1))
+                l1 = l1 * tl.math.exp2(m1 - mn) + tl.sum(tl.math.exp2(s - mn[:, None]), axis=1)
+                m1 = mn
+            lse1 = m1 + tl.math.log2(l1)
+
+            m2 = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+            l2 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            for k0 in range(512, 768, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                kv = tl.load(k_base + offs_k[:, None] * 32 + offs_d[None, :]).to(tl.float32) - k_mean[None, :]
+                s = tl.dot(qv, tl.trans(kv), out_dtype=tl.float32, input_precision="tf32") * scale_log2
+                mn = tl.maximum(m2, tl.max(s, axis=1))
+                l2 = l2 * tl.math.exp2(m2 - mn) + tl.sum(tl.math.exp2(s - mn[:, None]), axis=1)
+                m2 = mn
+            lse2 = m2 + tl.math.log2(l2)
+
+            m3 = tl.full((BLOCK_Q,), -float("inf"), dtype=tl.float32)
+            l3 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+            for k0 in range(768, 1024, BLOCK_K):
+                offs_k = k0 + tl.arange(0, BLOCK_K)
+                kv = tl.load(k_base + offs_k[:, None] * 32 + offs_d[None, :]).to(tl.float32) - k_mean[None, :]
+                s = tl.dot(qv, tl.trans(kv), out_dtype=tl.float32, input_precision="tf32") * scale_log2
+                mn = tl.maximum(m3, tl.max(s, axis=1))
+                l3 = l3 * tl.math.exp2(m3 - mn) + tl.sum(tl.math.exp2(s - mn[:, None]), axis=1)
+                m3 = mn
+            lse3 = m3 + tl.math.log2(l3)
+
+            mmax = tl.maximum(tl.maximum(lse0, lse1), tl.maximum(lse2, lse3))
+            e0 = tl.math.exp2(lse0 - mmax)
+            e1 = tl.math.exp2(lse1 - mmax)
+            e2 = tl.math.exp2(lse2 - mmax)
+            e3 = tl.math.exp2(lse3 - mmax)
+            inv = 1.0 / (e0 + e1 + e2 + e3)
+            acc0 += tl.sum(e0 * inv, axis=0)
+            acc1 += tl.sum(e1 * inv, axis=0)
+            acc2 += tl.sum(e2 * inv, axis=0)
+            acc3 += tl.sum(e3 * inv, axis=0)
+
+        tl.store(Out + pid * 4 + 0, acc0 * (1.0 / 256.0))
+        tl.store(Out + pid * 4 + 1, acc1 * (1.0 / 256.0))
+        tl.store(Out + pid * 4 + 2, acc2 * (1.0 / 256.0))
+        tl.store(Out + pid * 4 + 3, acc3 * (1.0 / 256.0))
+
+    @triton.jit
+    def _ln32_bwd_1pass_kernel(
+        DY, X, W, DX, DW, DB, eps,
+        M, rows_per_cta,
+        C: tl.constexpr, BLOCK_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        r_start = pid * rows_per_cta
+        r_end = tl.minimum(r_start + rows_per_cta, M)
+        offs_c = tl.arange(0, C)
+        w = tl.load(W + offs_c).to(tl.float32)
+
+        acc_dw = tl.zeros((C,), dtype=tl.float32)
+        acc_db = tl.zeros((C,), dtype=tl.float32)
+
+        for r0 in range(r_start, r_end, BLOCK_M):
+            offs_r = r0 + tl.arange(0, BLOCK_M)
+            m_mask = offs_r < r_end
+            ptrs = offs_r.to(tl.int64)[:, None] * C + offs_c[None, :]
+            x = tl.load(X + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+            dy = tl.load(DY + ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+
+            mean = tl.sum(x, axis=1) * (1.0 / C)
+            xc = x - mean[:, None]
+            var = tl.sum(xc * xc, axis=1) * (1.0 / C)
+            rstd = tl.rsqrt(var + eps)
+            u = xc * rstd[:, None]
+
+            p = dy * w[None, :]
+            c1 = tl.sum(p, axis=1) * (1.0 / C)
+            c2 = tl.sum(p * u, axis=1) * (1.0 / C)
+            dx = rstd[:, None] * (p - c1[:, None] - u * c2[:, None])
+            tl.store(DX + ptrs, dx.to(tl.bfloat16), mask=m_mask[:, None])
+
+            dy_m = tl.where(m_mask[:, None], dy, 0.0)
+            acc_dw += tl.sum(dy_m * u, axis=0)
+            acc_db += tl.sum(dy_m, axis=0)
+
+        tl.atomic_add(DW + offs_c, acc_dw)
+        tl.atomic_add(DB + offs_c, acc_db)
+
     if not hasattr(getattr(torch.ops, "flashrelay_train", None), "tile_vjp"):
 
         @torch.library.triton_op("flashrelay_train::tile_vjp", mutates_args={})
         def _tile_vjp_impl(g: Tensor, ids: Tensor) -> Tensor:
             b, size, d = g.shape
             n = size // 4
-            # Storage compacted by occurrences, never expanded over the channel payload.
             inverse = torch.empty((b * n, size + 1), device=g.device, dtype=torch.int32)
             out = torch.empty((b, n, d), device=g.device, dtype=g.dtype)
             torch.library.wrap_triton(_inverse)[(b * n,)](
@@ -159,34 +412,228 @@ if _HAS_TRITON_TILE_GATHER:
             )
             return out
 
+    if not hasattr(getattr(torch.ops, "flashrelay_train", None), "tile_vjp_fast"):
+
+        @torch.library.triton_op("flashrelay_train::tile_vjp_fast", mutates_args={})
+        def _tile_vjp_fast_impl(g: Tensor, ids: Tensor) -> Tensor:
+            b, size, d = g.shape
+            n = size // 4
+            inverse = torch.empty((b * n, size + 1), device=g.device, dtype=torch.int32)
+            out = torch.empty((b, n, d), device=g.device, dtype=g.dtype)
+            torch.library.wrap_triton(_inverse)[(b * n,)](
+                ids.contiguous(), inverse, n, triton.next_power_of_2(size), num_warps=1
+            )
+            c_tile = 256
+            torch.library.wrap_triton(_sum_rows_fast)[(d // c_tile, b * n)](
+                g.contiguous(), inverse, out, n, d, c_tile, num_warps=4
+            )
+            return out
+
+    if not hasattr(getattr(torch.ops, "flashrelay_train", None), "w8_attn_fwd"):
+
+        @torch.library.custom_op("flashrelay_train::w8_attn_fwd", mutates_args=())
+        def _w8_attn_fwd_impl(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor, Tensor]:
+            if (
+                q.ndim != 3
+                or q.shape[1:] != (64, 32)
+                or k.shape != q.shape
+                or v.shape != q.shape
+                or q.device != k.device
+                or q.device != v.device
+                or q.dtype != torch.bfloat16
+                or k.dtype != torch.bfloat16
+                or v.dtype != torch.bfloat16
+            ):
+                raise ValueError(f"w8_attn_fwd expects matching CUDA BF16 (M, 64, 32) tensors, got {q.shape}/{k.shape}/{v.shape}")
+            qc = q.contiguous()
+            kc = k.contiguous()
+            vc = v.contiguous()
+            m = qc.shape[0]
+            out = torch.empty_like(qc)
+            oc = torch.empty_like(qc)
+            lse = torch.empty((m, 64), device=qc.device, dtype=torch.float32)
+            with torch.cuda.device(qc.device):
+                _w8_attn_fwd_kernel[(m,)](
+                    qc, kc, vc, out, oc, lse, scale * _LOG2_E, 64 * 32, CENTER=True, num_warps=2, num_stages=2
+                )
+            return out, oc, lse
+
+        @_w8_attn_fwd_impl.register_fake
+        def _w8_attn_fwd_fake(q: Tensor, k: Tensor, v: Tensor, scale: float) -> tuple[Tensor, Tensor, Tensor]:
+            del k, v, scale
+            return (
+                torch.empty_like(q, memory_format=torch.contiguous_format),
+                torch.empty_like(q, memory_format=torch.contiguous_format),
+                torch.empty((q.shape[0], 64), device=q.device, dtype=torch.float32),
+            )
+
+    if not hasattr(getattr(torch.ops, "flashrelay_train", None), "w8_attn_bwd"):
+
+        @torch.library.custom_op("flashrelay_train::w8_attn_bwd", mutates_args=())
+        def _w8_attn_bwd_impl(
+            q: Tensor, k: Tensor, v: Tensor, oc: Tensor, do: Tensor, lse: Tensor, scale: float
+        ) -> tuple[Tensor, Tensor, Tensor]:
+            if (
+                q.ndim != 3
+                or q.shape[1:] != (64, 32)
+                or k.shape != q.shape
+                or v.shape != q.shape
+                or oc.shape != q.shape
+                or do.shape != q.shape
+                or lse.shape != (q.shape[0], 64)
+            ):
+                raise ValueError(f"w8_attn_bwd shape mismatch: q={q.shape}, lse={lse.shape}")
+            qc = q.contiguous()
+            kc = k.contiguous()
+            vc = v.contiguous()
+            occ = oc.to(torch.bfloat16).contiguous()
+            doc = do.to(torch.bfloat16).contiguous()
+            lsec = lse.contiguous()
+            m = qc.shape[0]
+            dq = torch.empty_like(qc)
+            dk = torch.empty_like(kc)
+            dv = torch.empty_like(vc)
+            with torch.cuda.device(qc.device):
+                _w8_attn_bwd_kernel[(m,)](
+                    qc, kc, vc, occ, doc, lsec, dq, dk, dv, scale, scale * _LOG2_E, 64 * 32,
+                    CENTER=True, num_warps=2, num_stages=2,
+                )
+            return dq, dk, dv
+
+        @_w8_attn_bwd_impl.register_fake
+        def _w8_attn_bwd_fake(
+            q: Tensor, k: Tensor, v: Tensor, oc: Tensor, do: Tensor, lse: Tensor, scale: float
+        ) -> tuple[Tensor, Tensor, Tensor]:
+            del oc, do, lse, scale
+            return (
+                torch.empty_like(q, memory_format=torch.contiguous_format),
+                torch.empty_like(k, memory_format=torch.contiguous_format),
+                torch.empty_like(v, memory_format=torch.contiguous_format),
+            )
+
+    if not hasattr(getattr(torch.ops, "flashrelay_train", None), "tile_masses"):
+
+        @torch.library.custom_op("flashrelay_train::tile_masses", mutates_args=())
+        def _tile_masses_impl(q: Tensor, k: Tensor, scale: float, center: bool) -> Tensor:
+            if (
+                q.ndim != 3
+                or k.ndim != 3
+                or q.shape[0] != k.shape[0]
+                or q.shape[1:] != (256, 32)
+                or k.shape[1:] != (1024, 32)
+                or q.device != k.device
+            ):
+                raise ValueError(f"tile_masses expects matching CUDA (M, 256, 32) and (M, 1024, 32), got {q.shape}/{k.shape}")
+            qc = q.contiguous()
+            kc = k.contiguous()
+            m = qc.shape[0]
+            out = torch.empty((m, 4), device=qc.device, dtype=torch.float32)
+            with torch.cuda.device(qc.device):
+                _tile_masses_kernel[(m,)](
+                    qc, kc, out, scale * _LOG2_E, 128, 128, CENTER_K=center, num_warps=4
+                )
+            return out
+
+        @_tile_masses_impl.register_fake
+        def _tile_masses_fake(q: Tensor, k: Tensor, scale: float, center: bool) -> Tensor:
+            del k, scale, center
+            return torch.empty((q.shape[0], 4), device=q.device, dtype=torch.float32)
+
+    if not hasattr(getattr(torch.ops, "flashrelay_train", None), "ln32_bwd"):
+
+        @torch.library.custom_op("flashrelay_train::ln32_bwd", mutates_args=())
+        def _ln32_bwd_impl(dy: Tensor, x: Tensor, w: Tensor, eps: float) -> tuple[Tensor, Tensor, Tensor]:
+            if x.shape[-1] != 128 or dy.shape != x.shape or w.shape != (128,) or dy.device != x.device or w.device != x.device:
+                raise ValueError(f"ln32_bwd expects matching CUDA (..., 128) tensors, got dy={dy.shape}, x={x.shape}, w={w.shape}")
+            dyc = dy.reshape(-1, 128).contiguous()
+            xc = x.reshape(-1, 128).contiguous()
+            m = xc.shape[0]
+            dx = torch.empty_like(xc)
+            dw = torch.zeros((128,), device=xc.device, dtype=torch.float32)
+            db = torch.zeros((128,), device=xc.device, dtype=torch.float32)
+            n_ctas = 256
+            rpc = max(16, ((m + n_ctas - 1) // n_ctas + 15) // 16 * 16)
+            grid = ((m + rpc - 1) // rpc,)
+            with torch.cuda.device(xc.device):
+                _ln32_bwd_1pass_kernel[grid](dyc, xc, w.contiguous(), dx, dw, db, eps, m, rpc, 128, 16, num_warps=4)
+            return dx.view_as(x), dw, db
+
+        @_ln32_bwd_impl.register_fake
+        def _ln32_bwd_fake(dy: Tensor, x: Tensor, w: Tensor, eps: float) -> tuple[Tensor, Tensor, Tensor]:
+            del dy, eps
+            return (
+                torch.empty_like(x, memory_format=torch.contiguous_format),
+                torch.empty_like(w, dtype=torch.float32, memory_format=torch.contiguous_format),
+                torch.empty_like(w, dtype=torch.float32, memory_format=torch.contiguous_format),
+            )
+
     _TILE_VJP_OP: Any = torch.ops.flashrelay_train.tile_vjp
+    _TILE_VJP_FAST_OP: Any = torch.ops.flashrelay_train.tile_vjp_fast
+    _W8_FWD_OP: Any = torch.ops.flashrelay_train.w8_attn_fwd
+    _W8_BWD_OP: Any = torch.ops.flashrelay_train.w8_attn_bwd
+    _TILE_MASSES_OP: Any = torch.ops.flashrelay_train.tile_masses
+    _LN32_BWD_OP: Any = torch.ops.flashrelay_train.ln32_bwd
+    _SDPA_OPS = _SDPA_OPS + (torch.ops.flashrelay_train.w8_attn_fwd.default,)
 
     class _TileGather(torch.autograd.Function):
         @staticmethod
-        def forward(ctx: Any, x: Tensor, ids: Tensor) -> Tensor:
+        def forward(ctx: Any, x: Tensor, ids: Tensor, exact_det: bool) -> Tensor:
             ctx.save_for_backward(ids)
+            ctx.exact_det = exact_det
             return torch.gather(x, 1, ids.unsqueeze(-1).expand(-1, -1, x.shape[2]))
 
         @staticmethod
-        def backward(ctx: Any, dy: Tensor) -> tuple[Tensor, None]:
+        def backward(ctx: Any, dy: Tensor) -> tuple[Tensor, None, None]:
             (ids,) = ctx.saved_tensors
-            return _TILE_VJP_OP(dy, ids), None
+            op = _TILE_VJP_OP if ctx.exact_det else _TILE_VJP_FAST_OP
+            return op(dy, ids), None, None
+
+    class _W8FlashAttn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, q: Tensor, k: Tensor, v: Tensor, scale: float) -> Tensor:
+            out, oc, lse = _W8_FWD_OP(q, k, v, scale)
+            ctx.save_for_backward(q, k, v, oc, lse)
+            ctx.scale = scale
+            return out
+
+        @staticmethod
+        def backward(ctx: Any, do: Tensor) -> tuple[Tensor, Tensor, Tensor, None]:
+            q, k, v, oc, lse = ctx.saved_tensors
+            dq, dk, dv = _W8_BWD_OP(q, k, v, oc, do, lse, ctx.scale)
+            return dq, dk, dv, None
+
+    class _FastLN32Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, x: Tensor, w_eff: Tensor, b: Tensor, eps: float) -> Tensor:
+            ctx.save_for_backward(x, w_eff)
+            ctx.eps = eps
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                y = F.layer_norm(x.float(), (128,), w_eff.float(), b.float(), eps)
+            return y.to(x.dtype)
+
+        @staticmethod
+        def backward(ctx: Any, dy: Tensor) -> tuple[Tensor, Tensor, Tensor, None]:
+            x, w_eff = ctx.saved_tensors
+            dx, dw, db = _LN32_BWD_OP(dy, x, w_eff, ctx.eps)
+            return dx, dw, db, None
 
 
 def tile_gather(x: Tensor, ids: Tensor) -> Tensor:
-    """Exact first derivative for FlashRelay's BF16 four-donor tile gather on CUDA."""
+    """Fast coalesced first derivative for FlashRelay's BF16 four-donor tile gather on CUDA."""
     if (
         _HAS_TRITON_TILE_GATHER
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.requires_grad
         and torch.is_grad_enabled()
-        and x.shape[1] in (16, 36)
+        and x.shape[1] in (4, 16, 36)
         and x.shape[2] in (6144, 8192)
         and ids.shape == (x.shape[0], 4 * x.shape[1])
         and ids.dtype == torch.int64
     ):
-        return _TileGather.apply(x, ids)
+        exact_det = torch.are_deterministic_algorithms_enabled()
+        if (not exact_det) or (x.shape[1] in (16, 36) and x.shape[0] <= 32):
+            return _TileGather.apply(x, ids, exact_det)
     return torch.gather(x, 1, ids.unsqueeze(-1).expand(-1, -1, x.shape[2]))
 
 
@@ -197,8 +644,7 @@ def _tile_gather(x: Tensor, ids: Tensor) -> Tensor:
         and x.dtype == torch.bfloat16
         and torch.is_grad_enabled()
         and x.requires_grad
-        and torch.are_deterministic_algorithms_enabled()
-        and x.shape[0] <= 32
+        and x.shape[0] <= 48
     ):
         return tile_gather(x, ids)
     return torch.gather(x, 1, ids.unsqueeze(-1).expand(-1, -1, x.shape[2]))
@@ -354,16 +800,22 @@ def _rms_cond_nchw(x: Tensor) -> Tensor:
     return y.to(x.dtype)
 
 
+def _qk_bound_norm_pair(qk: Tensor) -> tuple[Tensor, Tensor]:
+    """Per-token, per-head bounded Q/K content normalization returning (q_all, k_all) without 448-ch cat."""
+    with torch.amp.autocast(device_type=qk.device.type, enabled=False):
+        qkf = qk.float().view(*qk.shape[:-1], 8, 24)
+        m2 = qkf.square().mean(dim=-1, keepdim=True)
+        inv = _SQRT_2 * torch.rsqrt(1.0 + m2)
+        qk_hat = (qkf * inv).reshape_as(qk).to(qk.dtype)
+    return qk_hat.split((96, 96), dim=-1)
+
+
 def _qk_bound_norm(qkvg: Tensor) -> Tensor:
     """Per-token, per-head bounded Q/K content normalization before Fourier concat and IET routing."""
     qk = qkvg[..., :192]
     vg = qkvg[..., 192:]
-    with torch.amp.autocast(device_type=qkvg.device.type, enabled=False):
-        qkf = qk.float().view(*qk.shape[:-1], 8, 24)
-        m2 = qkf.square().mean(dim=-1, keepdim=True)
-        inv = _SQRT_2 * torch.rsqrt(1.0 + m2)
-        qk_hat = (qkf * inv).reshape_as(qk).to(qkvg.dtype)
-    return torch.cat((qk_hat, vg), dim=-1)
+    q_all, k_all = _qk_bound_norm_pair(qk)
+    return torch.cat((q_all, k_all, vg), dim=-1)
 
 
 def _pos_bound_gain(g: Tensor) -> Tensor:
@@ -377,18 +829,18 @@ def _tail_act(x: Tensor, linear_blend: float) -> Tensor:
     return (1.0 - linear_blend) * F.gelu(x) + linear_blend * x
 
 
-def _apply_smooth_q_w32(qkvg: Tensor, y: Tensor, gate_lin: nn.Linear, head_idx: int) -> Tensor:
+def _apply_smooth_q_w32(q_all: Tensor, y: Tensor, gate_lin: nn.Linear, head_idx: int) -> Tensor:
     """Blend one non-shifted W32 head's queries with its mirror-padded 32x32 window mean."""
-    bsz, h, w, _ = qkvg.shape
+    bsz, h, w, _ = q_all.shape
     c0 = head_idx * 24
     c1 = c0 + 24
-    q_h = qkvg[..., c0:c1]
+    q_h = q_all[..., c0:c1]
     pb = (-h) % 32
     pr = (-w) % 32
     q_pad = _mirror_pad_bhwc(q_h, 0, pb, 0, pr) if (pb or pr) else q_h
     hp, wp = q_pad.shape[1], q_pad.shape[2]
     nh, nw = hp // 32, wp // 32
-    with torch.amp.autocast(device_type=qkvg.device.type, enabled=False):
+    with torch.amp.autocast(device_type=q_all.device.type, enabled=False):
         q_bar = q_pad.float().view(bsz, nh, 32, nw, 32, 24).mean(dim=(2, 4))
         q_bar_full = (
             q_bar.unsqueeze(2)
@@ -403,8 +855,8 @@ def _apply_smooth_q_w32(qkvg: Tensor, y: Tensor, gate_lin: nn.Linear, head_idx: 
                 gate_lin.bias.float() if gate_lin.bias is not None else None,
             )
         )
-        q_new = ((1.0 - lam) * q_h.float() + lam * q_bar_full).to(qkvg.dtype)
-    return torch.cat((qkvg[..., :c0], q_new, qkvg[..., c1:]), dim=-1)
+        q_new = ((1.0 - lam) * q_h.float() + lam * q_bar_full).to(q_all.dtype)
+    return torch.cat((q_all[..., :c0], q_new, q_all[..., c1:]), dim=-1)
 
 
 def _schatten8_conv_norm(w: Tensor) -> Tensor:
@@ -455,6 +907,43 @@ def _spectral_bound_linear_weight(w_raw: Tensor, rho: float | Tensor) -> Tensor:
     return w_eff.to(w_raw.dtype)
 
 
+_COORD_CACHE: dict[tuple[torch.device, int, int], Tensor] = {}
+_AXIS_CACHE: dict[tuple[torch.device, int], Tensor] = {}
+
+
+def _norm_dev(dev: torch.device) -> torch.device:
+    if dev.type == "cuda" and dev.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _make_rect_coords(dev: torch.device, gh: int, gw: int) -> Tensor:
+    gy = torch.arange(gh, device=dev, dtype=torch.float32) - (gh - 1) * 0.5
+    gx = torch.arange(gw, device=dev, dtype=torch.float32) - (gw - 1) * 0.5
+    yy, xx = torch.meshgrid(gy, gx, indexing="ij")
+    return torch.stack((yy, xx), dim=-1).reshape(-1, 2).contiguous()
+
+
+def _get_rect_coords(dev: torch.device, gh: int, gw: int) -> Tensor:
+    dev = _norm_dev(dev)
+    t = _COORD_CACHE.get((dev, gh, gw))
+    if t is not None:
+        return t
+    return _make_rect_coords(dev, gh, gw)
+
+
+def _make_axis_vals(dev: torch.device, max_t: int) -> Tensor:
+    return torch.arange(-(max_t - 1), max_t, device=dev, dtype=torch.float32) * 16.0
+
+
+def _get_axis_vals(dev: torch.device, max_t: int) -> Tensor:
+    dev = _norm_dev(dev)
+    t = _AXIS_CACHE.get((dev, max_t))
+    if t is not None:
+        return t
+    return _make_axis_vals(dev, max_t)
+
+
 class LayerNorm32(nn.LayerNorm):
     """Channel LayerNorm computed in FP32 and returned in the input dtype."""
 
@@ -462,6 +951,21 @@ class LayerNorm32(nn.LayerNorm):
         super().__init__(dim, eps=eps)
 
     def forward(self, x: Tensor) -> Tensor:
+        if (
+            _cuda_bf16_triton_ok(x.device)
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] == 128
+            and x.numel() >= 4096 * 128
+            and self.weight is not None
+            and self.bias is not None
+            and torch.is_grad_enabled()
+            and (x.requires_grad or self.weight.requires_grad or self.bias.requires_grad)
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                w_f = self.weight.float()
+                b_f = self.bias.float()
+            return _FastLN32Fn.apply(x, w_f, b_f, self.eps)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             y = F.layer_norm(
                 x.float(),
@@ -533,11 +1037,7 @@ class StationaryFourierPos2D(nn.Module):
     def factors_rect(self, wh: int | None = None, ww: int | None = None) -> tuple[Tensor, Tensor]:
         gh = self.wh if wh is None else wh
         gw = self.ww if ww is None else ww
-        dev = self.frequency.device
-        gy = torch.arange(gh, device=dev, dtype=torch.float32) - (gh - 1) * 0.5
-        gx = torch.arange(gw, device=dev, dtype=torch.float32) - (gw - 1) * 0.5
-        yy, xx = torch.meshgrid(gy, gx, indexing="ij")
-        coords = torch.stack((yy, xx), dim=-1).reshape(-1, 2)
+        coords = _get_rect_coords(self.frequency.device, gh, gw)
         return self._eval(coords, coords)
 
 
@@ -636,7 +1136,7 @@ class BifocalBlock(nn.Module):
             return 1.0 + span * torch.tanh((g - 1.0) / span)
         return g
 
-    def _project_qkvg(self, y: Tensor) -> Tensor:
+    def _project_qkvg_split(self, y: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         if self.wn_gain is None:
             qkvg = self.qkvg(y)
         else:
@@ -648,19 +1148,69 @@ class BifocalBlock(nn.Module):
             w_gate = wf[320:448] * (g[192:320] / torch.linalg.vector_norm(wf[320:448], dim=1).clamp_min(1e-6)).unsqueeze(1)
             w_eff = torch.cat((w_qk, wf[192:320], w_gate), dim=0).to(w.dtype)
             qkvg = F.linear(y, w_eff, self.qkvg.bias)
-        return _qk_bound_norm(qkvg) if self.qk_norm else qkvg
+        qk, v_all, gate = qkvg.split((192, 128, 128), dim=-1)
+        if self.qk_norm:
+            q_all, k_all = _qk_bound_norm_pair(qk)
+        else:
+            q_all, k_all = qk.split((96, 96), dim=-1)
+        return q_all, k_all, v_all, gate
+
+    def _project_qkvg(self, y: Tensor) -> Tensor:
+        q_all, k_all, v_all, gate = self._project_qkvg_split(y)
+        return torch.cat((q_all, k_all, v_all, gate), dim=-1)
+
+    def _sdpa_flat(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        n, h, lq, d = q.shape
+        lk = k.shape[2]
+        if (
+            q.is_cuda
+            and h > 1
+            and (n * h) <= 65535
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            out = F.scaled_dot_product_attention(
+                q.reshape(n * h, 1, lq, d),
+                k.reshape(n * h, 1, lk, d),
+                v.reshape(n * h, 1, lk, d),
+                scale=self.scale,
+            )
+            return out.reshape(n, h, lq, d)
+        return F.scaled_dot_product_attention(q, k, v, scale=self.scale)
 
     def attention(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         if not self.training:
             return F.scaled_dot_product_attention(q, k, v, scale=self.scale)
 
+        if (
+            _cuda_bf16_triton_ok(q.device)
+            and q.device == k.device
+            and q.device == v.device
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and q.shape[2] == 64
+            and k.shape[2] == 64
+            and q.shape[3] == 32
+            and k.shape[3] == 32
+            and v.shape[3] == 32
+            and torch.is_grad_enabled()
+            and (q.requires_grad or k.requires_grad or v.requires_grad)
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            n, h, _, _ = q.shape
+            out = _W8FlashAttn.apply(
+                q.reshape(n * h, 64, 32),
+                k.reshape(n * h, 64, 32),
+                v.reshape(n * h, 64, 32),
+                self.scale,
+            )
+            return out.reshape(n, h, 64, 32)
+
         # Center keys and values per head over each window to keep SDPA backward well-conditioned.
         dtype = torch.float64 if k.dtype == torch.float64 else torch.float32
         k_mean = k.mean(dim=-2, keepdim=True, dtype=dtype)
         v_mean = v.mean(dim=-2, keepdim=True, dtype=dtype)
-        centered = F.scaled_dot_product_attention(
-            q, (k - k_mean).to(k.dtype), (v - v_mean).to(v.dtype), scale=self.scale
-        )
+        centered = self._sdpa_flat(q, (k - k_mean).to(k.dtype), (v - v_mean).to(v.dtype))
         return (centered + v_mean).to(centered.dtype)
 
     def _attend_near(self, q_c: Tensor, k_c: Tensor, v: Tensor, h: int, w: int) -> Tensor:
@@ -688,7 +1238,118 @@ class BifocalBlock(nn.Module):
             out = out[:, pt : pt + h, pl : pl + w, :]
         return out
 
+    def _attend_far_shifted_compact(self, q_c: Tensor, k_c: Tensor, v: Tensor, h: int, w: int) -> Tensor:
+        """Exact compact shifted W32 attention: keeps full reflected K/V windows, evaluates only valid Q rows."""
+        bsz = q_c.shape[0]
+        nf_h = self.n_far
+        kv_pad = _mirror_pad_bhwc(torch.cat((k_c, v), dim=-1), 16, 16, 16, 16)
+        kp, vp = kv_pad.split((nf_h * 24, nf_h * 32), dim=-1)
+        hp, wp = kp.shape[1], kp.shape[2]
+        nh, nw = hp // 32, wp // 32
+        mw, mh = nw - 2, nh - 2
+
+        assert self.far_pos is not None
+        pq, pk = self.far_pos.factors_rect(32, 32)
+        pq = pq.to(q_c.dtype)
+        pk = pk.to(k_c.dtype)
+
+        kw = kp.view(bsz, nh, 32, nw, 32, nf_h, 24).permute(0, 1, 3, 5, 2, 4, 6).reshape(bsz, nh, nw, nf_h, 1024, 24)
+        vw = vp.view(bsz, nh, 32, nw, 32, nf_h, 32).permute(0, 1, 3, 5, 2, 4, 6).reshape(bsz, nh, nw, nf_h, 1024, 32)
+        kf = torch.cat((kw, pk.view(1, 1, 1, nf_h, 1024, 8).expand(bsz, nh, nw, -1, -1, -1)), dim=-1)
+
+        dtype = torch.float64 if kf.dtype == torch.float64 else torch.float32
+        km = kf.mean(dim=-2, keepdim=True, dtype=dtype)
+        vm = vw.mean(dim=-2, keepdim=True, dtype=dtype)
+        kc = (kf - km).to(kf.dtype)
+        vc = (vw - vm).to(vw.dtype)
+
+        q4 = q_c.view(bsz, h, w, nf_h, 24)
+        pq2 = pq.view(1, nf_h, 32, 32, 8)
+
+        def _sdpa_c(q_b: Tensor, k_b: Tensor, v_b: Tensor, vm_b: Tensor) -> Tensor:
+            out = self._sdpa_flat(q_b, k_b, v_b)
+            return (out + vm_b).to(q_b.dtype)
+
+        q_tl = torch.cat((q4[:, :16, :16].permute(0, 3, 1, 2, 4).reshape(bsz, nf_h, 256, 24), pq2[:, :, 16:, 16:].reshape(1, nf_h, 256, 8).expand(bsz, -1, -1, -1)), -1)
+        q_tr = torch.cat((q4[:, :16, w - 16 :].permute(0, 3, 1, 2, 4).reshape(bsz, nf_h, 256, 24), pq2[:, :, 16:, :16].reshape(1, nf_h, 256, 8).expand(bsz, -1, -1, -1)), -1)
+        q_bl = torch.cat((q4[:, h - 16 :, :16].permute(0, 3, 1, 2, 4).reshape(bsz, nf_h, 256, 24), pq2[:, :, :16, 16:].reshape(1, nf_h, 256, 8).expand(bsz, -1, -1, -1)), -1)
+        q_br = torch.cat((q4[:, h - 16 :, w - 16 :].permute(0, 3, 1, 2, 4).reshape(bsz, nf_h, 256, 24), pq2[:, :, :16, :16].reshape(1, nf_h, 256, 8).expand(bsz, -1, -1, -1)), -1)
+        q_cor = torch.cat((q_tl, q_tr, q_bl, q_br), dim=0)
+        k_cor = torch.cat((kc[:, 0, 0], kc[:, 0, nw - 1], kc[:, nh - 1, 0], kc[:, nh - 1, nw - 1]), dim=0)
+        v_cor = torch.cat((vc[:, 0, 0], vc[:, 0, nw - 1], vc[:, nh - 1, 0], vc[:, nh - 1, nw - 1]), dim=0)
+        vm_cor = torch.cat((vm[:, 0, 0], vm[:, 0, nw - 1], vm[:, nh - 1, 0], vm[:, nh - 1, nw - 1]), dim=0)
+        o_tl, o_tr, o_bl, o_br = _sdpa_c(q_cor, k_cor, v_cor, vm_cor).split(bsz, dim=0)
+
+        q_top = torch.cat((q4[:, :16, 16 : w - 16].view(bsz, 16, mw, 32, nf_h, 24).permute(0, 2, 4, 1, 3, 5).reshape(bsz * mw, nf_h, 512, 24), pq2[:, :, 16:, :].reshape(1, nf_h, 512, 8).expand(bsz * mw, -1, -1, -1)), -1)
+        q_bot = torch.cat((q4[:, h - 16 :, 16 : w - 16].view(bsz, 16, mw, 32, nf_h, 24).permute(0, 2, 4, 1, 3, 5).reshape(bsz * mw, nf_h, 512, 24), pq2[:, :, :16, :].reshape(1, nf_h, 512, 8).expand(bsz * mw, -1, -1, -1)), -1)
+        q_lft = torch.cat((q4[:, 16 : h - 16, :16].view(bsz, mh, 32, 16, nf_h, 24).permute(0, 1, 4, 2, 3, 5).reshape(bsz * mh, nf_h, 512, 24), pq2[:, :, :, 16:].reshape(1, nf_h, 512, 8).expand(bsz * mh, -1, -1, -1)), -1)
+        q_rgt = torch.cat((q4[:, 16 : h - 16, w - 16 :].view(bsz, mh, 32, 16, nf_h, 24).permute(0, 1, 4, 2, 3, 5).reshape(bsz * mh, nf_h, 512, 24), pq2[:, :, :, :16].reshape(1, nf_h, 512, 8).expand(bsz * mh, -1, -1, -1)), -1)
+        q_edg = torch.cat((q_top, q_bot, q_lft, q_rgt), dim=0)
+        k_edg = torch.cat((
+            kc[:, 0, 1 : nw - 1].reshape(bsz * mw, nf_h, 1024, 32),
+            kc[:, nh - 1, 1 : nw - 1].reshape(bsz * mw, nf_h, 1024, 32),
+            kc[:, 1 : nh - 1, 0].reshape(bsz * mh, nf_h, 1024, 32),
+            kc[:, 1 : nh - 1, nw - 1].reshape(bsz * mh, nf_h, 1024, 32),
+        ), dim=0)
+        v_edg = torch.cat((
+            vc[:, 0, 1 : nw - 1].reshape(bsz * mw, nf_h, 1024, 32),
+            vc[:, nh - 1, 1 : nw - 1].reshape(bsz * mw, nf_h, 1024, 32),
+            vc[:, 1 : nh - 1, 0].reshape(bsz * mh, nf_h, 1024, 32),
+            vc[:, 1 : nh - 1, nw - 1].reshape(bsz * mh, nf_h, 1024, 32),
+        ), dim=0)
+        vm_edg = torch.cat((
+            vm[:, 0, 1 : nw - 1].reshape(bsz * mw, nf_h, 1, 32),
+            vm[:, nh - 1, 1 : nw - 1].reshape(bsz * mw, nf_h, 1, 32),
+            vm[:, 1 : nh - 1, 0].reshape(bsz * mh, nf_h, 1, 32),
+            vm[:, 1 : nh - 1, nw - 1].reshape(bsz * mh, nf_h, 1, 32),
+        ), dim=0)
+        o_top, o_bot, o_lft, o_rgt = _sdpa_c(q_edg, k_edg, v_edg, vm_edg).split(
+            (bsz * mw, bsz * mw, bsz * mh, bsz * mh), dim=0
+        )
+
+        ni = bsz * mh * mw
+        q_int = torch.cat(
+            (q4[:, 16 : h - 16, 16 : w - 16].view(bsz, mh, 32, mw, 32, nf_h, 24).permute(0, 1, 3, 5, 2, 4, 6).reshape(ni, nf_h, 1024, 24),
+             pq.unsqueeze(0).expand(ni, -1, -1, -1)),
+            dim=-1,
+        )
+        o_int = _sdpa_c(
+            q_int,
+            kc[:, 1 : nh - 1, 1 : nw - 1].reshape(ni, nf_h, 1024, 32),
+            vc[:, 1 : nh - 1, 1 : nw - 1].reshape(ni, nf_h, 1024, 32),
+            vm[:, 1 : nh - 1, 1 : nw - 1].reshape(ni, nf_h, 1, 32),
+        )
+
+        top_strip = torch.cat((
+            o_tl.view(bsz, nf_h, 16, 16, 32).permute(0, 2, 3, 1, 4).reshape(bsz, 16, 16, nf_h * 32),
+            o_top.view(bsz, mw, nf_h, 16, 32, 32).permute(0, 3, 1, 4, 2, 5).reshape(bsz, 16, mw * 32, nf_h * 32),
+            o_tr.view(bsz, nf_h, 16, 16, 32).permute(0, 2, 3, 1, 4).reshape(bsz, 16, 16, nf_h * 32),
+        ), dim=2)
+        mid_strip = torch.cat((
+            o_lft.view(bsz, mh, nf_h, 32, 16, 32).permute(0, 1, 3, 4, 2, 5).reshape(bsz, mh * 32, 16, nf_h * 32),
+            o_int.view(bsz, mh, mw, nf_h, 32, 32, 32).permute(0, 1, 4, 2, 5, 3, 6).reshape(bsz, mh * 32, mw * 32, nf_h * 32),
+            o_rgt.view(bsz, mh, nf_h, 32, 16, 32).permute(0, 1, 3, 4, 2, 5).reshape(bsz, mh * 32, 16, nf_h * 32),
+        ), dim=2)
+        bot_strip = torch.cat((
+            o_bl.view(bsz, nf_h, 16, 16, 32).permute(0, 2, 3, 1, 4).reshape(bsz, 16, 16, nf_h * 32),
+            o_bot.view(bsz, mw, nf_h, 16, 32, 32).permute(0, 3, 1, 4, 2, 5).reshape(bsz, 16, mw * 32, nf_h * 32),
+            o_br.view(bsz, nf_h, 16, 16, 32).permute(0, 2, 3, 1, 4).reshape(bsz, 16, 16, nf_h * 32),
+        ), dim=2)
+        return torch.cat((top_strip, mid_strip, bot_strip), dim=1)
+
     def _attend_far(self, q_c: Tensor, k_c: Tensor, v: Tensor, h: int, w: int) -> Tensor:
+        if (
+            self.far_shift
+            and self.training
+            and q_c.is_cuda
+            and h >= 64
+            and w >= 64
+            and (h % 32 == 0)
+            and (w % 32 == 0)
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            return self._attend_far_shifted_compact(q_c, k_c, v, h, w)
+
         bsz = q_c.shape[0]
         nf_h = self.n_far
         sh = 16 if self.far_shift else 0
@@ -718,10 +1379,9 @@ class BifocalBlock(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         h, w = x.shape[1], x.shape[2]
         y = self.norm1(x)
-        qkvg = self._project_qkvg(y)
+        q_all, k_all, v_all, gate = self._project_qkvg_split(y)
         if self.smooth_q_gate is not None and self.smooth_q_far_head is not None:
-            qkvg = _apply_smooth_q_w32(qkvg, y, self.smooth_q_gate, self.n_near + self.smooth_q_far_head)
-        q_all, k_all, v_all, gate = qkvg.split((96, 96, 128, 128), dim=-1)
+            q_all = _apply_smooth_q_w32(q_all, y, self.smooth_q_gate, self.n_near + self.smooth_q_far_head)
         if self.n_far == 0:
             o = self._attend_near(q_all, k_all, v_all, h, w)
         else:
@@ -763,17 +1423,15 @@ def _fourier_local_and_axis(
         a = (amp_bound * torch.tanh(a_raw / amp_bound))[:, None, :]
         b = (amp_bound * torch.tanh(b_raw / amp_bound))[:, None, :]
 
-        g16 = torch.arange(16, device=dev, dtype=torch.float32) - 7.5
-        yy, xx = torch.meshgrid(g16, g16, indexing="ij")
-        loc = torch.stack((yy, xx), dim=-1).reshape(256, 2)
+        loc = _get_rect_coords(dev, 16, 16)
         ph = torch.einsum("nd,hcd->hnc", loc, freq)
         cl, sl = ph.cos(), ph.sin()
         sc = math.sqrt(float(far_pos.content))
         pq_loc = torch.cat((a * cl + b * sl, a * sl - b * cl), dim=-1) * sc
         pk_loc = torch.cat((cl, sl), dim=-1)
 
-        dy_vals = torch.arange(-(max_th - 1), max_th, device=dev, dtype=torch.float32) * 16.0
-        dx_vals = torch.arange(-(max_tw - 1), max_tw, device=dev, dtype=torch.float32) * 16.0
+        dy_vals = _get_axis_vals(dev, max_th)
+        dx_vals = _get_axis_vals(dev, max_tw)
         phy = dy_vals[None, :, None] * freq[:, None, :, 0]
         phx = dx_vals[None, :, None] * freq[:, None, :, 1]
         return pq_loc, pk_loc, phy.cos(), phy.sin(), phx.cos(), phx.sin()
@@ -874,13 +1532,11 @@ _SEED_OFFSETS_CACHE: dict[torch.device, Tensor] = {}
 
 
 def _get_seed_offsets(dev: torch.device) -> Tensor:
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
+    dev = _norm_dev(dev)
     t = _SEED_OFFSETS_CACHE.get(dev)
-    if t is None:
-        t = torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
-        _SEED_OFFSETS_CACHE[dev] = t
-    return t
+    if t is not None:
+        return t
+    return torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
 
 
 @torch.no_grad()
@@ -944,6 +1600,30 @@ def _compute_tile_masses(q_full: Tensor, k_full: Tensor, scale: float, chunk_til
     return masses
 
 
+@torch.no_grad()
+def _compute_tile_masses_raw(q_full: Tensor, k_full: Tensor, scale: float, *, center: bool) -> Tensor:
+    if (
+        _cuda_bf16_triton_ok(q_full.device)
+        and torch.backends.cuda.matmul.allow_tf32
+        and q_full.device == k_full.device
+        and q_full.shape[0] == k_full.shape[0]
+        and q_full.shape[1] == 256
+        and q_full.shape[2] == 32
+        and k_full.shape[1] == 1024
+        and k_full.shape[2] == 32
+        and q_full.dtype == torch.bfloat16
+        and k_full.dtype == torch.bfloat16
+        and not torch.are_deterministic_algorithms_enabled()
+    ):
+        return _TILE_MASSES_OP(q_full, k_full, scale, center)
+    with torch.autocast(device_type=q_full.device.type, enabled=False) if center else nullcontext():
+        keys = k_full
+        if center:
+            keys = keys.float()
+            keys = keys - keys.mean(dim=1, keepdim=True)
+        return _compute_tile_masses(q_full, keys.view(q_full.shape[0], 4, 256, 32), scale)
+
+
 def _attend_far_iet(
     blk: BifocalBlock,
     q_c: Tensor,
@@ -1000,14 +1680,9 @@ def _attend_far_iet(
     out_seed_state = seed_state
     if role == "seed":
         stable = blk.training or torch.is_autocast_enabled(q_full.device.type)
-        with torch.autocast(device_type=q_full.device.type, enabled=False) if stable else nullcontext():
-            keys = k_full.squeeze(1)
-            if stable:
-                keys = keys.float()
-                keys = keys - keys.mean(dim=1, keepdim=True)
-            masses = _compute_tile_masses(
-                q_full.squeeze(1), keys.view(bn * nt, 4, 256, 32), blk.scale
-            ).reshape(bsz, nf, nt, 4)
+        masses = _compute_tile_masses_raw(
+            q_full.squeeze(1), k_full.squeeze(1), blk.scale, center=stable
+        ).reshape(bsz, nf, nt, 4)
         out_seed_state = (tile_ids, masses)
 
     out = out.view(bsz, nf, th, tw, 16, 16, 32).permute(0, 2, 4, 3, 5, 1, 6).reshape(bsz, hp, wp, nf * 32)
@@ -1025,8 +1700,7 @@ def _run_iet_block(
 ) -> tuple[Tensor, tuple[Tensor, Tensor] | None, Tensor]:
     h, w = x.shape[1], x.shape[2]
     y = blk.norm1(x)
-    qkvg = blk._project_qkvg(y)
-    q_all, k_all, v_all, gate = qkvg.split((96, 96, 128, 128), dim=-1)
+    q_all, k_all, v_all, gate = blk._project_qkvg_split(y)
     qn_d, qf_d = blk.n_near * 24, blk.n_far * 24
     vn_d, vf_d = blk.n_near * 32, blk.n_far * 32
     q_n, q_f = q_all.split((qn_d, qf_d), dim=-1)
@@ -1056,10 +1730,10 @@ def _route_iet_no_grad(
     bsz, h, w, _ = x.shape
     nf = blk.n_far
     y = blk.norm1(x)
-    qkvg = blk._project_qkvg(y)
+    q_all, k_all, _, _ = blk._project_qkvg_split(y)
     qn_d, qf_d = blk.n_near * 24, nf * 24
-    q_c = qkvg[..., qn_d : qn_d + qf_d]
-    k_c = qkvg[..., 96 + qn_d : 96 + qn_d + qf_d]
+    q_c = q_all[..., qn_d : qn_d + qf_d]
+    k_c = k_all[..., qn_d : qn_d + qf_d]
 
     pt, pb, pl, pr = _iet_pad_to_16(h, w)
     if pt or pb or pl or pr:
@@ -1086,12 +1760,9 @@ def _route_iet_no_grad(
         pk_rot = _rotate_pk_tiles(pk_loc, cy, sy, cx, sx, tile_ids, th, tw).to(k_sel.dtype)
         q_full = torch.cat((q_t, pq_exp), dim=-1).reshape(bn * nt, 256, 32)
         k_full = torch.cat((k_sel, pk_rot), dim=-1).reshape(bn * nt, 1024, 32)
-        with torch.autocast(device_type=q_full.device.type, enabled=False):
-            keys = k_full.float()
-            keys = keys - keys.mean(dim=1, keepdim=True)
-            masses = _compute_tile_masses(q_full.float(), keys.view(bn * nt, 4, 256, 32), blk.scale).reshape(
-                bsz, nf, nt, 4
-            )
+        masses = _compute_tile_masses_raw(q_full, k_full, blk.scale, center=True).reshape(
+            bsz, nf, nt, 4
+        )
         return (tile_ids, masses), tile_ids
     if role == "explore":
         assert seed_state is not None
@@ -1559,6 +2230,22 @@ class BoundedLayerNorm32(LayerNorm32):
         return 1.0 + span * torch.tanh((wf - 1.0) / span)
 
     def forward(self, x: Tensor) -> Tensor:
+        if (
+            _cuda_bf16_triton_ok(x.device)
+            and x.dtype == torch.bfloat16
+            and x.shape[-1] == 128
+            and x.numel() >= 4096 * 128
+            and self.weight is not None
+            and self.bias is not None
+            and torch.is_grad_enabled()
+            and (x.requires_grad or self.weight.requires_grad or self.bias.requires_grad)
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                w_eff = self.effective_weight()
+                assert w_eff is not None
+                b_f = self.bias.float()
+            return _FastLN32Fn.apply(x, w_eff, b_f, self.eps)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             w_eff = self.effective_weight()
             y = F.layer_norm(
@@ -1948,7 +2635,7 @@ class FlashRelay(nn.Module):
     @property
     def compile_cache_key_tag(self) -> str:
         suffix = "triton-" if _HAS_TRITON_TILE_GATHER else ""
-        return f"flashrelay-{self.schema}-{suffix}" + ("check" if self.use_check else "full")
+        return f"flashrelay-{self.schema}-opt-{suffix}" + ("check" if self.use_check else "full")
 
     def prepare_for_compile(
         self,
@@ -1957,9 +2644,22 @@ class FlashRelay(nn.Module):
         input_dtype: torch.dtype | None = None,
     ) -> None:
         """Prewarm static device tables before torch.compile or CUDA Graph capture."""
-        del input_shape, input_dtype
-        if self.mean.is_cuda:
-            _get_seed_offsets(self.mean.device)
+        del input_dtype
+        if self.mean.is_cuda and not torch.compiler.is_compiling():
+            dev = _norm_dev(self.mean.device)
+            _cuda_bf16_triton_ok(dev)
+            with torch.inference_mode(False), torch.no_grad():
+                _SEED_OFFSETS_CACHE[dev] = torch.tensor(_SEED_OFFSETS, device=dev, dtype=torch.long)
+                for gh, gw in ((8, 8), (16, 16), (32, 32)):
+                    _COORD_CACHE[(dev, gh, gw)] = _make_rect_coords(dev, gh, gw)
+                axis_lens: set[int] = {4, 6, 8}
+                if input_shape is not None and len(input_shape) >= 4:
+                    h_t = (int(input_shape[-2]) + 1) // 2
+                    w_t = (int(input_shape[-1]) + 1) // 2
+                    axis_lens.add(max(1, (h_t + 15) // 16))
+                    axis_lens.add(max(1, (w_t + 15) // 16))
+                for max_t in sorted(axis_lens):
+                    _AXIS_CACHE[(dev, max_t)] = _make_axis_vals(dev, max_t)
 
     def _load_from_state_dict(
         self,

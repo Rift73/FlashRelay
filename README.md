@@ -130,13 +130,13 @@ $$B(u,\, v + \Delta) = \sum_{f=1}^{4} \Big[\, a_f \cos\!\big(\omega_f^\top (u - 
 
 ---
 
-## 3  Training Stability, Deterministic Triton Speedup & Export Folding
+## 3  Training Stability, Built-In Triton Speedups & Export Folding
 
 Long super-resolution training runs (especially GAN fine-tuning) fail in two classic ways: low-fan-in structural parameters move too slowly under a shared learning rate, while unbounded normalization gains and convolutions slowly inflate gradients over tens of thousands of steps. FlashRelay handles both **at training time only**, then folds everything away losslessly for deployment:
 
 - **SlowGain ×4:** Low-fan-in structural parameters (`3×3` depthwise convolutions, far Fourier wave amplitudes, and `stem_full`) are stored at `1/4` scale and multiplied by `4` on the fly ($W_{\text{eff}} = 4 W_{\text{opt}}$), letting them train cleanly under one uniform AdamW learning rate.
 - **Smooth positive gain bounds & spectral caps:** LayerNorm weights and Q/K/Gate weight norms are smoothly bounded inside $(0.1,\, 2.5)$ with $f(1) = 1$ and $f'(1) = 1$, alongside training-time Schatten-8 spectral caps ($\rho = 2.0 / 4.0 / 6.0 / 8.0$) and ink-command DC attenuation.
-- **Built-in exact deterministic Triton backward:** During deterministic CUDA BF16 training on calibrated tile-routed shapes, the 4-donor far-attention K/V tile gather automatically uses a built-in Triton backward kernel (`flashrelay_train::tile_vjp`) that reproduces PyTorch's deterministic CUDA accumulation order **word-for-word** (verified: `0` differing bits across outputs, loss, input gradients, and all `1,199` trainable parameter gradient tensors under `torch.compile(mode="default", fullgraph=True)` on `B4 LQ128`), cutting warmed compiled step time by roughly 3× with zero change to forward math or checkpoint keys. On CPU, FP32, or systems without Triton, it falls back seamlessly to PyTorch.
+- **Built-in CUDA BF16 training accelerations & deterministic fallback:** On Ampere+ CUDA GPUs during BF16 training, FlashRelay automatically accelerates centered W8 attention, online-LSE tile-mass routing, single-pass `LayerNorm32` backward, coalesced four-donor tile-gather backward, and exact compact shifted W32 attention inside the single self-contained file — cutting compiled CUDA-graph step time by **~22–23%** (`B8A2` / `B8A1`, `LQ=128`, `max-autotune-no-cudagraphs`) while lowering reserved VRAM and preserving exact `[312, 0, 0]` checkpoint keys. Under `deterministic=True`, it automatically falls back to the exact reference paths (retaining the word-exact deterministic Triton tile-gather reduction `flashrelay_train::tile_vjp` on calibrated tile shapes); on CPU, FP32 eval, or systems without Triton, it falls back seamlessly to PyTorch.
 - **Non-mutating lossless export folding:** Calling `deploy = model.eval().prepare_for_export()` on a CPU FP32 eval model returns a fresh deep-copied, frozen FP32 inference copy (`FoldedFlashRelay`) with every SlowGain factor, gain bound, spectral cap, ATD gain, Q/K/Gate row norm, merged luma head, and materialized color-command kernel folded into plain static tensors. Keep raw unfused checkpoints for training and resuming; folded weights are rejected if loaded back into a trainable model.
 
 ---
@@ -145,7 +145,7 @@ Long super-resolution training runs (especially GAN fine-tuning) fail in two cla
 
 ### PyTorch and `traiNNer`
 
-[flashrelay_arch.py](flashrelay_arch.py) is a **single self-contained file** requiring only PyTorch (plus optional Triton on CUDA for faster deterministic BF16 training). Placing it in `traiNNer/archs/` automatically registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` (`network_g: { type: flashrelay, scale: 2, use_check: false }`):
+[flashrelay_arch.py](flashrelay_arch.py) is a **single self-contained file** requiring only PyTorch (plus optional Triton on CUDA for accelerated BF16 training). Placing it in `traiNNer/archs/` automatically registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` (`network_g: { type: flashrelay, scale: 2, use_check: false }`):
 
 ```python
 import torch
