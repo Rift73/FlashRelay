@@ -1735,10 +1735,15 @@ def _route_iet_no_grad(
     seed_state: tuple[Tensor, Tensor] | None,
 ) -> tuple[tuple[Tensor, Tensor] | None, Tensor]:
     """Compute IET tile IDs (and seed donor masses) without running full block attention/FFN."""
-    bsz, h, w, _ = x.shape
+    bsz, h, w, dim = x.shape
     nf = blk.n_far
-    y = blk.norm1(x)
+    # LayerNorm and projection are tokenwise. Route in 2D so AOTAutograd
+    # cannot merge their tuple outputs with the checkpointed 4D path:
+    # the LayerNorm statistics and V/gate must be recomputed in backward.
+    y = blk.norm1(x.reshape(-1, dim))
     q_all, k_all, _, _ = blk._project_qkvg_split(y)
+    q_all = q_all.view(bsz, h, w, -1)
+    k_all = k_all.view(bsz, h, w, -1)
     qn_d, qf_d = blk.n_near * 24, nf * 24
     q_c = q_all[..., qn_d : qn_d + qf_d]
     k_c = k_all[..., qn_d : qn_d + qf_d]
