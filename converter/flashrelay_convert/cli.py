@@ -13,8 +13,16 @@ import tempfile
 from typing import Any
 
 from . import UserError, __version__
-from .checkpoint import detect, read_state
-from .engine import MAX_AUX_STREAMS, OUTPUT, build_engine, gpu_name, gpu_names, input_name
+from .checkpoint import detect_family, read_state
+from .engine import (
+    OUTPUT,
+    build_engine,
+    family_from_manifest,
+    gpu_name,
+    gpu_names,
+    input_name,
+    max_aux_streams_for_family,
+)
 from .image import read_image
 from .onnx_export import STATIC_SIZE, export_onnx, read_manifest
 from .sizes import ALIGNMENT, parse_size, size_text
@@ -94,14 +102,16 @@ def sidecar_contents(
     check: dict[str, Any] | None,
 ) -> dict[str, Any]:
     spec = manifest["specialization"]
+    family = family_from_manifest(manifest)
     return {
         "tool": f"flashrelay-convert {__version__}",
-        "model": "flashrelay",
+        "model": family,
         "schema": manifest.get("schema"),
         "backend_revision": manifest.get("backend_revision"),
-        "topology": manifest.get("structure", {}).get("topology"),
+        "topology": manifest.get("structure", {}).get("topology")
+        or manifest.get("structure", {}).get("wiring"),
         "scale": spec["scale"],
-        "max_aux_streams": MAX_AUX_STREAMS,
+        "max_aux_streams": max_aux_streams_for_family(family),
         "plugins": "embedded (requires IRuntime::setEngineHostCodeAllowed(true) / runtime.engine_host_code_allowed = True)",
         "input": {
             "name": input_name(spec),
@@ -310,15 +320,17 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         onnx_bytes = args.input.read_bytes()
         manifest = read_manifest(onnx_bytes)
         spec = manifest["specialization"]
+        family = family_from_manifest(manifest)
         scale = int(spec["scale"])
         args.size = (int(spec["height"]), int(spec["width"]))
         base_name = model_name(args.input.stem)
+        print(f"Model: {family} {scale}x ({args.input.name})")
     else:
         state, state_key_used = read_state(args.input, args.state_key)
-        scale = detect(state)
+        family, scale = detect_family(state)
         base_name = args.input.stem
         key_note = f", key {state_key_used!r}" if state_key_used else ""
-        print(f"Model: FlashRelay {scale}x ({args.input.name}{key_note})")
+        print(f"Model: {family} {scale}x ({args.input.name}{key_note})")
 
     if args.test is not None:
         pixels, _ = read_image(args.test)

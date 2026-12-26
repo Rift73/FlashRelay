@@ -1,6 +1,6 @@
 # FlashRelay: Fast, High-Fidelity 2× Image Super-Resolution
 
-Rift73 | Technical guide & architecture overview | Updated 25 December 2026
+Rift73 | Technical guide & architecture overview | Updated 26 December 2026
 
 [Typeset paper (PDF)](FlashRelay.pdf) · [Research compendium (PDF)](research.pdf) · [Architecture (`flashrelay_arch.py`)](flashrelay_arch.py) · [TensorRT converter](converter/README.md) · [License](LICENSE)
 
@@ -8,7 +8,10 @@ Rift73 | Technical guide & architecture overview | Updated 25 December 2026
 
 ### What is FlashRelay?
 
-**FlashRelay** is a 2× single-image super-resolution Transformer built to recover crisp line art, fine halftone and screentone patterns, and smooth tonal gradients — while running fast enough for real-time use (**12.22 ms** median per `576×576 → 1152×1152` frame on an RTX 5090 in TensorRT 11.4, with **8.81M** trainable / **8.80M** export-folded parameters).
+**FlashRelay** is a 2× single-image super-resolution Transformer architecture organized into **two specialized model families** sharing the same 46-block dual-origin PixelUnshuffle-2 (`PU2`) backbone, W8+W32 bifocal attention, 9 tile-routed Flash-IET blocks, 64-slot regional Flash-ATD dictionary, and 13-block G5 multi-tap synthesis stage — all inside one self-contained [`flashrelay_arch.py`](flashrelay_arch.py):
+
+- **`flashrelay_details`** (`FlashRelayDetails`, schema `[312, 0, 0]`, **8.81M** trainable / **8.80M** folded params): adds a paired dual-origin tail, 2 private exit refinement blocks, a 48-channel gated Haar luma detail head, and primary-origin chroma-anchored opponent color transport (**12.22 ms** median per `576×576 → 1152×1152` frame on RTX 5090 in TensorRT 11.4).
+- **`flashrelay_denoise`** (`FlashRelayDenoise`, schema `[12, 0, 0]`, **8.53M** trainable / **8.51M** folded params): adds 2 joint synthesis refinement blocks feeding a single native-lattice contour decoder (`ContourHead`) with direct affine-locked luminance and signed opponent-chroma transport tailored for clean denoising and artifact suppression.
 
 Super-resolution models usually run into four hard trade-offs:
 - Running attention on every individual pixel is accurate, but far too slow.
@@ -45,18 +48,14 @@ Instead of predicting an entire upscaled image from scratch, FlashRelay starts f
 
 $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 
-| Property | Specification |
-|---|---|
-| Factory / scale | `flashrelay(scale=2, use_check=False)` (2× upscaling, single self-contained `flashrelay_arch.py`) |
-| Token grid | Dual-origin `PixelUnshuffle(2)` (`H/2 × W/2`), aligned to `(0, 0)` and `(1, 1)` |
-| Width & FFN | `128` channels; `128`-channel `3×3` depthwise spatial-gated FFN |
-| Attention heads | `4` heads (`24` content dims + `8` 2D Fourier wave dims = `32` Q/K dims; `32` V dims) |
-| Trunk (`G0–G4`) | `5` groups, depths `(7, 6, 7, 6, 7)` — `33` blocks |
-| Synthesis (`G5`) | `13` blocks with full-resolution chart bridge, 4 tile-routed blocks, and 3-tap difference readout |
-| Exit tower (`priv_block`, `priv_block_2`) | `2` private bifocal refinement blocks fed by Haar-packed tail/tap/stem feedback |
-| Brightness readout | Paired dual-origin tail (`tail_y`) + `48`-channel gated Haar detail head (`phase_head.out_y`) |
-| Color readout | Primary-origin chroma-anchored opponent transport (`InkRead` + `NativeTransport`) |
-| Total depth & size | `48` active blocks · **`8.81M`** raw trainable (`8,813,327`) / **`8.80M`** export-folded (`8,799,815`) parameters |
+| Property | `flashrelay_details` | `flashrelay_denoise` |
+|---|---|---|
+| Factory / scale | `flashrelay_details(scale=2, use_check=False)` | `flashrelay_denoise(scale=2, use_check=False)` |
+| Checkpoint schema | `[312, 0, 0]` (raw) / `[312, 1, 1]` (folded) | `[12, 0, 0]` (raw) / `[12, 1, 1]` (folded) |
+| Shared backbone | Dual-origin `PU2` (`C=128`, 4 heads), 33-block trunk (`G0–G4`), 64-slot Flash-ATD, 13-block synthesis (`G5`) | Same 46-block shared backbone |
+| Exit refinement (2 blocks) | Private exit tower (`priv_block`, `priv_block_2`) on Haar-packed tail/tap/stem feedback | Joint synthesis refinement (`refine.0`, `refine.1`) on `conv_after` |
+| Reconstruction head | Paired dual-origin tail (`tail_y`) + 48-ch gated Haar luma head (`phase_head`) + primary-origin chroma transport (`InkRead` + `NativeTransport`) | Single native-lattice `ContourHead` (affine-locked direct luma + signed opponent-chroma transport) |
+| Total depth & size | `48` active blocks · **`8.81M`** raw (`8,813,327`) / **`8.80M`** folded (`8,799,815`) | `48` active blocks · **`8.53M`** raw (`8,527,745`) / **`8.51M`** folded (`8,512,385`) |
 
 ---
 
@@ -145,26 +144,27 @@ Long super-resolution training runs (especially GAN fine-tuning) fail in two cla
 
 ### PyTorch and `traiNNer`
 
-[flashrelay_arch.py](flashrelay_arch.py) is a **single self-contained file** requiring only PyTorch (plus optional Triton on CUDA for accelerated BF16 training). Placing it in `traiNNer/archs/` automatically registers `flashrelay` in `traiNNer`'s `ARCH_REGISTRY` (`network_g: { type: flashrelay, scale: 2, use_check: false }`):
+[flashrelay_arch.py](flashrelay_arch.py) is a **single self-contained file** requiring only PyTorch (plus optional Triton on CUDA for accelerated BF16 training). Placing it in `traiNNer/archs/` automatically registers **`flashrelay_details`** and **`flashrelay_denoise`** in `traiNNer`'s `ARCH_REGISTRY` (`network_g: { type: flashrelay_details, scale: 2, use_check: false }` or `type: flashrelay_denoise`):
 
 ```python
 import torch
-from flashrelay_arch import flashrelay
+from flashrelay_arch import flashrelay_details, flashrelay_denoise
 
-model = flashrelay(scale=2)                         # Training (SlowGain x4 & bounds active)
-model_lowmem = flashrelay(scale=2, use_check=True)  # Selective checkpointing across all 48 blocks
+model_details = flashrelay_details(scale=2)                     # Training (schema [312, 0, 0])
+model_denoise = flashrelay_denoise(scale=2)                     # Training (schema [12, 0, 0])
+model_lowmem  = flashrelay_details(scale=2, use_check=True)     # Selective checkpointing across all 48 blocks
 
 # Non-mutating lossless folding on a CPU FP32 eval model before inference/export:
-deploy = model.eval().prepare_for_export()
+deploy = model_details.eval().prepare_for_export()
 with torch.inference_mode():
     sr = deploy(torch.rand(1, 3, 256, 256))
 ```
 
-Keep the raw unfused model and checkpoint for training and resuming. Both `use_check=False` and `use_check=True` compile cleanly with zero graph breaks under `torch.compile(..., mode="default", fullgraph=True, dynamic=False)`.
+Keep the raw unfused model and checkpoint for training and resuming. Both families and both `use_check=False` / `use_check=True` compile cleanly with zero graph breaks under `torch.compile(..., fullgraph=True, dynamic=False)`.
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) (`flashrelay-convert`) exports any raw trained FP32 FlashRelay checkpoint into a self-contained `.engine` file with FlashRelay's bundled **SM 12.0 + PTX** (NVIDIA RTX 50-series / Blackwell) CUDA plugin library (**34 registered plugins** across **23 CUDA source units**, with `fr_chroma_transport.cu` and `fr_plugin_registry.cu` compiled without `--use_fast_math` for exact FP32 color transport) embedded directly inside the engine — so any application on the same TensorRT version loads it with **no external `.dll` or `.so`**:
+The [TensorRT converter](converter/README.md) (`flashrelay-convert`) automatically detects whether a checkpoint belongs to **`flashrelay_details`** (`[312, 0, 0]`) or **`flashrelay_denoise`** (`[12, 0, 0]`) and exports it into a self-contained `.engine` file with the matching bundled CUDA plugin library embedded directly inside the engine (`34` plugins for `flashrelay_details`, `16` plugins for `flashrelay_denoise`) — so any application on the same TensorRT version loads it with **no external `.dll` or `.so`**:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576

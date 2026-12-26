@@ -12,7 +12,7 @@ import platform
 
 import numpy as np
 
-from .checkpoint import read_state
+from .checkpoint import detect_family, read_state
 from .sizes import ALIGNMENT
 from .vendor import flashrelay_arch as arch
 
@@ -60,13 +60,15 @@ def reference_output(
     *,
     state_key: str | None = None,
 ) -> np.ndarray:
-    """Compute the PyTorch FP32 reference output for `x` on CPU."""
+    """Compute the PyTorch FP32 reference output for `x` on CPU (auto-detecting family)."""
     import torch
 
     torch.set_num_threads(os.cpu_count() or 1)
     state, _ = read_state(checkpoint, state_key)
+    family, _ = detect_family(state)
+    cls = arch.FlashRelayDenoise if family == "flashrelay_denoise" else arch.FlashRelayDetails
     with torch.device("cpu"):
-        model = arch.FlashRelay(scale=scale).eval().requires_grad_(False)
+        model = cls(scale=scale).eval().requires_grad_(False)
         model.load_state_dict(state, strict=True)
         folded = model.prepare_for_export()
     with torch.inference_mode():

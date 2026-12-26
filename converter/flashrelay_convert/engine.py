@@ -25,6 +25,22 @@ MAX_AUX_STREAMS = 1
 OUTPUT = OUTPUT_NAME
 
 
+def family_from_manifest(manifest: dict[str, Any]) -> str:
+    family = manifest.get("family")
+    if family in ("flashrelay_details", "flashrelay_denoise"):
+        return str(family)
+    spec_model = manifest.get("specialization", {}).get("model")
+    if spec_model in ("flashrelay_details", "flashrelay_denoise"):
+        return str(spec_model)
+    if manifest.get("schema") == 12 or "wiring" in manifest.get("structure", {}):
+        return "flashrelay_denoise"
+    return "flashrelay_details"
+
+
+def max_aux_streams_for_family(family: str) -> int:
+    return 0 if family == "flashrelay_denoise" else MAX_AUX_STREAMS
+
+
 def input_name(spec: dict[str, Any]) -> str:
     return str(spec.get("input_name", INPUT_NAME))
 
@@ -80,7 +96,8 @@ def build_engine(
         raise ValueError("Only a dynamic FlashRelay ONNX takes a size profile.")
 
     _set_device(gpu)
-    lib_path = plugin_library_path(plugin_lib)
+    family = family_from_manifest(manifest)
+    lib_path = plugin_library_path(plugin_lib, family=family)
 
     log = logger(verbose)
     builder = trt.Builder(log)
@@ -116,7 +133,7 @@ def build_engine(
 
     config = builder.create_builder_config()
     config.builder_optimization_level = OPTIMIZATION_LEVEL
-    config.max_aux_streams = MAX_AUX_STREAMS
+    config.max_aux_streams = max_aux_streams_for_family(family)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_GIB << 30)
     if hasattr(trt.BuilderFlag, "DIRECT_IO"):
         config.set_flag(trt.BuilderFlag.DIRECT_IO)

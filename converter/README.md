@@ -1,6 +1,6 @@
 # flashrelay-convert
 
-`flashrelay-convert` turns a trained FlashRelay checkpoint (`.safetensors` or `.pth`) into a fast, ready-to-run **NVIDIA TensorRT** engine:
+`flashrelay-convert` turns a trained FlashRelay checkpoint (`.safetensors` or `.pth`) — automatically detecting **`flashrelay_details`** (`[312, 0, 0]`) or **`flashrelay_denoise`** (`[12, 0, 0]`) — into a fast, ready-to-run **NVIDIA TensorRT** engine:
 
 - **TensorRT-only ONNX** (`--onnx`): an intermediate ONNX graph containing FlashRelay's fused custom TensorRT plugin nodes (intended for this tool's engine builder);
 - **Self-contained TensorRT engine** (`--engine`): a compiled `.engine` file with FlashRelay's CUDA plugin library embedded directly inside it — ready to load in any app using the same TensorRT version with **no external `.dll` or `.so` required**;
@@ -13,9 +13,9 @@ After every checkpoint build, the converter automatically loads the finished `.e
 ## Requirements
 
 - **OS:** Windows 10/11 (64-bit, Visual C++ 2015–2022 Redistributable) or Linux / WSL2 (`x86_64`, `glibc >= 2.34`).
-- **GPU:** NVIDIA RTX 50-series / Blackwell (`SM 12.0`) with a current NVIDIA driver. The fused chroma-anchored transport and MMA kernels target SM 12.0 directly.
+- **GPU:** NVIDIA RTX 50-series / Blackwell (`SM 12.0`) for `flashrelay_details` (`SM 12.0 + PTX`), and NVIDIA `SM 7.5–12.0 + PTX` (Turing through Blackwell) for `flashrelay_denoise`.
 - **Python:** 64-bit Python 3.12, 3.13, or 3.14.
-- **No compiler needed:** prebuilt `SM 12.0 + PTX` CUDA plugin libraries for Linux (`libflashrelay_trt_plugins.so`, runtime-verified on RTX 5090 / TensorRT `11.4.0.106`) and Windows (`flashrelay_trt_plugins.dll`, compiled with MSVC 2022 + CUDA 13.4 + TensorRT `11.4.0.106` headers and verified to export all 34 plugin creators) are bundled. You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
+- **No compiler needed:** prebuilt CUDA plugin libraries for both families and both platforms are bundled under `flashrelay_convert/plugins/bin/` (`flashrelay_details_trt_plugins.{dll,so}` with 34 creators; `flashrelay_denoise_trt_plugins.{dll,so}` with 16 creators). You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
 
 ---
 
@@ -92,38 +92,22 @@ Each engine writes a matching `.json` sidecar describing its exact I/O contract:
 
 ---
 
-## Inside the Custom CUDA Plugin Library
+## Inside the Custom CUDA Plugin Libraries
 
-All FlashRelay TensorRT plugins live in [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/) and compile into one unified `SM 12.0 + PTX` library across **23 CUDA source units**, exporting **34** registered TensorRT `IPluginV3` creators (with zero local-memory spills and zero PTX `.local` allocations):
+FlashRelay ships dedicated pure-CUDA `IPluginV3` plugin libraries under [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/) so each model family embeds only its own optimized kernels inside built `.engine` files:
 
-| Source file(s) | Role in the network |
-|---|---|
-| `fr_stem_pack.cu` | Dual-origin `(0,0)` + `(1,1)` split-precision centered RGB stem, GELU, and packed alignment |
-| `fr_transformer_block.cu` | Whole-block fused Transformer blocks (NormGemm + Bifocal W8/W32 + late-gated FFN) and private exit refinement blocks |
-| `fr_tile_routed_attn.cu` | Fused NormGemm + `16×16` tile-routed sparse attention (Flash-IET) |
-| `fr_fused_ffn.cu` | Late-gated attention projection + `3×3` depthwise spatial-gated FFN and scaled residual convolutions |
-| `fr_bifocal_attn.cu`, `fr_attn_near_w8.cu`, `fr_attn_near_w8_late.cu`, `fr_attn_far_w32.cu` | Split-head `8×8` near + `32×32` far FlashAttention device kernels |
-| `fr_norm_gemm.cu`, `fr_norm_gemm_late.cu` | Fused LayerNorm + Tensor Core GEMM (standalone for `side_norm_g4` and linked into blocks) |
-| `fr_smooth_query.cu` | Spatially gated `32×32` smooth-query blending (`G1.2` far head) |
-| `fr_spatial_ffn.cu` | Standalone `3×3` depthwise spatial-gated FFN (`side_ffn_g4`) |
-| `fr_phase_crossing.cu`, `fr_reverse_proj.cu` | Synchronization bridges between `(0,0)` primary and `(1,1)` companion grids (`G0, G2, G4, G5`) |
-| `fr_regional_atd.cu` | Zero-sort 64-slot regional adaptive token dictionary (`G4` exit) |
-| `fr_rms_condition.cu` | Affine-free FP32 bounded RMS conditioning |
-| `fr_chart_bridge.cu`, `fr_multitap_readout.cu` | `G5` full-res feature-chart bridge GEMM and 3-tap residual difference readout |
-| `fr_tail_fusion.cu`, `fr_detail_head_gate.cu` | Paired dual-origin tail fusion, Haar feedback packing, and 48-channel gated Haar luma detail head |
-| `fr_chroma_transport.cu` *(compiled strict, no `--use_fast_math`)* | Primary-origin chroma-anchored opponent color transport, local slope/curvature analyzer, fused residual convolutions, Winograd luma readout, and exact FP32 bicubic base composition |
-| `fr_bicubic_output.cu` | Standalone FP32 2× bicubic residual composition |
-| `fr_plugin_registry.cu` *(compiled strict)*, `fr_plugin_common.h`, `local.map` | Unified TensorRT `IPluginV3` 34-creator registry and symbol-visibility map |
+- **`details/`** (`flashrelay_details_trt_plugins.{dll,so}`, `SM 12.0 + PTX`, **23 CUDA units**, **34 creators**): fused trunk, paired dual-origin tail fusion, 48-channel gated Haar luma head, and strict-FP32 primary-origin chroma-anchored transport (`fr_chroma_transport.cu` and `fr_plugin_registry.cu` compiled without `--use_fast_math`).
+- **`denoise/`** (`flashrelay_denoise_trt_plugins.{dll,so}`, `SM 7.5–12.0 + PTX`, **20 CUDA units**, **16 creators**): fused trunk + native-lattice `ContourHead` (`FR_ContourExtend`, `FR_ContourWeave`, `FR_ContourCodes`, `FR_ContourOutput`, with `fr_contour.cu` compiled without `--use_fast_math`).
 
 ### Rebuilding the CUDA plugins (optional)
 
-Rebuilding the `SM 12.0 + PTX` library requires `nvcc` (CUDA 12.8+ or 13.x), TensorRT 11.x headers (`NvInfer.h`), and GCC (Linux) or an MSVC x64 Developer Command Prompt (Windows):
+Rebuilding requires `nvcc` (CUDA 12.8+ or 13.x), TensorRT 11.x headers (`NvInfer.h`), and GCC (Linux) or an MSVC x64 Developer Command Prompt (Windows):
 
 ```bash
-python flashrelay_convert/plugins/src/build_plugins.py --audit
+python flashrelay_convert/plugins/src/build_plugins.py --family all --audit
+python flashrelay_convert/plugins/src/build_plugins.py --family details --audit
+python flashrelay_convert/plugins/src/build_plugins.py --family denoise --audit
 ```
-
-`build_plugins.py` automatically compiles `fr_chroma_transport.cu` and `fr_plugin_registry.cu` without `--use_fast_math` (preserving exact FP32 `erff`, `rsqrtf`, `sqrtf`, and opponent-chroma transport precision) and compiles all remaining trunk kernels with `--use_fast_math`.
 
 ---
 

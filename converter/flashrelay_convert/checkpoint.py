@@ -1,4 +1,4 @@
-"""Load FlashRelay checkpoints (.safetensors / .pth) and verify raw unfused FP32 weights."""
+"""Load FlashRelay checkpoints (.safetensors / .pth), auto-detect family, and verify raw unfused FP32 weights."""
 
 from __future__ import annotations
 
@@ -8,11 +8,16 @@ from typing import Any
 import zipfile
 
 from . import UserError
-from .vendor.flashrelay_arch import _SCHEMA_ID, normalize_state_dict
+from .vendor.flashrelay_arch import (
+    _SCHEMA_DENOISE,
+    _SCHEMA_DETAILS,
+    normalize_state_dict,
+    resolve_checkpoint_schema,
+)
 
 STATE_KEYS = ("params_ema", "params", "state_dict", "model")
 
-REQUIRED_KEYS = (
+DETAILS_REQUIRED_KEYS = (
     "_flashrelay_schema",
     "stem_full.weight",
     "stem_pack.weight",
@@ -26,6 +31,24 @@ REQUIRED_KEYS = (
     "ink.read.bias",
     "ink.balance.coeff",
 )
+
+DENOISE_REQUIRED_KEYS = (
+    "_flashrelay_schema",
+    "stem_full.weight",
+    "stem_pack.weight",
+    "atd_g4.gate",
+    "g5_blocks.12.proj.weight",
+    "refine.1.proj.weight",
+    "finish.context.coeff",
+    "finish.light.coeff",
+    "finish.balance.coeff",
+    "finish.commands.weight",
+)
+
+REQUIRED_KEYS_BY_FAMILY: dict[str, tuple[str, ...]] = {
+    "flashrelay_details": DETAILS_REQUIRED_KEYS,
+    "flashrelay_denoise": DENOISE_REQUIRED_KEYS,
+}
 
 
 def read_state(path: Path, state_key: str | None) -> tuple[dict[str, Any], str | None]:
@@ -77,27 +100,25 @@ def read_state(path: Path, state_key: str | None) -> tuple[dict[str, Any], str |
     return state, state_key
 
 
-def detect(state: dict[str, Any]) -> int:
-    """Verify a raw unfused FP32 FlashRelay state dict and return its integer scale (2)."""
+def detect_family(state: dict[str, Any]) -> tuple[str, int]:
+    """Verify a raw unfused FP32 FlashRelay state dict and return `(family, scale)`."""
     import torch
 
-    marker = state.get("_flashrelay_schema")
-    if not isinstance(marker, torch.Tensor) or marker.dtype != torch.int32 or marker.numel() != 3:
-        raise UserError(
-            "The file's weights do not carry a valid FlashRelay int32 _flashrelay_schema marker."
-        )
-    vals = marker.detach().cpu().tolist()
-    if vals == [_SCHEMA_ID, 1, 1]:
+    try:
+        family, slow_gains_folded, wn_folded = resolve_checkpoint_schema(state)
+    except ValueError as error:
+        raise UserError(str(error)) from error
+    if slow_gains_folded or wn_folded:
         raise UserError(
             "flashrelay-convert requires a raw unfused FlashRelay training checkpoint; "
             "export-folded checkpoints are not supported as input."
         )
-    if vals != [_SCHEMA_ID, 0, 0]:
+    required = REQUIRED_KEYS_BY_FAMILY[family]
+    if not all(k in state for k in required):
+        expected_id = _SCHEMA_DETAILS if family == "flashrelay_details" else _SCHEMA_DENOISE
         raise UserError(
-            f"Unsupported FlashRelay checkpoint schema {vals}; expected [{_SCHEMA_ID}, 0, 0]."
+            f"The file carries schema [{expected_id}, 0, 0] ({family}) but is missing required weights."
         )
-    if not all(k in state for k in REQUIRED_KEYS):
-        raise UserError("The file's weights do not match the current FlashRelay architecture.")
     for key, tensor in state.items():
         if key == "_flashrelay_schema":
             continue
@@ -105,4 +126,10 @@ def detect(state: dict[str, Any]) -> int:
             raise UserError(
                 f"flashrelay-convert requires canonical FP32 training weights; {key} has dtype {tensor.dtype}."
             )
-    return 2
+    return family, 2
+
+
+def detect(state: dict[str, Any]) -> int:
+    """Verify a raw unfused FP32 FlashRelay state dict and return its integer scale (2)."""
+    _, scale = detect_family(state)
+    return scale

@@ -1,4 +1,4 @@
-"""Locate and validate the unified FlashRelay SM75..SM120 pure-CUDA TensorRT plugin library."""
+"""Locate and validate the bundled FlashRelay pure-CUDA TensorRT plugin libraries."""
 
 from __future__ import annotations
 
@@ -9,20 +9,33 @@ import platform
 BIN_DIR = Path(__file__).resolve().parent / "bin"
 SRC_DIR = Path(__file__).resolve().parent / "src"
 
+_FAMILY_LIB_BASENAMES: dict[str, tuple[str, str]] = {
+    "flashrelay_details": ("flashrelay_details_trt_plugins.dll", "libflashrelay_details_trt_plugins.so"),
+    "flashrelay_denoise": ("flashrelay_denoise_trt_plugins.dll", "libflashrelay_denoise_trt_plugins.so"),
+}
 
-def plugin_library_path(explicit: str | Path | None = None) -> Path:
-    """Return the platform-appropriate unified FlashRelay TensorRT plugin library (.dll / .so)."""
+
+def plugin_library_path(
+    explicit: str | Path | None = None,
+    *,
+    family: str = "flashrelay_details",
+) -> Path:
+    """Return the platform- and family-appropriate FlashRelay TensorRT plugin library (.dll / .so)."""
     if explicit is not None:
         p = Path(explicit).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"Plugin library not found: {p}")
         return p
-    name = "flashrelay_trt_plugins.dll" if platform.system() == "Windows" else "libflashrelay_trt_plugins.so"
+    pair = _FAMILY_LIB_BASENAMES.get(family)
+    if pair is None:
+        raise ValueError(f"Unsupported FlashRelay model family: {family!r}")
+    name = pair[0] if platform.system() == "Windows" else pair[1]
     p = (BIN_DIR / name).resolve()
     if not p.is_file():
+        short = "details" if family == "flashrelay_details" else "denoise"
         raise FileNotFoundError(
             f"Prebuilt plugin library {p} is missing. Rebuild it with:\n"
-            f"  python \"{SRC_DIR / 'build_plugins.py'}\" --trt-include <tensorrt-include-dir>"
+            f"  python \"{SRC_DIR / 'build_plugins.py'}\" --family {short} --trt-include <tensorrt-include-dir>"
         )
     return p
 
