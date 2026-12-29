@@ -1,10 +1,7 @@
 """Build a self-contained TensorRT engine from a FlashRelay TensorRT-only ONNX.
 
-The bundled CUDA plugin library (`flashrelay_trt_plugins.dll` on Windows,
-`libflashrelay_trt_plugins.so` on Linux) is loaded during engine build and embedded
-inside the serialized `.engine` via `config.plugins_to_serialize`. Any TensorRT
-runtime on the same TensorRT version can then deserialize and execute the engine
-with no external plugin file.
+The matching Details or Denoise CUDA library is embedded in the engine via
+`config.plugins_to_serialize`. Load trusted engines with a compatible runtime.
 """
 
 from __future__ import annotations
@@ -21,24 +18,15 @@ if TYPE_CHECKING:
 
 WORKSPACE_GIB = 8
 OPTIMIZATION_LEVEL = 5
-MAX_AUX_STREAMS = 1
+MAX_AUX_STREAMS = 0
 OUTPUT = OUTPUT_NAME
 
 
 def family_from_manifest(manifest: dict[str, Any]) -> str:
     family = manifest.get("family")
-    if family in ("flashrelay_details", "flashrelay_denoise"):
-        return str(family)
-    spec_model = manifest.get("specialization", {}).get("model")
-    if spec_model in ("flashrelay_details", "flashrelay_denoise"):
-        return str(spec_model)
-    if manifest.get("schema") == 12 or "wiring" in manifest.get("structure", {}):
-        return "flashrelay_denoise"
-    return "flashrelay_details"
-
-
-def max_aux_streams_for_family(family: str) -> int:
-    return 0 if family == "flashrelay_denoise" else MAX_AUX_STREAMS
+    if family not in ("flashrelay_details", "flashrelay_denoise"):
+        raise ValueError(f"Unsupported FlashRelay model family: {family!r}")
+    return family
 
 
 def input_name(spec: dict[str, Any]) -> str:
@@ -133,7 +121,7 @@ def build_engine(
 
     config = builder.create_builder_config()
     config.builder_optimization_level = OPTIMIZATION_LEVEL
-    config.max_aux_streams = max_aux_streams_for_family(family)
+    config.max_aux_streams = MAX_AUX_STREAMS
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_GIB << 30)
     if hasattr(trt.BuilderFlag, "DIRECT_IO"):
         config.set_flag(trt.BuilderFlag.DIRECT_IO)

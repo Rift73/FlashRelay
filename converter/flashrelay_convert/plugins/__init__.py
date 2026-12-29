@@ -32,7 +32,7 @@ def plugin_library_path(
     name = pair[0] if platform.system() == "Windows" else pair[1]
     p = (BIN_DIR / name).resolve()
     if not p.is_file():
-        short = "details" if family == "flashrelay_details" else "denoise"
+        short = family.removeprefix("flashrelay_")
         raise FileNotFoundError(
             f"Prebuilt plugin library {p} is missing. Rebuild it with:\n"
             f"  python \"{SRC_DIR / 'build_plugins.py'}\" --family {short} --trt-include <tensorrt-include-dir>"

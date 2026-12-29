@@ -1,7 +1,8 @@
+#define FR_IET_PAIR_V 0
 #include "fr_plugin_common.h"
 // =========================================================================
 // L2-Resident Whole-Block Strip-Fused Transformer Plugin (SM75..SM120 Zero-Spill)
-//   - FR316_TransformerAdd / FR319_TransformerExit
+//   - Six_DuoV1 / Six_DuoExit
 //   - Fuses FR_NormGemmAttn + FR_BifocalAttnFast + FR_FusedFFN{Add,Sub}
 //   - Exact horizontal band schedule along complete Far-window boundaries:
 //       * Exact mirror-bounding-interval producer span [p0, p1) for all 4 shift combos
@@ -26,6 +27,11 @@ int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
     int pack_qk, cudaStream_t stream, int qk_norm = 0) noexcept;
+int launch_norm_gemm_near_gate(
+    __half const* y, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
+    __half* QKVG_far, __half* O_out, __half const* z, __half const* gate,
+    __half* X_out, cudaStream_t stream) noexcept;
 int launch_norm_gemm_near_any(
     int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
@@ -436,11 +442,42 @@ static void build_plan(
     plan.ws_total = plan.ws_shared + plan.ws_o;
 }
 
-template <bool DO_SUB>
+// Static Gate97 graph contract: existing slots 1..20 are the packed
+// Six_DuoV1 tensors. Slot 0 is pre-merge y; new slots 21 and 22 are z and
+// gate. Both outputs are ordinary NHWC half activations (not RMS).
+namespace gate97 {
+constexpr int Z = 21, Gate = 22, Inputs = 23, Outputs = 2;
+static bool format(int i, PluginTensorDesc const& t) noexcept {
+    return t.format == TensorFormat::kLINEAR &&
+           t.type == (i >= 15 && i <= 18 ? DataType::kFLOAT : DataType::kHALF);
+}
+static bool valid(int i, PluginTensorDesc const& t) noexcept {
+    if (!format(i, t)) return false;
+    auto const& d = t.dims;
+    switch (i) {
+    case 0: case Z: case Inputs: case Inputs + 1:
+        return d.nbDims == 4 && d.d[0] == 1 && d.d[1] == 288 && d.d[2] == 288 && d.d[3] == 128;
+    case 1: case 2: case 10: case 11: case 12: case 15: case 16: case 18: case 20: case Gate:
+        return d.nbDims == 1 && d.d[0] == 128;
+    case 3: return d.nbDims == 2 && d.d[0] == 448 && d.d[1] == 128;
+    case 4: return d.nbDims == 1 && d.d[0] == 448;
+    case 5: case 6: case 7: case 8:
+        return d.nbDims == 3 && d.d[0] == 2 && d.d[1] == (i < 7 ? 64 : 1024) && d.d[2] == 8;
+    case 9: case 19: return d.nbDims == 2 && d.d[0] == 128 && d.d[1] == 128;
+    case 13: return d.nbDims == 2 && d.d[0] == 256 && d.d[1] == 128;
+    case 14: return d.nbDims == 1 && d.d[0] == 256;
+    case 17: return d.nbDims == 3 && d.d[0] == 3 && d.d[1] == 3 && d.d[2] == 128;
+    default: return false;
+    }
+}
+}  // namespace gate97
+
+template <bool DO_SUB, bool GATE = false>
 class TransformerBlockPlugin final : public IPluginV3,
                                   public IPluginV3OneCore,
                                   public IPluginV3OneBuild,
                                   public IPluginV3OneRuntime {
+    static_assert(!GATE || !DO_SUB);
     int32_t n_near_{2}, near_shift_{0}, far_shift_{0}, half_qk_{1}, pack_qk_{1}, v_perm_{1}, hwc8_{1}, rev_{0}, qk_norm_{0}, out_rms_{0}, smooth_q_head_{-1};
     PluginField f_[11];
     PluginFieldCollection fc_{11, f_};
@@ -471,8 +508,14 @@ class TransformerBlockPlugin final : public IPluginV3,
 
     int off_ffn() const noexcept { return (n_near_ < 4) ? 9 : 7; }
     int off_sq() const noexcept { return off_ffn() + 12 + (DO_SUB ? 1 : 0); }
-    int nb_in() const noexcept { return off_sq() + (smooth_q_head_ >= 0 ? 2 : 0) + (DO_SUB ? 1 : 0); }
-    int nb_out() const noexcept { return (!DO_SUB && out_rms_) ? 2 : 1; }
+    int nb_in() const noexcept {
+        if constexpr (GATE) return gate97::Inputs;
+        return off_sq() + (smooth_q_head_ >= 0 ? 2 : 0) + (DO_SUB ? 1 : 0);
+    }
+    int nb_out() const noexcept {
+        if constexpr (GATE) return gate97::Outputs;
+        return (!DO_SUB && out_rms_) ? 2 : 1;
+    }
 
 public:
     TransformerBlockPlugin(int32_t nn = 2, int32_t ns = 0, int32_t fs = 0,
@@ -494,12 +537,13 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override {
-        return new (std::nothrow) TransformerBlockPlugin<DO_SUB>(
+        return new (std::nothrow) TransformerBlockPlugin<DO_SUB, GATE>(
             n_near_, near_shift_, far_shift_, half_qk_, pack_qk_, v_perm_, hwc8_, rev_, qk_norm_, out_rms_, smooth_q_head_);
     }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
     char const* getPluginName() const noexcept override {
-        return DO_SUB ? "FR319_TransformerExit" : "FR316_TransformerAdd";
+        if constexpr (GATE) return "Six_DuoGate";
+        return DO_SUB ? "Six_DuoExit" : "Six_DuoV1";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
@@ -508,20 +552,27 @@ public:
     int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
         if (!out || no != nb_out() || ni != nb_in()) return 1;
         out[0] = DataType::kHALF;
-        if (no == 2) out[1] = DataType::kFLOAT;
+        if (no == 2) out[1] = GATE ? DataType::kHALF : DataType::kFLOAT;
         return 0;
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns,
                             DimsExprs* out, int32_t no, IExprBuilder& eb) noexcept override {
         if (!in || !out || ni != nb_in() || no != nb_out() || ns != 0 || in[0].nbDims != 4) return 1;
         out[0] = in[0];
-        if (no == 2) {out[1] = in[0];out[1].d[3]=eb.constant(1);}
+        if constexpr (GATE) {
+            if (in[gate97::Z].nbDims != 4 || in[gate97::Gate].nbDims != 1) return 1;
+            out[1] = in[0];
+        } else if (no == 2) {
+            out[1] = in[0];
+            out[1].d[3] = eb.constant(1);
+        }
         return 0;
     }
     bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
         int const req_ni = nb_in();
         int const req_no = nb_out();
         if (!io || ni != req_ni || no != req_no || p < 0 || p >= req_ni + req_no) return false;
+        if constexpr (GATE) return gate97::format(p, io[p].desc);
         int const of = off_ffn();
         if (p == ni+1) return !hwc8_ && io[p].desc.format == TensorFormat::kLINEAR && io[p].desc.type == DataType::kFLOAT;
         bool const is_act = (p == 0) || (DO_SUB && p == of + 12) || (p >= req_ni);
@@ -530,8 +581,13 @@ public:
         return io[p].desc.type == (is_fp32 ? DataType::kFLOAT : DataType::kHALF);
     }
     int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
-                            DynamicPluginTensorDesc const*, int32_t no) noexcept override {
+                            DynamicPluginTensorDesc const* out, int32_t no) noexcept override {
         if (!in || ni != nb_in() || no != nb_out()) return 1;
+        if constexpr (GATE) {
+            if (!out) return 1;
+            for (int i = 0; i < ni; ++i) if (!gate97::valid(i, in[i].desc)) return 1;
+            for (int j = 0; j < no; ++j) if (!gate97::valid(ni + j, out[j].desc)) return 1;
+        }
         if constexpr (DO_SUB) {
             auto const& d=in[ni-1].desc.dims;
             if (hwc8_ || d.nbDims!=2 || d.d[0]!=128 || d.d[1]!=128 ||
@@ -568,7 +624,12 @@ public:
         return std::max(full_qkvg, full_ffn) + full_o + ws_qbar;
     }
     int32_t onShapeChange(PluginTensorDesc const* inDesc, int32_t nbIn,
-                          PluginTensorDesc const*, int32_t) noexcept override {
+                          PluginTensorDesc const* outDesc, int32_t nbOut) noexcept override {
+        if constexpr (GATE) {
+            if (!inDesc || !outDesc || nbIn != nb_in() || nbOut != nb_out()) return 1;
+            for (int i = 0; i < nbIn; ++i) if (!gate97::valid(i, inDesc[i])) return 1;
+            for (int j = 0; j < nbOut; ++j) if (!gate97::valid(nbIn + j, outDesc[j])) return 1;
+        }
         if constexpr (DO_SUB) {
             if (!inDesc || nbIn!=nb_in() || hwc8_) return 1;
             auto const& e=inDesc[nbIn-1];
@@ -622,21 +683,38 @@ public:
                 last_W_ = W;
             }
         }
+        if constexpr (GATE) {
+            // Exactly one full 288x288 producer, both 1024-token far heads
+            // and a full FFN. A banded/shifted path would not produce all X.
+            if (plan_.bands.size() != 1 || plan_.o_ring_mask >= 0 || !d_desc_) return 1;
+            auto const& b = plan_.bands.front();
+            if (b.p0 != 0 || b.p1 != 288 || b.ffn_r0 != 0 || b.ffn_r1 != 288 ||
+                b.proj_r0 != 0 || b.proj_r1 != 288 || b.far_off != 0 || b.far_cnt != 324) return 1;
+        }
         return 0;
     }
 
     int32_t enqueue(PluginTensorDesc const* inDesc, PluginTensorDesc const*, void const* const* in,
                     void* const* out, void* workspace, cudaStream_t stream) noexcept override {
         if (!workspace || plan_.bands.empty()) return 1;
+        if constexpr (GATE) {
+            if (!inDesc || !in || !out || !in[0] || !in[gate97::Z] || !in[gate97::Gate] ||
+                !out[0] || !out[1] || out[0] == out[1] || out[1] == in[0] ||
+                out[1] == in[gate97::Z] || out[1] == in[gate97::Gate]) return 1;
+            if (n_near_ != 2 || near_shift_ || far_shift_ || hwc8_ || rev_) return 1;
+        }
         int const hd = hwc8_ ? 2 : 1, wd = hwc8_ ? 3 : 2;
         int const H = static_cast<int>(inDesc[0].dims.d[hd]);
         int const W = static_cast<int>(inDesc[0].dims.d[wd]);
         if (H != last_H_ || W != last_W_ || H != 288 || W != 288 ||
             inDesc[0].dims.d[0] != 1 || plan_.bands.size() != 1 || plan_.o_ring_mask >= 0 ||
-            !half_qk_ || !pack_qk_ || !v_perm_ || !qk_norm_ ||
+            !half_qk_ || !pack_qk_ || !v_perm_ || qk_norm_ || out_rms_ || smooth_q_head_>=0 ||
             (n_near_ != 1 && n_near_ != 2 && n_near_ != 4)) return 1;
 
+        // In the gated path only dualwindow_gate sees y. Subsequent consumers,
+        // notably BOTH the late gate projection and the skip, must read X.
         auto* X      = static_cast<__half const*>(in[0]);
+        if constexpr (GATE) X = static_cast<__half const*>(out[1]);
         auto* ng_lw  = static_cast<__half const*>(in[1]);
         auto* ng_lb  = static_cast<__half const*>(in[2]);
         auto* ng_W   = static_cast<__half const*>(in[3]);
@@ -685,10 +763,16 @@ public:
             int const M_band = E * W;
             int const eff_pack = (pack_qk_ && ((M_band & 7) == 0)) ? 1 : 0;
 
-            bool const use_ng_near = (B == 1) && (plan_.o_ring_mask < 0) && (l2_bytes_ < 16 * 1024 * 1024) && (sm_major_ >= 8) &&
-                                     (n_near_ == 1 || n_near_ == 2 || n_near_ == 4) && eff_pack && v_perm_ && half_qk_ && !qk_norm_ && (smooth_q_head_ < 0);
+            bool const use_ng_near = n_near_==2 && !nsh;
             if (use_ng_near) {
-                if (lg_norm_gemm_host::launch_norm_gemm_near_any(
+                if constexpr (GATE) {
+                    if (lg_norm_gemm_host::launch_norm_gemm_near_gate(
+                            static_cast<__half const*>(in[0]), ng_lw, ng_lb, ng_W, ng_B,
+                            pq_n, pk_n, ws_shared, ws_o,
+                            static_cast<__half const*>(in[gate97::Z]),
+                            static_cast<__half const*>(in[gate97::Gate]),
+                            static_cast<__half*>(out[1]), stream) != 0) return 1;
+                } else if (lg_norm_gemm_host::launch_norm_gemm_near_any(
                         n_near_, nsh, X, ng_lw, ng_lb, ng_W, ng_B, pq_n, pk_n, ws_shared, ws_o, H, W, stream) != 0) {
                     return 1;
                 }
@@ -795,7 +879,7 @@ public:
     PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
 };
 
-template <bool DO_SUB>
+template <bool DO_SUB, bool GATE = false>
 class TransformerBlockCreator final : public IPluginCreatorV3One {
     PluginField f_[11];
     PluginFieldCollection fc_{11, f_};
@@ -814,15 +898,23 @@ public:
         f_[10] = {"smooth_q_head", nullptr, PluginFieldType::kINT32, 1};
     }
     char const* getPluginName() const noexcept override {
-        return DO_SUB ? "FR319_TransformerExit" : "FR316_TransformerAdd";
+        if constexpr (GATE) return "Six_DuoGate";
+        return DO_SUB ? "Six_DuoExit" : "Six_DuoV1";
     }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
     IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
         int32_t nn = 2, ns = 0, fs = 0, hq = 1, pq = 1, vp = 1, h8 = 1, rv = 0, qn = 0, orms = 0, sqh = -1;
+        if constexpr (GATE) {
+            if (!fc || !fc->fields || fc->nbFields <= 0) return nullptr;
+        }
         if (fc) {
             for (int32_t i = 0; i < fc->nbFields; ++i) {
+                if constexpr (GATE) {
+                    auto const& f = fc->fields[i];
+                    if (!f.name || !f.data || f.type != PluginFieldType::kINT32 || f.length != 1) return nullptr;
+                }
                 int32_t const v = *static_cast<int32_t const*>(fc->fields[i].data);
                 if (!std::strcmp(fc->fields[i].name, "n_near")) nn = v;
                 else if (!std::strcmp(fc->fields[i].name, "near_shift")) ns = v;
@@ -835,14 +927,20 @@ public:
                 else if (!std::strcmp(fc->fields[i].name, "qk_norm")) qn = v;
                 else if (!std::strcmp(fc->fields[i].name, "out_rms")) orms = v;
                 else if (!std::strcmp(fc->fields[i].name, "smooth_q_head")) sqh = v;
+                else if constexpr (GATE) return nullptr;
             }
         }
-        return new (std::nothrow) TransformerBlockPlugin<DO_SUB>(nn, ns, fs, hq, pq, vp, h8, rv, qn, orms, sqh);
+        if constexpr (GATE) {
+            if (nn != 2 || ns != 0 || fs != 0 || hq != 1 || pq != 1 || vp != 1 || h8 != 0 ||
+                rv != 0 || qn != 0 || orms != 0 || sqh != -1) return nullptr;
+        }
+        return new (std::nothrow) TransformerBlockPlugin<DO_SUB, GATE>(nn, ns, fs, hq, pq, vp, h8, rv, qn, orms, sqh);
     }
 };
 
 static TransformerBlockCreator<false> g_sb_add;
 static TransformerBlockCreator<true>  g_sb_sub;
+static TransformerBlockCreator<false, true> g_sb_gate;
 
 }  // namespace fr_transformer_block
 
@@ -850,7 +948,8 @@ nvinfer1::IPluginCreatorInterface* const* fr_get_creators_transformer_block(int3
     static nvinfer1::IPluginCreatorInterface* const list[] = {
         &fr_transformer_block::g_sb_add,
         &fr_transformer_block::g_sb_sub,
+        &fr_transformer_block::g_sb_gate,
     };
-    nb = 2;
+    nb = 3;
     return list;
 }

@@ -158,7 +158,7 @@ __global__ __launch_bounds__(512, 1) void atd_pool_tile_kernel(
         float const w11 = __expf(s_pool * (c3 * in1 - 1.0f));
 
         parts[q][t]=make_float2(w00+w01,w10+w11);
-        
+
 
         int const r_w0 = s_off + g;
         int const r_w1 = s_off + g + 8;
@@ -256,7 +256,7 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
     int W,
     int th,
     int tw,
-    float* __restrict__ y_rms_out = nullptr) {
+    __half* __restrict__ y_rms_out = nullptr) {
     int const pb = th * 32 - H;
     int const pr = tw * 32 - W;
 
@@ -435,16 +435,16 @@ __global__ __launch_bounds__(128, 2) void atd_broadcast_kernel(
                 #pragma unroll
                 for (int sh = 8; sh > 0; sh >>= 1) sq += __shfl_xor_sync(hw_mask, sq, sh, 16);
                 float const inv = rsqrtf(fmaf(sq, 1.0f / 128.0f, 1.0f));
-                if(lane16==0)y_rms_out[size_t(oy)*W+ox]=inv;
-
-
-
-
-
-
-
-
-
+                __half2 const r0 = __floats2half2_rn(v0.x * inv, v0.y * inv);
+                __half2 const r1 = __floats2half2_rn(v1.x * inv, v1.y * inv);
+                __half2 const r2 = __floats2half2_rn(v2.x * inv, v2.y * inv);
+                __half2 const r3 = __floats2half2_rn(v3.x * inv, v3.y * inv);
+                uint4 const rq = make_uint4(
+                    *reinterpret_cast<unsigned const*>(&r0),
+                    *reinterpret_cast<unsigned const*>(&r1),
+                    *reinterpret_cast<unsigned const*>(&r2),
+                    *reinterpret_cast<unsigned const*>(&r3));
+                *reinterpret_cast<uint4*>(y_rms_out + off) = rq;
             }
         }
     }
@@ -472,7 +472,7 @@ public:
         return nullptr;
     }
     IPluginV3* clone() noexcept override { return new (std::nothrow) RegionalATDPlugin(hwc8_, out_rms_); }
-    char const* getPluginName() const noexcept override { return "FR317_Area"; }
+    char const* getPluginName() const noexcept override { return "FR_RegionalATD"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
 
@@ -480,19 +480,18 @@ public:
     int32_t getOutputDataTypes(DataType* out, int32_t nb, DataType const*, int32_t) const noexcept override {
         if (!out || nb != nb_out()) return 1;
         out[0] = DataType::kHALF;
-        if (nb == 2) out[1] = DataType::kFLOAT;
+        if (nb == 2) out[1] = DataType::kHALF;
         return 0;
     }
     int32_t getOutputShapes(DimsExprs const* in, int32_t, DimsExprs const*, int32_t,
-                            DimsExprs* out, int32_t nb, IExprBuilder& eb) noexcept override {
+                            DimsExprs* out, int32_t nb, IExprBuilder&) noexcept override {
         if (!in || !out || nb != nb_out()) return 1;
         out[0] = in[0];
-        if (nb == 2) {out[1]=in[0];out[1].d[3]=eb.constant(1);}
+        if (nb == 2) out[1] = in[0];
         return 0;
     }
     bool supportsFormatCombination(int32_t pos, DynamicPluginTensorDesc const* io, int32_t nbIn, int32_t nbOut) noexcept override {
         if (!io || nbOut != nb_out() || pos < 0 || pos >= nbIn + nbOut) return false;
-        if(pos==nbIn+1) return !hwc8_ && io[pos].desc.format==TensorFormat::kLINEAR && io[pos].desc.type==DataType::kFLOAT;
         bool const is_act = (pos == 0 || pos >= nbIn);
         if (is_act ? !fr_match_nhwc_fmt(pos, io, 0, hwc8_ != 0) : (io[pos].desc.format != TensorFormat::kLINEAR)) return false;
         if (pos == 0 || pos == 1 || pos >= nbIn) return io[pos].desc.type == DataType::kHALF;
@@ -530,7 +529,7 @@ public:
         auto const* s_pool = static_cast<float const*>(in[4]);
         auto const* s_read = static_cast<float const*>(in[5]);
         auto* y_out        = static_cast<__half*>(out[0]);
-        auto* y_rms_out    = out_rms_ ? static_cast<float*>(out[1]) : nullptr;
+        auto* y_rms_out    = out_rms_ ? static_cast<__half*>(out[1]) : nullptr;
 
         auto* ws_bytes = static_cast<uint8_t*>(workspace);
         size_t const num_bytes = align256(static_cast<size_t>(nt) * 64 * 128 * sizeof(float));
@@ -559,7 +558,7 @@ public:
         f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
         f_[1] = {"out_rms", nullptr, PluginFieldType::kINT32, 1};
     }
-    char const* getPluginName() const noexcept override { return "FR317_Area"; }
+    char const* getPluginName() const noexcept override { return "FR_RegionalATD"; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
     PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }

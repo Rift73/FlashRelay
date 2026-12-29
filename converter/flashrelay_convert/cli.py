@@ -21,7 +21,7 @@ from .engine import (
     gpu_name,
     gpu_names,
     input_name,
-    max_aux_streams_for_family,
+    MAX_AUX_STREAMS,
 )
 from .image import read_image
 from .onnx_export import STATIC_SIZE, export_onnx, read_manifest
@@ -37,7 +37,7 @@ FlashRelay's CUDA kernels embedded (--engine), or into both (default).
 
 The ONNX holds FlashRelay's fused TensorRT plugin nodes: only this tool's engine
 build can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O,
-split-precision centered RGB stem input, and FP32 chroma-anchored reconstruction.
+and separate reconstruction kernels for Details and Denoise.
 
 <input> is a raw unfused FP32 FlashRelay checkpoint (.safetensors or .pth)
 or an .onnx file written by this tool; from an .onnx file only an engine is built."""
@@ -111,7 +111,7 @@ def sidecar_contents(
         "topology": manifest.get("structure", {}).get("topology")
         or manifest.get("structure", {}).get("wiring"),
         "scale": spec["scale"],
-        "max_aux_streams": max_aux_streams_for_family(family),
+        "max_aux_streams": MAX_AUX_STREAMS,
         "plugins": "embedded (requires IRuntime::setEngineHostCodeAllowed(true) / runtime.engine_host_code_allowed = True)",
         "input": {
             "name": input_name(spec),

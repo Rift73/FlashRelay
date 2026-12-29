@@ -68,8 +68,7 @@ def reference_output(
     family, _ = detect_family(state)
     cls = arch.FlashRelayDenoise if family == "flashrelay_denoise" else arch.FlashRelayDetails
     with torch.device("cpu"):
-        model = cls(scale=scale).eval().requires_grad_(False)
-        model.load_state_dict(state, strict=True)
+        model = cls.from_state_dict(state, scale=scale).eval().requires_grad_(False)
         folded = model.prepare_for_export()
     with torch.inference_mode():
         return folded(torch.from_numpy(x)).numpy()

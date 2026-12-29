@@ -1,0 +1,21 @@
+--- a/kernel_forward.h
++++ b/kernel_forward.h
+@@ -465,2 +465,2 @@
+-        GemmShape<kQueriesPerBlock, kKeysPerBlock, GemmType::ThreadK>;
+-    using WarpShape = cutlass::gemm::GemmShape<32, 32, GemmType::WarpK>;
++        GemmShape<kQueriesPerBlock, 32, GemmType::ThreadK>;
++    using WarpShape = cutlass::gemm::GemmShape<16, 32, GemmType::WarpK>;
+@@ -1200 +1200 @@
+-      typename WarpIteratorC::Fragment& frag_o, // output so far
++      typename MM1::Mma::Operator::IteratorC::Fragment& frag_o, // output so far
+@@ -1292,2 +1292,8 @@
+-      LambdaIterator::iterateRows(
+-          lane_offset,
++      // QK and PV no longer use the same per-warp ownership.
++      using OutIt = typename MM1::Mma::Operator::IteratorC;
++      using OutLambda = typename DefaultMmaAccumLambdaIterator<OutIt,accum_t,kWarpSize>::Iterator;
++      typename OutIt::TensorCoord o_offset = {
++          warp_id % MM1::WarpCount::kM, warp_id / MM1::WarpCount::kM};
++      auto o_lane = OutLambda::get_lane_offset(lane_id, warp_id, o_offset);
++      OutLambda::iterateRows(
++          o_lane,

@@ -1,3 +1,4 @@
+#define FR_IET_PAIR_V 0
 // Native 2x FlashRelay Spindle (research, 576x576 only). Explicit static NCHW RGB and NHWC features.
 #include "fr_plugin_common.h"
 #include <cuda_runtime.h>
@@ -353,7 +354,7 @@ __global__ __launch_bounds__(256,2) void chart_gemm(
     }
   }
 
-  auto spill=[&]{                               
+  auto spill=[&]{
     #pragma unroll
     for(int m=0;m<2;m++)
       #pragma unroll
@@ -892,7 +893,12 @@ struct __align__(16) Loom {
     uint4 bias[4];
 };
 static_assert(sizeof(Loom)==43200);
-template<bool SM>
+__device__ __forceinline__ float v1_gelu(float x) {
+    if (x <= -10.0f) return 0.0f;
+    if (x >= 10.0f) return x;
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+}
+template<bool SM,bool V1=false>
 __global__ __launch_bounds__(256,2) void mix48(
     const h* __restrict__ b, const h* __restrict__ s,const h* __restrict__ full,
     const h* __restrict__ pw,const h* __restrict__ pb,const float* __restrict__ origin,h* __restrict__ first,h* __restrict__ combined) {
@@ -998,16 +1004,19 @@ __global__ __launch_bounds__(256,2) void mix48(
             w=__hadd2(w,reinterpret_cast<half2*>(&bias)[k]);
         }
         int p=((y0+r/16)*576+x0+(r&15))*4+c;
-        reinterpret_cast<uint4*>(first)[p]=a;
+        if constexpr (!V1) reinterpret_cast<uint4*>(first)[p]=a;
         auto activation=[](float x) {
             float g=0.5f*x*(1.f+erff(x*0.7071067811865475f));
             return fmaf(.75f,g,.25f*x);
         };
         #pragma unroll
         for(int k=0;k<8;k++){
-            float v=__half2float(reinterpret_cast<h*>(&a)[k])+origin[c*8+k];
-            float u=__half2float(reinterpret_cast<h*>(&d)[k])+origin[c*8+k+32];
-            reinterpret_cast<h*>(&avg)[k]=__float2half_rn(.5f*(activation(v)+activation(u)));
+            float v=__half2float(reinterpret_cast<h*>(&a)[k]);
+            float u=__half2float(reinterpret_cast<h*>(&d)[k]);
+            if constexpr(V1)
+                reinterpret_cast<h*>(&avg)[k]=__float2half_rn(.5f*__fadd_rn(v1_gelu(v),v1_gelu(u)));
+            else
+                reinterpret_cast<h*>(&avg)[k]=__float2half_rn(.5f*(activation(v+origin[c*8+k])+activation(u+origin[c*8+k+32])));
         }
         reinterpret_cast<uint4*>(combined)[p]=avg;
     }
@@ -1323,7 +1332,29 @@ struct __align__(16) UnpackTile {
   uint4 side_bias[16];  // @47,872
 };
 static_assert(sizeof(UnpackTile)==48128); // <49,152: no attribute; 2 blocks/SM
-
+__device__ __forceinline__ float exact_gelu(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+}
+__device__ __forceinline__ uint2 gelu4(uint2 u) {
+    __half2 const blo = *reinterpret_cast<__half2 const*>(&u.x);
+    __half2 const bhi = *reinterpret_cast<__half2 const*>(&u.y);
+    float2 const bu = __half22float2(blo), bv = __half22float2(bhi);
+    float g0 = exact_gelu(bu.x), g1 = exact_gelu(bu.y);
+    float g2 = exact_gelu(bv.x), g3 = exact_gelu(bv.y);
+    __half2 const glo = __floats2half2_rn(g0, g1);
+    __half2 const ghi = __floats2half2_rn(g2, g3);
+    return make_uint2(*reinterpret_cast<unsigned const*>(&glo), *reinterpret_cast<unsigned const*>(&ghi));
+}
+// Each lane owns a disjoint 8-byte range of the already-swizzled patch.
+// Pointwise GELU commutes with that permutation. No address-taken register
+// array or variable indexing of a uint4: five full passes and five warps.
+__device__ __forceinline__ void activate(UnpackTile& sm, int g) {
+    uint2* cells = reinterpret_cast<uint2*>(&sm.main.patch[g&1][0][0]);
+    #pragma unroll 1
+    for (int i = threadIdx.x; i < 180 * 8; i += 256)
+        cells[i] = gelu4(cells[i]);
+}
+template<bool RMS, bool GELU=false>
 __global__ __launch_bounds__(256,2) void conv_rms_unpack(
     const h* __restrict__ x,const h* __restrict__ sk,const h* __restrict__ w,
     const h* __restrict__ b,const h* __restrict__ sw,const h* __restrict__ sb,
@@ -1371,6 +1402,15 @@ __global__ __launch_bounds__(256,2) void conv_rms_unpack(
             else if(g<3)wt(g+1,s+lead-9);
             if(s==4 && g<3)input(g+1);
             cp_async_commit();
+            if constexpr(GELU) {
+            // Initial patch was committed with wt(0,0). No warp may read it
+            // until every warp has finished the in-place transform.
+            if (g == 0 && s == 0) { activate(sm, 0); __syncthreads(); }
+            // Next patch was committed at tap 4. wait_group 1 + CTA barrier
+            // at tap 6 retires it. Tap 7's barrier publishes the transform;
+            // all current-group reads below use the opposite slot.
+            if (s == 6 && g < 3) activate(sm, g + 1);
+            }
             #pragma unroll
             for(int k=0;k<2;k++){
                 unsigned a[WM][4];
@@ -1425,7 +1465,9 @@ __global__ __launch_bounds__(256,2) void conv_rms_unpack(
     #pragma unroll
     for(int i=0;i<4;i++){
       v[i]=__hadd2(__hadd2(v[i],va[i]),vb[i]);
-      f[i]=__half22float2(v[i]); s[i]=fmaf(f[i].x,f[i].x,f[i].y*f[i].y); }
+      if constexpr(RMS) {f[i]=__half22float2(v[i]); s[i]=fmaf(f[i].x,f[i].x,f[i].y*f[i].y); }
+    }
+    if constexpr(RMS){
     float sq=((s[0]+s[1])+s[2])+s[3];
     unsigned mask=(t&16)?0xffff0000u:0x0000ffffu;
     #pragma unroll
@@ -1433,6 +1475,7 @@ __global__ __launch_bounds__(256,2) void conv_rms_unpack(
     float inv=rsqrtf(fmaf(sq,1.f/128.f,1.f));
     #pragma unroll
     for(int i=0;i<4;i++) v[i]=__floats2half2_rn(f[i].x*inv,f[i].y*inv);
+    }
     cell=q;                                     // each thread owns this cell
   }
   #pragma unroll
@@ -1550,6 +1593,53 @@ __global__ __launch_bounds__(128,2) void wfinal(const half2* __restrict__ x,cons
         }
     }
 }
+__global__ __launch_bounds__(128,2) void final16(const half2* __restrict__ x,const half2* __restrict__ bias,
+ const half2* __restrict__ w, half2* __restrict__ o) {
+    int t=threadIdx.x,l=t&31, row=l>>2,q=l&3;
+    int tile=(blockIdx.x*4+(t>>5))*8+row;
+    int y0=(tile/288)*4,x0=(tile%288)*2;
+    unsigned C[2][2][16]={};
+    #pragma unroll 1
+    for(int st=0;st<5;st++){
+        int k=(4-st)*8;
+        half2 a[4][16];
+        #pragma unroll
+        for(int p=0;p<4;p++){
+            half2 d[4][4];
+            #pragma unroll
+            for(int i=0;i<4;i++){
+                #pragma unroll
+                for(int j=0;j<4;j++){
+                    int y=y0+i+2*(p&1)-1,xx=x0+j-1;
+                    d[i][j]=((unsigned)y<576&&(unsigned)xx<576)? x[(y*576+xx)*40+k+q+(p>>1)*4] : __float2half2_rn(0);
+                }
+            }
+            wfwd(d,a[p]);
+        }
+        #pragma unroll
+        for(int n=0;n<2;n++)
+        #pragma unroll
+        for(int f=0;f<16;f++){
+            int idx=(16*f+8*n+row)*40+k+q;
+            mma_m16n8k16_f16(C[n][0][f],C[n][1][f],word(a[0][f]),word(a[1][f]),word(a[2][f]),word(a[3][f]),
+                                word(w[idx]),word(w[idx+4]),C[n][0][f],C[n][1][f]);
+        }
+    }
+    #pragma unroll
+    for(int n=0;n<2;n++)
+    #pragma unroll
+    for(int r=0;r<2;r++){
+        half2 p[16],y[2][2];
+        #pragma unroll
+        for(int f=0;f<16;f++)p[f]=unpack(C[n][r][f]);
+        winv(p,y,bias[n*4+q]);
+        #pragma unroll
+        for(int i=0;i<2;i++){
+            #pragma unroll
+            for(int j=0;j<2;j++)o[((y0+2*r+i)*576+x0+j)*8+n*4+q]=y[i][j];
+        }
+    }
+}
 } // namespace spmx
 int run(int op,void const* const* in,void* out,cudaStream_t s,void* second=nullptr) noexcept {
     if(!in || !out) return 1;
@@ -1602,7 +1692,7 @@ int run(int op,void const* const* in,void* out,cudaStream_t s,void* second=nullp
             (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(h*)out);
         break;
     case 11:
-        spmx::conv_rms_unpack<<<dim3(18,36),256,sizeof(spmx::UnpackTile),s>>>(
+        spmx::conv_rms_unpack<true><<<dim3(18,36),256,sizeof(spmx::UnpackTile),s>>>(
             (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],
             (const h*)in[4],(const h*)in[5],(h*)out);
         break;
@@ -1621,22 +1711,28 @@ int run(int op,void const* const* in,void* out,cudaStream_t s,void* second=nullp
         spmx::truck<8,3,true,0,true><<<dim3(18,36),256,sizeof(spmx::Tile128<8,3>)+180*sizeof(float),s>>>(
             (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(h*)out);
         break;
+    case 18:
+        spmx::final16<<<1296,128,0,s>>>((const half2*)in[0],(const half2*)in[2],(const half2*)in[1],(half2*)out);
+        break;
+    case 17:
+        spmx::mix48<true,true><<<dim3(36,72),256,0,s>>>(
+            (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(const h*)in[4],
+            nullptr,nullptr,(h*)out);
+        break;
     case 16:
         spmx::chart_gemm<<<dim3(18,36),256,sizeof(spmx::ChartTile),s>>>(
             (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(h*)out);
+        break;
+    case 19:
+        spmx::conv_rms_unpack<false,true><<<dim3(18,36),256,sizeof(spmx::UnpackTile),s>>>(
+            (const h*)in[0],(const h*)in[0],(const h*)in[1],(const h*)in[2],
+            (const h*)in[3],(const h*)in[4],(h*)out);
         break;
     default: return 1;
     }
     return cudaPeekAtLastError()==cudaSuccess?0:1;
 }
 
-#ifdef LOOM_PROBE
-extern "C" __attribute__((visibility("default"))) int loom_probe(
-    int op,const void* a,const void* b,const void* c,const void* d,void* dst,cudaStream_t s) {
-    const void* src[]{a,b,c,d};
-    return run(op,src,dst,s);
-}
-#else
 using namespace nvinfer1;
 struct Shape {
     int d[4]{};
@@ -1675,6 +1771,7 @@ constexpr Shape rgbh{{1,3,N,N},DataType::kHALF},sw80{{23,128,32,0},DataType::kHA
 constexpr Shape chart_e{{32,16,0,0},DataType::kHALF,2};
 constexpr Shape wside{{8,128,16,0},DataType::kHALF,3};
 constexpr Shape g48{{1,N,N,48},DataType::kHALF}, wwin{{4,4,8,80},DataType::kHALF};
+constexpr Shape g80{{1,N,N,80},DataType::kHALF}, w16{{4,4,16,80},DataType::kHALF}, b16{{16,0,0,0},DataType::kHALF,1};
 constexpr Shape inv{{1,288,288,1},DataType::kFLOAT};
 struct Contract { const char* name; int count; Shape slots[8]; };
 constexpr Contract spec[]{
@@ -1695,6 +1792,9 @@ constexpr Contract spec[]{
     {"FR312_TailConv",3,{tile128,wx128,bias128,tile128}},
     {"FR316_ScaleConv",4,{inv,tile128,wx128,bias128,tile128}},
     {"FR318_ChartGemm",4,{tile128,native,wside,chart_e,tile128}},
+    {"Six_MixAct",5,{tile128,tile128,native,wx48,b32,tail32}},
+    {"Six_Final16",3,{g80,w16,b16,native}},
+    {"Six_GeluUnpack",5,{tile128,wx128,bias128,wside,bias128,tile128}},
 };
 class Op final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild,
                  public IPluginV3OneRuntime {
@@ -1775,13 +1875,10 @@ public:
         return new (std::nothrow) Op(id);
     }
 };
-#endif
 } // namespace fl30
-#ifndef LOOM_PROBE
 nvinfer1::IPluginCreatorInterface* const* fr_get_creators_contour(int32_t& nb) noexcept {
-    static fl30::Creator a(0),b(1),d(2),i(3),r(4),m(5),t(6),h(7),g(8),s0(9),s1(10),su(11),wf(12),rr(13),tc(14),sc(15),ch(16);
-    static nvinfer1::IPluginCreatorInterface* const cs[]{&a,&b,&d,&i,&r,&m,&t,&h,&g,&s0,&s1,&su,&wf,&rr,&tc,&sc,&ch};
-    nb=17;
+    static fl30::Creator a(0),b(1),d(2),i(3),r(4),m(5),t(6),h(7),g(8),s0(9),s1(10),su(11),wf(12),rr(13),tc(14),sc(15),ch(16),ma(17),fo(18),u(19);
+    static nvinfer1::IPluginCreatorInterface* const cs[]{&a,&b,&d,&i,&r,&m,&t,&h,&g,&s0,&s1,&su,&wf,&rr,&tc,&sc,&ch,&ma,&fo,&u};
+    nb=20;
     return cs;
 }
-#endif

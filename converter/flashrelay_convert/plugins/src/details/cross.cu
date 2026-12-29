@@ -1,65 +1,24 @@
+// Static SM120 trial: converter fr_phase_crossing.cu, unscaled linear NHWC.
+// Stop at the *rounded* B.  Nothing here approximates G or folds it into J.
 #include "fr_plugin_common.h"
-// Multi-Arch (SM75..SM120) Pure-CUDA Phase-Crossing LayerNorm + Projection (FR_PhaseCrossing)
-// Math:
-//   Inputs: X [1,H,W,128], G [128], OFF [128], W2T_PH [4,32,128] (FP16), B2_PH [4,32] (FP16), S [1,H,W,128]
-//   For each (iy, ix):
-//     y00 = LN32(X[iy, ix])       -> j00 = y00 @ W2T_PH[3]^T + B2_PH[3]  (32 ch)
-//     y01 = LN32(X[iy, ix1])      -> j01 = y01 @ W2T_PH[2]^T + B2_PH[2]  (32 ch)
-//     y10 = LN32(X[iy1, ix])      -> j10 = y10 @ W2T_PH[1]^T + B2_PH[1]  (32 ch)
-//     y11 = LN32(X[iy1, ix1])     -> j11 = y11 @ W2T_PH[0]^T + B2_PH[0]  (32 ch)
-//     j_all[4*c + {0,1,2,3}] = {j00[c], j01[c], j10[c], j11[c]}
-//     B_OUT = half(float(S) + float(j_all)), G_OUT = half(GELU(float(B_OUT)))
-// Design:
-//   - 8x8 spatial tile (9x9 = 81 shared LN inputs, loaded ONCE instead of 4x!)
-//   - 8 warps (256 threads): 2 warps per phase (32 rows x 32 cols each!), WMMA/PTX mma.m16n8k16 (SM75 2x m16n8k8)
-//   - Zero spill on BOTH SM75 and SM120, ~31 KB SMEM -> 3 CTAs/SM on SM120, 2 CTAs/SM on SM75!
 #include <NvInfer.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <new>
 
-namespace fr_phase_crossing {
-__device__ __forceinline__ void st_u4_cs(void* ptr, uint4 v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
-    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
-#else
-    *reinterpret_cast<uint4*>(ptr) = v;
-#endif
-}
+namespace cross117 {
+using namespace nvinfer1;
+using h = __half;
+
 __device__ __forceinline__ void st_u2_cs(void* ptr, uint2 v) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
-    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n" :: "l"(ptr), "r"(v.x), "r"(v.y));
-#else
     *reinterpret_cast<uint2*>(ptr) = v;
-#endif
-}
-__device__ __forceinline__ uint4 ld_u4_cs(void const* ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
-    return v;
-#else
-    return __ldg(reinterpret_cast<uint4 const*>(ptr));
-#endif
 }
 __device__ __forceinline__ uint2 ld_u2_cs(void const* ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
-    uint2 v;
-    asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(ptr));
-    return v;
-#else
     return __ldg(reinterpret_cast<uint2 const*>(ptr));
-#endif
 }
 
-using namespace nvinfer1;
-
-__device__ __forceinline__ float exact_gelu(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
-}
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
     unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -69,42 +28,24 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     unsigned& d0, unsigned& d1,
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1, unsigned c0, unsigned c1) {
-#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
                  "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
                  : "=r"(d0), "=r"(d1)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
-#else
-    unsigned t0, t1;
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3}, {%4}, {%5,%6};\n"
-                 : "=r"(t0), "=r"(t1)
-                 : "r"(a0), "r"(a1), "r"(b0), "r"(c0), "r"(c1));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3}, {%4}, {%5,%6};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a2), "r"(a3), "r"(b1), "r"(t0), "r"(t1));
-#endif
 }
-__device__ __forceinline__ int swz64(int row, int c8) { return c8 ^ (row & 7); }
 __device__ __forceinline__ int jc_swz(int r, int c) { return c ^ ((r & 3) << 1) ^ ((r & 4) << 3); }
 
-template <bool V2_RMS = false>
 __global__ __launch_bounds__(256, 3)
-void phase_crossing_8x8_kernel(
+void cross_b_8x8(
     __half const* __restrict__ X,      // [H, W, 128]
     __half const* __restrict__ G,      // [128]
     __half const* __restrict__ OFF,    // [128]
     __half const* __restrict__ W2T_PH, // [4, 32, 128]
     __half const* __restrict__ B2_PH,  // [4, 32]
     __half const* __restrict__ S,      // [H, W, 128]
-    __half* __restrict__ B_OUT,        // [H, W, 128]
-    __half* __restrict__ G_OUT,        // [H, W, 128]
-    int H, int W) {
+    __half* __restrict__ B_OUT) {
+    constexpr int H = 288, W = 288;
     constexpr int TILE = 8, HW9 = 81;
-    // SMEM: smY[81][136] = 22,032 B; union { smW[4][32][64] = 16,384 B; smJ[64][128] = 16,384 B; } -> total 38,416 B!
-    // Actually: keep smY[81][128] swizzled (20,736 B) + smW[4][32][64] (16,384 B) = 37,120 B -> 2 CTAs/SM SM120, 1 CTA/SM SM75!
-    // Even leaner: 2 K-passes with smW[4][32][64] = 16 KB, OR smY[81][128] (20,736 B) + smW[4][32][32] (8,192 B) = 28,928 B -> 3 CTAs/SM SM120, 2 CTAs/SM SM75!
     __shared__ union {
         struct {
             __half smY[HW9][128];     // 20,736 B (swizzled per 64-col half via swz64!)
@@ -124,8 +65,6 @@ void phase_crossing_8x8_kernel(
         float2 const g1 = __half22float2(*reinterpret_cast<__half2 const*>(&qg.y));
         float2 const o0 = __half22float2(*reinterpret_cast<__half2 const*>(&qo.x));
         float2 const o1 = __half22float2(*reinterpret_cast<__half2 const*>(&qo.y));
-        int const c8_half = (lane >> 1) & 7; // 0..7 in 64-col half? wait: lane 0..15 -> first 64 cols (4 halfs/lane), lane 16..31 -> second 64 cols!
-        (void)c8_half;
         #pragma unroll
         for (int idx = warp; idx < HW9; idx += 8) {
             int const hy = idx / 9, hx = idx - hy * 9;
@@ -253,7 +192,7 @@ void phase_crossing_8x8_kernel(
     }
     __syncthreads();
 
-    // Step 4: Coalesced S + J -> B_OUT, GELU(B_OUT) -> G_OUT (8 rows per warp!)
+    // Do not change the two independent rounding sites: scatter J, then S+J.
     #pragma unroll
     for (int it = 0; it < 8; ++it) {
         int const r = warp + it * 8;
@@ -272,116 +211,117 @@ void phase_crossing_8x8_kernel(
         __half2 const blo = __floats2half2_rn(su.x + ju.x, su.y + ju.y);
         __half2 const bhi = __floats2half2_rn(sv.x + jv.x, sv.y + jv.y);
         st_u2_cs(reinterpret_cast<uint2*>(B_OUT + p * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&blo), *reinterpret_cast<unsigned const*>(&bhi)));
-        float2 const bu = __half22float2(blo), bv = __half22float2(bhi);
-        float g0 = exact_gelu(bu.x), g1 = exact_gelu(bu.y);
-        float g2 = exact_gelu(bv.x), g3 = exact_gelu(bv.y);
-        if constexpr (V2_RMS) {
-            float sq = fmaf(g0, g0, g1 * g1) + fmaf(g2, g2, g3 * g3);
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
-            float const inv = rsqrtf(1.0f + sq * (1.0f / 128.0f));
-            g0 *= inv; g1 *= inv; g2 *= inv; g3 *= inv;
-        }
-        __half2 const glo = __floats2half2_rn(g0, g1);
-        __half2 const ghi = __floats2half2_rn(g2, g3);
-        st_u2_cs(reinterpret_cast<uint2*>(G_OUT + p * 128) + lane, make_uint2(*reinterpret_cast<unsigned const*>(&glo), *reinterpret_cast<unsigned const*>(&ghi)));
     }
 }
 
-class PhaseCrossingPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
-    int32_t hwc8_{0}, v2_rms_{0};
-    PluginField f_[2];
-    PluginFieldCollection fc_{2, f_};
-    void init_f() noexcept {
-        f_[0] = {"hwc8", &hwc8_, PluginFieldType::kINT32, 1};
-        f_[1] = {"v2_rms", &v2_rms_, PluginFieldType::kINT32, 1};
+int launch_gelu_truck(h const* x, h const* w, h const* b, h* y, cudaStream_t stream) noexcept;
+
+struct Shape117 {
+    int rank, d[4];
+    bool matches(PluginTensorDesc const& v) const noexcept {
+        if (v.type != DataType::kHALF || v.format != TensorFormat::kLINEAR ||
+            v.dims.nbDims != rank) return false;
+        for (int i = 0; i < rank; ++i) if (v.dims.d[i] != d[i]) return false;
+        return true;
     }
+};
+constexpr Shape117 image{4,{1,288,288,128}}, vec{1,{128}};
+constexpr Shape117 cross_in[] = {image, vec, vec, {3,{4,32,128}}, {2,{4,32}}, image};
+constexpr Shape117 truck_in[] = {image, {3,{36,128,32}}, vec};
+
+template<bool Truck>
+struct Contract {
+    static constexpr int count = Truck ? 3 : 6;
+    static constexpr char const* name = Truck ? "Six_GeluResidual128" : "Six_CrossB";
+    static bool input(int i, PluginTensorDesc const& d) noexcept {
+        return (Truck ? truck_in : cross_in)[i].matches(d);
+    }
+};
+
+// Two fixed v1 plugin creators; neither has runtime fields or an alias contract.
+template<bool Truck>
+class Op final : public IPluginV3, public IPluginV3OneCore,
+                 public IPluginV3OneBuild, public IPluginV3OneRuntime {
+    using C = Contract<Truck>;
+    PluginFieldCollection fields_{0, nullptr};
 public:
-    explicit PhaseCrossingPlugin(int32_t h = 0, int32_t r = 0) : hwc8_(h), v2_rms_(r) { init_f(); }
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) PhaseCrossingPlugin(hwc8_, v2_rms_); }
+    IPluginV3* clone() noexcept override { return new (std::nothrow) Op; }
     IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { return clone(); }
-    char const* getPluginName() const noexcept override { return "FR_PhaseCrossing"; }
+    char const* getPluginName() const noexcept override { return C::name; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
-    int32_t getNbOutputs() const noexcept override { return 2; }
-    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const*, int32_t ni) const noexcept override {
-        if (!out || no != 2 || ni != 6) return 1; out[0] = out[1] = DataType::kHALF; return 0;
+    int32_t getNbOutputs() const noexcept override { return 1; }
+    int32_t getOutputDataTypes(DataType* out, int32_t no, DataType const* in, int32_t ni) const noexcept override {
+        if (!out || !in || no != 1 || ni != C::count) return 1;
+        out[0] = DataType::kHALF;
+        return 0;
     }
-    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns, DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
-        if (!in || !out || ni != 6 || no != 2 || ns != 0) return 1;
-        out[0] = in[5]; out[1] = in[5]; return 0;
+    int32_t getOutputShapes(DimsExprs const* in, int32_t ni, DimsExprs const*, int32_t ns,
+                            DimsExprs* out, int32_t no, IExprBuilder&) noexcept override {
+        if (!in || !out || ni != C::count || no != 1 || ns != 0) return 1;
+        out[0] = in[Truck ? 0 : 5];
+        return 0;
     }
-    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io, int32_t ni, int32_t no) noexcept override {
-        if (!io || ni != 6 || no != 2 || p < 0 || p >= 8) return false;
-        bool const is_act = (p == 0 || p == 5 || p == 6 || p == 7);
-        if (is_act ? !fr_match_nhwc_fmt(p, io, 0, hwc8_ != 0) : (io[p].desc.format != TensorFormat::kLINEAR)) return false;
-        return io[p].desc.type == DataType::kHALF;
+    bool supportsFormatCombination(int32_t p, DynamicPluginTensorDesc const* io,
+                                   int32_t ni, int32_t no) noexcept override {
+        return io && ni == C::count && no == 1 && p >= 0 && p <= ni &&
+               io[p].desc.type == DataType::kHALF && io[p].desc.format == TensorFormat::kLINEAR;
     }
-    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni, DynamicPluginTensorDesc const*, int32_t no) noexcept override {
-        int const cd = hwc8_ ? 1 : 3;
-        return (ni == 6 && no == 2 && in[0].desc.dims.d[cd] == 128 && in[5].desc.dims.d[cd] == 128) ? 0 : 1;
+    int32_t configurePlugin(DynamicPluginTensorDesc const* in, int32_t ni,
+                            DynamicPluginTensorDesc const* out, int32_t no) noexcept override {
+        if (!in || !out || ni != C::count || no != 1 || !image.matches(out[0].desc)) return 1;
+        for (int i = 0; i < ni; ++i) if (!C::input(i, in[i].desc)) return 1;
+        return 0;
     }
-    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t, DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
-    int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override { return 0; }
-    int32_t enqueue(PluginTensorDesc const* in, PluginTensorDesc const*, void const* const* inputs, void* const* outputs, void*, cudaStream_t stream) noexcept override {
-        int const H = static_cast<int>(in[0].dims.d[hwc8_ ? 2 : 1]), W = static_cast<int>(in[0].dims.d[hwc8_ ? 3 : 2]);
-        dim3 grid((W + 7) / 8, (H + 7) / 8, 1);
-        if (v2_rms_) {
-            phase_crossing_8x8_kernel<true><<<grid, 256, 0, stream>>>(
-                static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
-                static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
-                static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
-                static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
+    size_t getWorkspaceSize(DynamicPluginTensorDesc const*, int32_t,
+                            DynamicPluginTensorDesc const*, int32_t) const noexcept override { return 0; }
+    int32_t onShapeChange(PluginTensorDesc const* in, int32_t ni,
+                          PluginTensorDesc const* out, int32_t no) noexcept override {
+        if (!in || !out || ni != C::count || no != 1 || !image.matches(out[0])) return 1;
+        for (int i = 0; i < ni; ++i) if (!C::input(i, in[i])) return 1;
+        return 0;
+    }
+    int32_t enqueue(PluginTensorDesc const* d, PluginTensorDesc const* od,
+                    void const* const* in, void* const* out, void*, cudaStream_t stream) noexcept override {
+        if (!in || !out || !out[0] || onShapeChange(d, C::count, od, 1)) return 1;
+        for (int i = 0; i < C::count; ++i) if (!in[i] || in[i] == out[0]) return 1;
+        auto arg = [&](int i) { return static_cast<h const*>(in[i]); };
+        h* y = static_cast<h*>(out[0]);
+        if constexpr (Truck) {
+            return launch_gelu_truck(arg(0), arg(1), arg(2), y, stream);
         } else {
-            phase_crossing_8x8_kernel<false><<<grid, 256, 0, stream>>>(
-                static_cast<__half const*>(inputs[0]), static_cast<__half const*>(inputs[1]),
-                static_cast<__half const*>(inputs[2]), static_cast<__half const*>(inputs[3]),
-                static_cast<__half const*>(inputs[4]), static_cast<__half const*>(inputs[5]),
-                static_cast<__half*>(outputs[0]), static_cast<__half*>(outputs[1]), H, W);
+            cross_b_8x8<<<dim3(36,36),256,0,stream>>>(arg(0), arg(1), arg(2), arg(3), arg(4), arg(5), y);
+            return cudaGetLastError() == cudaSuccess ? 0 : 1;
         }
-        return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }
-    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fc_; }
+    PluginFieldCollection const* getFieldsToSerialize() noexcept override { return &fields_; }
 };
 
-class PhaseCrossingCreator final : public IPluginCreatorV3One {
-    PluginField f_[2]; PluginFieldCollection fc_{2, f_};
+template<bool Truck>
+class Creator final : public IPluginCreatorV3One {
+    PluginFieldCollection fields_{0, nullptr};
 public:
-    PhaseCrossingCreator() {
-        f_[0] = {"hwc8", nullptr, PluginFieldType::kINT32, 1};
-        f_[1] = {"v2_rms", nullptr, PluginFieldType::kINT32, 1};
-    }
-    char const* getPluginName() const noexcept override { return "FR_PhaseCrossing"; }
+    char const* getPluginName() const noexcept override { return Contract<Truck>::name; }
     char const* getPluginVersion() const noexcept override { return "1"; }
     char const* getPluginNamespace() const noexcept override { return ""; }
-    PluginFieldCollection const* getFieldNames() noexcept override { return &fc_; }
-    IPluginV3* createPlugin(char const*, PluginFieldCollection const* fc, TensorRTPhase) noexcept override {
-        int32_t h = 0, r = 0;
-        if (fc) for (int32_t i = 0; i < fc->nbFields; ++i) {
-            if (!std::strcmp(fc->fields[i].name, "hwc8")) h = *static_cast<int32_t const*>(fc->fields[i].data);
-            else if (!std::strcmp(fc->fields[i].name, "v2_rms")) r = *static_cast<int32_t const*>(fc->fields[i].data);
-        }
-        return new (std::nothrow) PhaseCrossingPlugin(h, r);
+    PluginFieldCollection const* getFieldNames() noexcept override { return &fields_; }
+    IPluginV3* createPlugin(char const*, PluginFieldCollection const* f, TensorRTPhase) noexcept override {
+        if (f && f->nbFields) return nullptr;
+        return new (std::nothrow) Op<Truck>;
     }
 };
+} // namespace cross117
 
-static PhaseCrossingCreator g_creator;
-} // namespace fr_phase_crossing
-
-nvinfer1::IPluginCreatorInterface* const* fr_get_creators_phase_crossing(int32_t& nb) noexcept {
-    static nvinfer1::IPluginCreatorInterface* const cs[] = {&fr_phase_crossing::g_creator};
-    nb = 1; return cs;
+nvinfer1::IPluginCreatorInterface* const* six_group_cross(int32_t& n) noexcept {
+    static cross117::Creator<false> cross;
+    static cross117::Creator<true> conv;
+    static nvinfer1::IPluginCreatorInterface* const creators[] = {&cross, &conv};
+    n = 2;
+    return creators;
 }
-
-#ifndef FR_UNIFIED_PLUGIN_LIB
-extern "C" FR_EXPORT nvinfer1::IPluginCreatorInterface* const* getCreators(int32_t& nb) {
-    return fr_get_creators_phase_crossing(nb);
-}
-extern "C" FR_EXPORT void setLoggerFinder(nvinfer1::ILoggerFinder*) {}
-#endif

@@ -30,10 +30,10 @@ def export_onnx(
     """Auto-detect `flashrelay_details` vs `flashrelay_denoise` and export static 576x576 ONNX + manifest."""
     state, _ = read_state(checkpoint, state_key)
     family, _ = detect_family(state)
+    if family == "flashrelay_details":
+        return _details.export_onnx(checkpoint, state, scale, STATIC_SIZE if size is None else size)
     del state
-    if family == "flashrelay_denoise":
-        return _denoise.export_onnx(checkpoint, scale=scale, size=size, state_key=state_key)
-    return _details.export_onnx(checkpoint, scale=scale, size=size, state_key=state_key)
+    return _denoise.export_onnx(checkpoint, scale=scale, size=size, state_key=state_key)
 
 
 def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
@@ -56,13 +56,8 @@ def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
         raise UserError("This .onnx file was not written by flashrelay-convert.")
 
     family = raw_manifest.get("family")
-    spec_model = raw_manifest.get("specialization", {}).get("model") if isinstance(raw_manifest.get("specialization"), dict) else None
-    structure = raw_manifest.get("structure") if isinstance(raw_manifest.get("structure"), dict) else {}
-    if (
-        family == "flashrelay_denoise"
-        or spec_model == "flashrelay_denoise"
-        or raw_manifest.get("schema") == 12
-        or "wiring" in structure
-    ):
+    if family == "flashrelay_details":
+        return _details.read_manifest(proto, raw_manifest)
+    if family == "flashrelay_denoise":
         return _denoise.read_manifest(onnx_bytes)
-    return _details.read_manifest(onnx_bytes)
+    raise UserError("Expected a flashrelay_details or flashrelay_denoise ONNX manifest.")

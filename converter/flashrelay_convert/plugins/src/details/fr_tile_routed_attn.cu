@@ -1,3 +1,4 @@
+#define FR_IET_PAIR_V 0
 #include "fr_plugin_common.h"
 #include <NvInfer.h>
 #include <cuda_fp16.h>
@@ -338,6 +339,18 @@ __global__ __launch_bounds__(256, 4) void iet_v2_pool_desc_kernel(
 }
 
 
+// SM120, fixed packed 288^2. Route ranking, seed-mass branches, math,
+// shapes and launch geometry are independent of these schedule switches.
+#ifndef FR_IET_EARLY_SELF
+#define FR_IET_EARLY_SELF 1
+#endif
+#ifndef FR_IET_PAIR_V
+#define FR_IET_PAIR_V 1
+#endif
+#ifndef FR_IET_CACHE_PK
+#define FR_IET_CACHE_PK 0
+#endif
+
 template <int MODE, bool PACK_QK, bool V_PERM, bool HALF_QK = true>
 __global__ __launch_bounds__(256, 2)
 void iet_far_v2_kernel(
@@ -374,6 +387,50 @@ void iet_far_v2_kernel(
 
     __shared__ int sm_tids[4];
 
+    constexpr bool EARLY = FR_IET_EARLY_SELF && PACK_QK && V_PERM && HALF_QK;
+    // Use the exact same range reduction even at zero displacement: the
+    // frequency signs, signed zeros and the order of the FMAs are significant.
+    auto set_rotation = [&](int kt, int f, int k_tile) FR_LAMBDA_INLINE {
+        int const ky = k_tile / tw, kx = k_tile - ky * tw;
+        float const* fp = freq_in + fhead * 8;
+        float const dy16 = static_cast<float>(ky - qy) * 16.0f;
+        float const dx16 = static_cast<float>(kx - qx) * 16.0f;
+        float phi = fmaf(dy16, __ldg(fp + f * 2), dx16 * __ldg(fp + f * 2 + 1));
+        phi -= rintf(phi * 0.15915494309189534f) * 6.2831853071795865f;
+        sm_rot[kt][f]     = __cosf(phi);
+        sm_rot[kt][f + 4] = __sinf(phi);
+    };
+    auto store_pos_k = [&](int slot, int r, int kt, float4 cl4, float4 sl4) FR_LAMBDA_INLINE {
+        float4 const rc4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][0]);
+        float4 const rs4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][4]);
+        __align__(16) __half2 h_out[4];
+        h_out[0] = __floats2half2_rn(fmaf(cl4.x, rc4.x, -sl4.x * rs4.x), fmaf(cl4.y, rc4.y, -sl4.y * rs4.y));
+        h_out[1] = __floats2half2_rn(fmaf(cl4.z, rc4.z, -sl4.z * rs4.z), fmaf(cl4.w, rc4.w, -sl4.w * rs4.w));
+        h_out[2] = __floats2half2_rn(fmaf(sl4.x, rc4.x,  cl4.x * rs4.x), fmaf(sl4.y, rc4.y,  cl4.y * rs4.y));
+        h_out[3] = __floats2half2_rn(fmaf(sl4.z, rc4.z,  cl4.z * rs4.z), fmaf(sl4.w, rc4.w,  cl4.w * rs4.w));
+        *reinterpret_cast<uint4*>(&kv[slot][0][r][swz32_v2(r, 3) * 8]) = *reinterpret_cast<uint4*>(h_out);
+    };
+
+#if FR_IET_CACHE_PK
+    // Optional: read each unrotated FP32 local phase once per CTA, not
+    // once per selected tile. The consecutive float4 producer and the
+    // stride-2 readers both cover 32 distinct 4-byte banks per 8 lanes.
+    __shared__ __align__(16) float4 pk_cache[2 * BM];
+    auto pk_index = [](int vec) FR_LAMBDA_INLINE {
+        return vec ^ ((vec >> 3) & 1);
+    };
+    if (warp >= 1 && warp <= 4) {
+        // If slab 0 is already being loaded by warp 7, let it publish
+        // those exact float4s. Otherwise include slab 0 here.
+        #pragma unroll
+        for (int slab = EARLY ? 1 : 0; slab < 4; ++slab) {
+            int const j = slab * 128 + tid - 32;
+            cp_async_16(&pk_cache[pk_index(j)],
+                        reinterpret_cast<float4 const*>(pk_loc) + fhead * 512 + j);
+        }
+        cp_async_commit();
+    }
+#endif
     int const tid_base = (fhead * nt + q_tile) * 4;
     if (warp == 0) {
         if constexpr (MODE == 0) {
@@ -408,7 +465,7 @@ void iet_far_v2_kernel(
                 int const cy=cid/tw, cx=cid-cy*tw;
                 float const dy=static_cast<float>(cy-qy),dx=static_cast<float>(cx-qx);
                 float const dist=sqrtf(dy*dy+dx*dx+1e-12f)*(1.f/16.f);
-                sc=dot-(MODE==0 ? .12f : .04f)*dist;
+                sc=fmaf(-(MODE==0 ? .12f : .04f),dist,dot);
             }
             bool const ok=sc>-1e29f;
             // All candidates rank against the same ballot; an out-of-range kth
@@ -477,7 +534,7 @@ void iet_far_v2_kernel(
                 int const cy=cid/tw, cx=cid-cy*tw;
                 float const dy=static_cast<float>(cy-qy),dx=static_cast<float>(cx-qx);
                 float const dist=sqrtf(dy*dy+dx*dx+1e-12f)*(1.f/16.f);
-                sc=dot-(MODE==0 ? .12f : .04f)*dist;
+                sc=fmaf(-(MODE==0 ? .12f : .04f),dist,dot);
             }
             bool const ok=sc>-1e29f;
             // All candidates rank against the same ballot; an out-of-range kth
@@ -502,20 +559,94 @@ void iet_far_v2_kernel(
         }
         __syncwarp();
         if (lane < 4) { int id = sm_tids[lane]; sm_org[lane] = (id / 18) * 16 * 288 + (id % 18) * 16; }
-        if(lane<16){
-            int const kt=lane>>2,f=lane&3;
-            int const k_tile = sm_tids[kt];
-            int const ky = k_tile / tw, kx = k_tile - ky * tw;
-            float const* fp = freq_in + fhead * 8;
-            float const dy16 = static_cast<float>(ky - qy) * 16.0f;
-            float const dx16 = static_cast<float>(kx - qx) * 16.0f;
-            float phi = dy16 * __ldg(fp + f * 2 + 0) + dx16 * __ldg(fp + f * 2 + 1);
-            phi -= rintf(phi * 0.15915494309189534f) * 6.2831853071795865f;
-            sm_rot[kt][f]     = __cosf(phi);
-            sm_rot[kt][f + 4] = __sinf(phi);
+        if (lane < 16 && (!EARLY || lane >= 4)) {
+            set_rotation(lane >> 2, lane & 3, sm_tids[lane >> 2]);
         }
-    }
-    else {
+    } else if constexpr (EARLY) {
+        // Warps 1..4 load all Q while warp 0 ranks candidates. One lane owns
+        // two complete rows. Issue all eight vector loads before half scaling.
+        if (warp <= 4) {
+            int const q_base = qy * 16 * W + qx * 16;
+            int const u = tid - 32;
+            uint4 x[2][4];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int const r = u + 128 * j;
+                int const mp = q_base + (r >> 4) * W + (r & 15);
+                __half const* q = qkvg + qk_off_packed(mp, ghead * 24);
+                #pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    x[j][c] = __ldg(reinterpret_cast<uint4 const*>(q + c * 64));
+                }
+                x[j][3] = __ldg(reinterpret_cast<uint4 const*>(pq_loc + (fhead * 256 + r) * 8));
+            }
+            __half2 const sc_h = __float2half2_rn(1.4426950408889634f * 0.2041241452319315f);
+            unsigned const sc_u = *reinterpret_cast<unsigned const*>(&sc_h);
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int const r = u + 128 * j;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint4 v = x[j][c];
+                    v.x = mul_f16x2(v.x, sc_u); v.y = mul_f16x2(v.y, sc_u);
+                    v.z = mul_f16x2(v.z, sc_u); v.w = mul_f16x2(v.w, sc_u);
+                    *reinterpret_cast<uint4*>(&qs[r][swz32_v2(r, c) * 8]) = v;
+                }
+            }
+        } else {
+            // Modes 0/1 unconditionally put q_tile first. Graph mode 2
+            // takes IDs directly from those modes; still honor the loaded ID.
+            int first = q_tile;
+            if constexpr (MODE == 2) first = __ldg(ids_in + tid_base);
+            if (warp <= 6) {
+                // Warps 5..6: K[0:64,0:24] and V[0:64,0:32] of slab 0.
+                int const u = tid - 160;
+                int const base = (first / tw) * 16 * W + (first % tw) * 16;
+                int const mp = base + (u >> 4) * W + (u & 15);
+                __half const* k = qkvg + qk_off_packed(mp, 96 + ghead * 24);
+                #pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    cp_async_16(&kv[0][0][u][swz32_v2(u, c) * 8], k + c * 64);
+                }
+                int const c = u & 3;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int const r = 16 * j + (u >> 2);
+                    int const vmp = base + j * W + (u >> 2);
+                    cp_async_16(&kv[0][1][r][swz32_v2(r, c) * 8],
+                                qkvg + vg_off_packed(M_tot, vmp, 192 + ghead * 32 + c * 8));
+                }
+                cp_async_commit();
+                cp_async_wait<0>();
+            } else {
+                // Warp 7 owns rotation[0] and the positional K stripe. Keep
+                // the ID a runtime operand even when the tile is known to be
+                // self: do not fold signed-zero phase products into constants.
+                __shared__ volatile int phase_tile;
+                float4 cl[2], sl[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int const r = lane + 32 * j;
+                    float const* pk_p = pk_loc + (fhead * 256 + r) * 8;
+                    cl[j] = __ldg(reinterpret_cast<float4 const*>(pk_p + 0));
+                    sl[j] = __ldg(reinterpret_cast<float4 const*>(pk_p + 4));
+                }
+                if (lane == 0) phase_tile = first;
+                __syncwarp();
+                if (lane < 4) set_rotation(0, lane, phase_tile);
+                __syncwarp();
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+#if FR_IET_CACHE_PK
+                    int const v = 2 * (lane + 32 * j);
+                    pk_cache[pk_index(v)]     = cl[j];
+                    pk_cache[pk_index(v + 1)] = sl[j];
+#endif
+                    store_pos_k(0, lane + 32 * j, 0, cl[j], sl[j]);
+                }
+            }
+        }
+    } else {
         // Overlap self-tile Q staging across warps 1..7 (224 threads) while warp 0 routes!
         __half2 const sc_h = __float2half2_rn(1.4426950408889634f * 0.2041241452319315f);
         unsigned const sc_u = *reinterpret_cast<unsigned const*>(&sc_h);
@@ -538,6 +669,10 @@ void iet_far_v2_kernel(
             *reinterpret_cast<uint4*>(&qs[rr][swz32_v2(rr, c) * 8]) = x;
         }
     }
+#if FR_IET_CACHE_PK
+    if (warp >= 1 && warp <= 4) cp_async_wait<0>();
+    asm volatile("" ::: "memory");
+#endif
     __syncthreads();
 
     auto stage = [&](int iter_idx, int slot) FR_LAMBDA_INLINE {
@@ -561,23 +696,23 @@ void iet_far_v2_kernel(
         } else {
             int const r = tid - 192;
             int const loc_k = slab * 64 + r;
+#if FR_IET_CACHE_PK
+            float4 const cl4 = pk_cache[pk_index(2 * loc_k)];
+            float4 const sl4 = pk_cache[pk_index(2 * loc_k + 1)];
+#else
             float const* pk_p = pk_loc + (fhead * 256 + loc_k) * 8;
             float4 const cl4 = __ldg(reinterpret_cast<float4 const*>(pk_p + 0));
             float4 const sl4 = __ldg(reinterpret_cast<float4 const*>(pk_p + 4));
-            float4 const rc4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][0]);
-            float4 const rs4 = *reinterpret_cast<float4 const*>(&sm_rot[kt][4]);
-            __half2 h_out[4];
-            h_out[0] = __floats2half2_rn(fmaf(cl4.x, rc4.x, -sl4.x * rs4.x), fmaf(cl4.y, rc4.y, -sl4.y * rs4.y));
-            h_out[1] = __floats2half2_rn(fmaf(cl4.z, rc4.z, -sl4.z * rs4.z), fmaf(cl4.w, rc4.w, -sl4.w * rs4.w));
-            h_out[2] = __floats2half2_rn(fmaf(sl4.x, rc4.x,  cl4.x * rs4.x), fmaf(sl4.y, rc4.y,  cl4.y * rs4.y));
-            h_out[3] = __floats2half2_rn(fmaf(sl4.z, rc4.z,  cl4.z * rs4.z), fmaf(sl4.w, rc4.w,  cl4.w * rs4.w));
-            *reinterpret_cast<uint4*>(&kv[slot][0][r][swz32_v2(r, 3) * 8]) = *reinterpret_cast<uint4*>(h_out);
+#endif
+            store_pos_k(slot, r, kt, cl4, sl4);
         }
         cp_async_commit();
     };
     float smass0[2]={}, smass1[2]={}; constexpr int N=1024;
     unsigned maxlog_h[2] = {0xfbfffbffu,0xfbfffbffu}; float denom0[2]={},denom1[2]={},acc[2][4][4]={};
-    stage(0, 0); cp_async_wait<0>(); __syncthreads();
+    if constexpr (!EARLY) {
+        stage(0, 0); cp_async_wait<0>(); __syncthreads();
+    }
 
     #pragma unroll 1
     for (int iter = 0; iter < N / BN; ++iter) {
@@ -602,6 +737,11 @@ void iet_far_v2_kernel(
            }
                 if (kh == 0 && iter+1 < N / BN) stage(iter+1, cur_st^1);
             }
+#if FR_IET_PAIR_V
+        // Keep each slice's own vote, maximum, correction and reduction.
+        // The probability bits replace the dead logits in sh0/sh1.
+        float scale0[2], scale1[2];
+#endif
         #pragma unroll
         for(int num=0;num<2;num++){
             unsigned m0_h = 0xfbffu | (0xfbffu << 16), m1_h = m0_h;
@@ -616,7 +756,7 @@ void iet_far_v2_kernel(
             pm = max_f16x2(pm, __shfl_xor_sync(0xffffffffu, pm, 2));
             unsigned const new_m = max_f16x2(maxlog_h[num], pm);
             bool const same_m = __all_sync(0xffffffffu, new_m == maxlog_h[num]);
-        float corr0 = 1.f, corr1 = 1.f;
+            float corr0 = 1.f, corr1 = 1.f;
             if (!same_m) {
                 float2 const old_f = __half22float2(h2bits(maxlog_h[num]));
                 float2 const new_f = __half22float2(h2bits(new_m));
@@ -626,7 +766,12 @@ void iet_far_v2_kernel(
             }
             unsigned const mn0_u = __byte_perm(new_m, 0u, 0x1010);
             unsigned const mn1_u = __byte_perm(new_m, 0u, 0x3232);
+#if FR_IET_PAIR_V
+            scale0[num] = corr0;
+            scale1[num] = corr1;
+#else
             unsigned pv0[4] = {0u, 0u, 0u, 0u}, pv1[4] = {0u, 0u, 0u, 0u};
+#endif
             __half2 sum0_h = __float2half2_rn(0.f), sum1_h = __float2half2_rn(0.f);
             #pragma unroll
             for (int kk = 0; kk < NKK; ++kk) {
@@ -636,6 +781,10 @@ void iet_far_v2_kernel(
                 unsigned a3 = ex2_f16x2(sub_f16x2(sh1[num][kk * 2 + 1], mn1_u));
                 sum0_h = __hadd2(sum0_h, __hadd2(*reinterpret_cast<__half2*>(&a0), *reinterpret_cast<__half2*>(&a2)));
                 sum1_h = __hadd2(sum1_h, __hadd2(*reinterpret_cast<__half2*>(&a1), *reinterpret_cast<__half2*>(&a3)));
+#if FR_IET_PAIR_V
+                sh0[num][kk * 2 + 0] = a0; sh1[num][kk * 2 + 0] = a1;
+                sh0[num][kk * 2 + 1] = a2; sh1[num][kk * 2 + 1] = a3;
+#else
                 int const vr = kk * 16 + (lane & 15);
                 #pragma unroll
                 for (int vj2 = 0; vj2 < 2; ++vj2) {
@@ -644,7 +793,9 @@ void iet_far_v2_kernel(
                     mma_m16n8k16_f16(pv0[vj2 * 2 + 0], pv1[vj2 * 2 + 0], a0, a1, a2, a3, v0, v1, pv0[vj2 * 2 + 0], pv1[vj2 * 2 + 0]);
                     mma_m16n8k16_f16(pv0[vj2 * 2 + 1], pv1[vj2 * 2 + 1], a0, a1, a2, a3, v2, v3, pv0[vj2 * 2 + 1], pv1[vj2 * 2 + 1]);
                 }
+#endif
             }
+#if !FR_IET_PAIR_V
             #pragma unroll
             for (int vj = 0; vj < 4; ++vj) {
                 float2 u = __half22float2(*reinterpret_cast<__half2*>(&pv0[vj]));
@@ -652,11 +803,12 @@ void iet_far_v2_kernel(
                 acc[num][vj][0] = fmaf(acc[num][vj][0], corr0, u.x); acc[num][vj][1] = fmaf(acc[num][vj][1], corr0, u.y);
                 acc[num][vj][2] = fmaf(acc[num][vj][2], corr1, v.x); acc[num][vj][3] = fmaf(acc[num][vj][3], corr1, v.y);
             }
+#endif
             float2 sf0 = __half22float2(sum0_h), sf1 = __half22float2(sum1_h);
             float sum0 = sf0.x + sf0.y, sum1 = sf1.x + sf1.y;
             sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
             sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
-                denom0[num] = fmaf(denom0[num], corr0, sum0); denom1[num] = fmaf(denom1[num], corr1, sum1);
+            denom0[num] = fmaf(denom0[num], corr0, sum0); denom1[num] = fmaf(denom1[num], corr1, sum1);
             if constexpr (IS_SEED) {
                 int const kt = iter >> 2;
                 if (kt == t4) {
@@ -668,6 +820,44 @@ void iet_far_v2_kernel(
                 }
             }
         }
+#if FR_IET_PAIR_V
+        // A V fragment is common to both 16-row slices of this warp.
+        // Neither PV accumulator crosses slices. For each (num,vj), the
+        // same four K16 MMA steps precede the single FP32 update.
+        unsigned pv0[2][4] = {}, pv1[2][4] = {};
+        #pragma unroll
+        for (int kk = 0; kk < NKK; ++kk) {
+            int const vr = kk * 16 + (lane & 15);
+            #pragma unroll
+            for (int vj2 = 0; vj2 < 2; ++vj2) {
+                unsigned v0, v1, v2, v3;
+                ldmatrix_x4_trans(v0, v1, v2, v3,
+                    &kv[cur_st][1][vr][8 * swz32_v2(vr, vj2 * 2 + (lane >> 4))]);
+                #pragma unroll
+                for (int num = 0; num < 2; ++num) {
+                    int const j = vj2 * 2;
+                    unsigned const a0 = sh0[num][kk * 2], a1 = sh1[num][kk * 2];
+                    unsigned const a2 = sh0[num][kk * 2 + 1], a3 = sh1[num][kk * 2 + 1];
+                    mma_m16n8k16_f16(pv0[num][j], pv1[num][j], a0, a1, a2, a3,
+                                      v0, v1, pv0[num][j], pv1[num][j]);
+                    mma_m16n8k16_f16(pv0[num][j+1], pv1[num][j+1], a0, a1, a2, a3,
+                                      v2, v3, pv0[num][j+1], pv1[num][j+1]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int num = 0; num < 2; ++num) {
+            #pragma unroll
+            for (int vj = 0; vj < 4; ++vj) {
+                float2 const u = __half22float2(h2bits(pv0[num][vj]));
+                float2 const v = __half22float2(h2bits(pv1[num][vj]));
+                acc[num][vj][0] = fmaf(acc[num][vj][0], scale0[num], u.x);
+                acc[num][vj][1] = fmaf(acc[num][vj][1], scale0[num], u.y);
+                acc[num][vj][2] = fmaf(acc[num][vj][2], scale1[num], v.x);
+                acc[num][vj][3] = fmaf(acc[num][vj][3], scale1[num], v.y);
+            }
+        }
+#endif
         if (iter + 1 < N / BN) { cp_async_wait<0>(); __syncthreads(); }
     }
 
@@ -871,7 +1061,7 @@ public:
         int const req_in = (mode_ == 0) ? 10 : (mode_ == 1 ? 12 : 11);
         if (!in || nbIn != req_in || nbOut != getNbOutputs()) return 1;
         if (in[0].desc.dims.nbDims != 4 || in[0].desc.dims.d[0] != 1 || in[0].desc.dims.d[hwc8_ ? 1 : 3] != 128) return 1;
-        if (hwc8_ || !pack_qk_ || !half_qk_ || !qk_norm_ || !v_perm_ ||
+        if ((mode_==0 && !emit_ids_) || hwc8_ || !pack_qk_ || !half_qk_ || qk_norm_ || !v_perm_ ||
             in[0].desc.dims.d[1]!=288 || in[0].desc.dims.d[2]!=288 ||
             mode_<0 || mode_>2 || (near_shift_!=0 && near_shift_!=4)) return 1;
         return 0;
@@ -944,7 +1134,7 @@ public:
         auto const* freq_in = static_cast<float  const*>(in[9]);
         auto* yo = static_cast<__half*>(out[0]);
 
-        if (hwc8_ || !eff_pack_qk || !half_qk_ || !qk_norm_ || !v_perm_ || H!=288 || W!=288) return 1;
+        if (hwc8_ || !eff_pack_qk || !half_qk_ || qk_norm_ || !v_perm_ || H!=288 || W!=288) return 1;
         size_t const qkvg_bytes = align256(static_cast<size_t>(M) * 320u * sizeof(__half));
         auto* qkvg_ws = static_cast<__half*>(workspace);
         void* desc_ws = static_cast<char*>(workspace) + qkvg_bytes;

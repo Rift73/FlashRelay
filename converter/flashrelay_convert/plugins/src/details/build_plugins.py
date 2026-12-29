@@ -1,14 +1,8 @@
-"""Cross-platform builder and auditor for the unified FlashRelay TensorRT plugin library.
+"""Build the two-platform FlashRelay Details TensorRT IPluginV3 library.
 
-Compiles all 23 FlashRelay pure-CUDA IPluginV3 units into ONE self-contained
-library with static CUDA runtime (`--cudart static`) and zero link-time dependency
-on `nvinfer` (header-only IPluginV3 ABI):
-  - Windows: `../bin/flashrelay_trt_plugins.dll`
-  - Linux  : `../bin/libflashrelay_trt_plugins.so`
-
-Note: `fr_chroma_transport.cu` and `fr_plugin_registry.cu` are intentionally
-compiled WITHOUT `--use_fast_math` to preserve exact `erff`, `rsqrtf`, `sqrtf`,
-and FP32 opponent-chroma transport precision.
+The entry and trunk blocks use different parameter layouts. Keep both specializations;
+the static 576x576 graph requires all 37 creator names. Registry and the per-pixel,
+projection and exit units in NO_FAST_MATH_SOURCES use their original IEEE math flags.
 """
 
 from __future__ import annotations
@@ -24,34 +18,57 @@ import subprocess
 import tempfile
 import time
 
-# Exact linked object order for the 34-creator fused FlashRelay 576x576 TensorRT pipeline.
 SOURCES = (
-    "fr_fused_ffn.cu",
-    "fr_tile_routed_attn.cu",
-    "fr_attn_far_w32.cu",
+    "entry_far.cu",
     "fr_attn_near_w8.cu",
-    "fr_bicubic_output.cu",
-    "fr_bifocal_attn.cu",
-    "fr_chart_bridge.cu",
-    "fr_detail_head_gate.cu",
+    "entry_bifocal.cu",
     "fr_multitap_readout.cu",
     "fr_norm_gemm.cu",
-    "fr_phase_crossing.cu",
     "fr_regional_atd.cu",
     "fr_reverse_proj.cu",
     "fr_rms_condition.cu",
-    "fr_smooth_query.cu",
+    "entry_query.cu",
     "fr_spatial_ffn.cu",
-    "fr_stem_pack.cu",
-    "fr_tail_fusion.cu",
+    "entry_block.cu",
+    "overlap.cu",
+    "add_swiglu.cu",
+    "dense.cu",
+    "conv_gate.cu",
+    "fr_fused_ffn.cu",
+    "fr_tile_routed_attn.cu",
+    "fr_attn_far_w32.cu",
+    "fr_bifocal_attn.cu",
+    "fr_detail_head_gate.cu",
+    "fr_smooth_query.cu",
     "fr_transformer_block.cu",
     "fr_attn_near_w8_late.cu",
     "fr_norm_gemm_late.cu",
-    "fr_chroma_transport.cu",
+    "synthesis.cu",
+    "chart.cu",
+    "cross.cu",
+    "residual.cu",
+    "stem_cross.cu",
+    "conv_cross.cu",
+    "hr_writer.cu",
+    "hr_prime.cu",
+    "pixel_attention.cu",
+    "tail_attention.cu",
     "fr_plugin_registry.cu",
 )
-
-NO_FAST_MATH_SOURCES = frozenset({"fr_chroma_transport.cu", "fr_plugin_registry.cu"})
+NO_FAST_MATH_SOURCES = frozenset({
+    "overlap.cu",
+    "add_swiglu.cu",
+    "dense.cu",
+    "conv_gate.cu",
+    "synthesis.cu",
+    "chart.cu",
+    "residual.cu",
+    "hr_writer.cu",
+    "hr_prime.cu",
+    "pixel_attention.cu",
+    "tail_attention.cu",
+    "fr_plugin_registry.cu",
+})
 
 
 def _cuda_version_key(path: Path) -> tuple[int, ...]:
@@ -200,7 +217,7 @@ def main() -> None:
             if not strict:
                 flags += ["--use_fast_math", "-DFR_UNIFIED_PLUGIN_LIB", "--cudart", "static"]
             if is_win:
-                flags += ["-DNOMINMAX", "-Xcompiler", "/MD,/EHsc,/O2"]
+                flags += ["-DNOMINMAX", "-Xcompiler", "/MD,/EHsc,/O2,/utf-8"]
             else:
                 if strict:
                     flags += ["-Xcompiler=-fPIC,-fvisibility=hidden"]

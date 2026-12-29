@@ -9,8 +9,6 @@ import zipfile
 
 from . import UserError
 from .vendor.flashrelay_arch import (
-    _SCHEMA_DENOISE,
-    _SCHEMA_DETAILS,
     normalize_state_dict,
     resolve_checkpoint_schema,
 )
@@ -20,16 +18,11 @@ STATE_KEYS = ("params_ema", "params", "state_dict", "model")
 DETAILS_REQUIRED_KEYS = (
     "_flashrelay_schema",
     "stem_full.weight",
-    "stem_pack.weight",
-    "atd_g4.gate",
+    "groups.0.six.ocab.table",
+    "groups.4.six.dense.weight",
     "g5_blocks.12.proj.weight",
-    "cell2_theta",
     "priv_block_2.proj.weight",
-    "tail_y.weight",
-    "phase_head.out_y.weight",
-    "ink.read.weight",
-    "ink.read.bias",
-    "ink.balance.coeff",
+    "tail_last.weight",
 )
 
 DENOISE_REQUIRED_KEYS = (
@@ -113,12 +106,20 @@ def detect_family(state: dict[str, Any]) -> tuple[str, int]:
             "flashrelay-convert requires a raw unfused FlashRelay training checkpoint; "
             "export-folded checkpoints are not supported as input."
         )
+    schema = state["_flashrelay_schema"].tolist()
     required = REQUIRED_KEYS_BY_FAMILY[family]
-    if not all(k in state for k in required):
-        expected_id = _SCHEMA_DETAILS if family == "flashrelay_details" else _SCHEMA_DENOISE
-        raise UserError(
-            f"The file carries schema [{expected_id}, 0, 0] ({family}) but is missing required weights."
-        )
+    if family == "flashrelay_details":
+        if schema[1] >= 2:
+            required += ("hr_refine.weight",)
+        if schema[1] >= 3:
+            required += ("plus.group_gain", "plus.project.weight")
+        if ("hr_refine.weight" in state) != (schema[1] >= 2) or (
+            any(k.startswith("plus.") for k in state) != (schema[1] >= 3)
+        ):
+            raise UserError("FlashRelay Details schema disagrees with its reconstruction layers.")
+    missing = [k for k in required if k not in state]
+    if missing:
+        raise UserError(f"Schema {schema} ({family}) is missing required weights: {', '.join(missing)}.")
     for key, tensor in state.items():
         if key == "_flashrelay_schema":
             continue

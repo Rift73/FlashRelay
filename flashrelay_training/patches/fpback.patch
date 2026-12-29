@@ -1,0 +1,26 @@
+--- a/kernel_backward.h
++++ b/kernel_backward.h
+@@ -294,0 +295,8 @@
++  // Scratch D32 FP32 only: coordinate independent warp retile of dQ,dK,dV.
++  static constexpr bool kNarrowGrad =
++      cutlass::platform::is_same<scalar_t, float>::value &&
++      ArchTag::kMinComputeCapability >= 80 && !kPreload && !kApplyDropout &&
++      kMaxK > 0 && kMaxK <= 32 && kBlockSizeI == 64 && kBlockSizeJ == 64;
++  static_assert(kNarrowGrad);
++  static constexpr int kGradM = 16, kGradWpN = 32, kGradN = 32;
++
+@@ -363,2 +371,2 @@
+-        cutlass::gemm::GemmShape<kBlockSizeJ, kBlockSizeI, GemmType::ThreadK>;
+-    using WarpShape = cutlass::gemm::GemmShape<32, 32, GemmType::WarpK>;
++        cutlass::gemm::GemmShape<kBlockSizeJ, kGradN, GemmType::ThreadK>;
++    using WarpShape = cutlass::gemm::GemmShape<kGradM, kGradWpN, GemmType::WarpK>;
+@@ -498,2 +506,2 @@
+-        cutlass::gemm::GemmShape<kBlockSizeI, kBlockSizeJ, GemmType::ThreadK>;
+-    using WarpShape = cutlass::gemm::GemmShape<32, 32, GemmType::WarpK>;
++        cutlass::gemm::GemmShape<kBlockSizeI, kGradN, GemmType::ThreadK>;
++    using WarpShape = cutlass::gemm::GemmShape<kGradM, kGradWpN, GemmType::WarpK>;
+@@ -550,2 +558,2 @@
+-        cutlass::gemm::GemmShape<kBlockSizeJ, kBlockSizeI, GemmType::ThreadK>;
+-    using WarpShape = cutlass::gemm::GemmShape<32, 32, GemmType::WarpK>;
++        cutlass::gemm::GemmShape<kBlockSizeJ, kGradN, GemmType::ThreadK>;
++    using WarpShape = cutlass::gemm::GemmShape<kGradM, kGradWpN, GemmType::WarpK>;

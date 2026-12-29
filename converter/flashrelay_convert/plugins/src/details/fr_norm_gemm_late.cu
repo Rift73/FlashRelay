@@ -1,3 +1,4 @@
+#define FR_IET_PAIR_V 0
 #include "fr_plugin_common.h"
 // Multi-Arch (SM75..SM120) Pure-CUDA Double-Buffered SMEM Fused LN+GEMM & Proj+Skip+LN+GEMM:
 //   - L1-cached cp.async.ca for weights W/W1/W2, streaming cp.async.cg for activations X
@@ -165,7 +166,7 @@ __device__ __forceinline__ unsigned apply_bias_act_h2(unsigned v_u, __half2 bias
     }
 }
 
-template<int N_OUT, bool DO_GELU, bool FULL_TILE, bool PACK_QK = false, bool QK_NORM = false>
+template<int N_OUT, bool DO_GELU, bool FULL_TILE, bool PACK_QK = false, bool QK_NORM = false, bool RAW_QK = false>
 __device__ __forceinline__ void matmul_smY_shfl(
     __half (*smY)[128],
     __half (*smB)[64][64],
@@ -302,6 +303,7 @@ __device__ __forceinline__ void matmul_smY_shfl(
         if constexpr (QK_NORM) {
             if (nt < 4) {
                 auto norm_row = [&](unsigned const (&acc)[4]) FR_LAMBDA_INLINE -> uint4 {
+                    if constexpr(RAW_QK) return make_uint4(acc[0],acc[1],acc[2],acc[3]);
                     float2 const f0 = __half22float2(h2bits(acc[0]));
                     float2 const f1 = __half22float2(h2bits(acc[1]));
                     float2 const f2 = __half22float2(h2bits(acc[2]));
@@ -404,6 +406,9 @@ __device__ __forceinline__ void ngn_ldmatrix_x4_trans(unsigned& r0, unsigned& r1
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(sm));
 }
 #endif
+
+#include "duo.cuh"
+#include "dualwindow_gate.cuh"
 
 template<int SHIFT>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860)
@@ -1641,7 +1646,7 @@ void norm_gemm_448_bn128_kernel(
 #endif
 }
 
-template<int N_OUT, bool DO_GELU, bool FULL_TILE, bool PACK_QK = false, bool QK_NORM = false>
+template<int N_OUT, bool DO_GELU, bool FULL_TILE, bool PACK_QK = false, bool QK_NORM = false, bool RAW_QK = false>
 __global__ __launch_bounds__(512, 2)
 void norm_gemm_kernel(
     __half const* __restrict__ X,
@@ -1731,7 +1736,7 @@ void norm_gemm_kernel(
     cp_async_wait<1>();
     __syncthreads();
 
-    matmul_smY_shfl<N_OUT, DO_GELU, FULL_TILE, PACK_QK, QK_NORM>(smY, smB, W, B, OUT, m0, M, tid, wm, wn, lane);
+    matmul_smY_shfl<N_OUT, DO_GELU, FULL_TILE, PACK_QK, QK_NORM, RAW_QK>(smY, smB, W, B, OUT, m0, M, tid, wm, wn, lane);
 }
 
 template<int N_OUT, bool DO_GELU, bool FULL_TILE>
@@ -2320,6 +2325,7 @@ int init_norm_gemm_attn() noexcept {
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, true, true, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, true,  true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, false, true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_kernel<448, false, false, false, true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
@@ -2332,7 +2338,10 @@ int launch_norm_gemm_attn(
     __half const* W, __half const* B, __half* O, int M,
     int pack_qk, cudaStream_t stream, int qk_norm) noexcept {
     int const grid = (M + 127) / 128;
-    if (qk_norm) {
+    if (!qk_norm) {
+        if (!pack_qk || M!=288*288) return 1;
+        lg_norm_gemm::norm_gemm_kernel<448,false,true,true,true,true><<<grid,512,49152,stream>>>(X,lw,lb,W,B,O,M);
+    } else if (qk_norm) {
         if (pack_qk && (M & 127) == 0)
             lg_norm_gemm::norm_gemm_kernel<448, false, true,  true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         else if (pack_qk && (M & 7) == 0)
@@ -2368,18 +2377,20 @@ int launch_norm_gemm_near_any(
     int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
     __half* QKVG_far, __half* O_out, int H, int W_img, cudaStream_t stream) noexcept {
-    int const sh = shift ? 4 : 0;
-    int const nwin = ((H + sh + 7) >> 3) * ((W_img + sh + 7) >> 3);
-    if (n_near == 2) {
-        if (sh == 0) lg_norm_gemm::norm_gemm_near2_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-        else         lg_norm_gemm::norm_gemm_near2_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-    } else if (n_near == 1) {
-        if (sh == 0) lg_norm_gemm::norm_gemm_near1_fused_kernel<0><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-        else         lg_norm_gemm::norm_gemm_near1_fused_kernel<4><<<nwin, 256, 0, stream>>>(X, lw, lb, W, B, pq_n, pk_n, QKVG_far, O_out, H, W_img);
-    } else if (n_near == 4) {
-        if (sh == 0) lg_norm_gemm::norm_gemm_near4_fused_kernel<0><<<nwin, 256, 49152, stream>>>(X, lw, lb, W, B, pq_n, pk_n, O_out, H, W_img);
-        else         lg_norm_gemm::norm_gemm_near4_fused_kernel<4><<<nwin, 256, 49152, stream>>>(X, lw, lb, W, B, pq_n, pk_n, O_out, H, W_img);
-    } else return 1;
+    if (n_near!=2 || shift!=0 || H!=288 || W_img!=288) return 1;
+    lg_norm_gemm::dualwindow<<<648,512,49152,stream>>>(X,lw,lb,W,B,QKVG_far,pq_n,pk_n,O_out);
+    return cudaGetLastError()==cudaSuccess ? 0 : 1;
+}
+
+// Only Six_DuoGate calls this. The plugin checks full-band 288x288,
+// unshifted 2-near/2-far and the packed regq contract before enqueue.
+int launch_norm_gemm_near_gate(
+    __half const* y, __half const* lw, __half const* lb,
+    __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
+    __half* QKVG_far, __half* O_out, __half const* z, __half const* gate,
+    __half* X_out, cudaStream_t stream) noexcept {
+    lg_norm_gemm::dualwindow_gate<<<648, 512, 49152, stream>>>(
+        y, lw, lb, W, B, QKVG_far, pq_n, pk_n, O_out, z, gate, X_out);
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 

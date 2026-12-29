@@ -17,7 +17,6 @@ from collections import Counter
 from collections.abc import Mapping
 import hashlib
 import json
-import math
 from pathlib import Path
 import tempfile
 from types import MethodType
@@ -1663,7 +1662,9 @@ def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
             spec = manifest.get("specialization")
             if (
                 not isinstance(spec, dict)
-                or spec.get("model") not in ("flashrelay", "flashrelay_denoise")
+                or manifest.get("family") != "flashrelay_denoise"
+                or manifest.get("schema") != _SCHEMA_DENOISE
+                or spec.get("model") != "flashrelay_denoise"
                 or spec.get("scale") != 2
                 or spec.get("dynamic") is not False
                 or (spec.get("height"), spec.get("width")) != STATIC_SIZE
