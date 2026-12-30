@@ -55,9 +55,7 @@ Creator* const* fr_get_creators_fused_ffn(int32_t&) noexcept;
 Creator* const* fr_get_creators_transformer_block(int32_t&) noexcept;
 Creator* const* fr_get_creators_detail_head_gate(int32_t&) noexcept;
 Creator* const* fr_get_creators_contour(int32_t&) noexcept;
-Creator* const* six_group_overlap(int32_t&) noexcept;
-Creator* const* six_group_add_swiglu(int32_t&) noexcept;
-Creator* const* six_group_dense(int32_t&) noexcept;
+Creator* const* six_group_eca(int32_t&) noexcept;
 Creator* const* six_group_conv_gate(int32_t&) noexcept;
 Creator* const* six_group_chart(int32_t&) noexcept;
 Creator* const* six_group_cross(int32_t&) noexcept;
@@ -77,12 +75,7 @@ constexpr char const* names[] = {
     "FR_RegionalATD",
     "FR_MultiTapReadout",
     "Six_ECA",
-    "Six_NormQKV",
-    "Six_Overlap32Pair",
     "Six_PreRGB",
-    "Six_Add128LNSwiGLU",
-    "Six_DWJoint7",
-    "Six_DWJoint6",
     "Six_ConvGate",
     "Six_TailPA43",
     "Six_DuoV1",
@@ -144,9 +137,7 @@ struct Registry {
             fr_get_creators_transformer_block,
             fr_get_creators_detail_head_gate,
             fr_get_creators_contour,
-            six_group_overlap,
-            six_group_add_swiglu,
-            six_group_dense,
+            six_group_eca,
             six_group_conv_gate,
             six_group_chart,
             six_group_cross,

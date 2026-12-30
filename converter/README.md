@@ -1,6 +1,6 @@
 # flashrelay-convert
 
-`flashrelay-convert` turns a trained FlashRelay checkpoint (`.safetensors` or `.pth`) into an **NVIDIA TensorRT** engine. It automatically identifies **`flashrelay_details`** (current schema `[-6, 3, 32, 48, 5, 128, 12]`) and **`flashrelay_denoise`** (`[12, 0, 0]`):
+`flashrelay-convert` turns a trained FlashRelay checkpoint (`.safetensors` or `.pth`) into an **NVIDIA TensorRT** engine. It automatically identifies **`flashrelay_details`** (W8 without OCAB, schema `[-6, 4, 8, 0, 0, 128, 12]`) and **`flashrelay_denoise`** (`[12, 0, 0]`):
 
 - **TensorRT-only ONNX** (`--onnx`): an intermediate ONNX graph containing FlashRelay's fused custom TensorRT plugin nodes (intended for this tool's engine builder);
 - **Self-contained TensorRT engine** (`--engine`): a compiled `.engine` file with FlashRelay's CUDA plugin library embedded directly inside it — ready to load in any app using the same TensorRT version with **no external `.dll` or `.so` required**;
@@ -15,7 +15,7 @@ After every checkpoint build, the converter automatically loads the finished `.e
 - **OS:** Windows 10/11 (64-bit, Visual C++ 2015–2022 Redistributable) or Linux / WSL2 (`x86_64`, `glibc >= 2.34`).
 - **GPU:** NVIDIA RTX 50-series / Blackwell (`SM 12.0`) for `flashrelay_details` (`SM 12.0 + PTX`), and NVIDIA `SM 7.5–12.0 + PTX` (Turing through Blackwell) for `flashrelay_denoise`.
 - **Python:** 64-bit Python 3.12, 3.13, or 3.14.
-- **No compiler needed:** prebuilt CUDA plugin libraries for both families and both platforms are bundled under `flashrelay_convert/plugins/bin/` (`flashrelay_details_trt_plugins.{dll,so}` with 37 creators; `flashrelay_denoise_trt_plugins.{dll,so}` with 16 creators). You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
+- **No compiler needed:** `flashrelay_convert/plugins/bin/` includes Windows and Linux libraries for Details (32 creators) and Denoise (16 creators). You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
 
 ---
 
@@ -96,8 +96,12 @@ Each engine writes a matching `.json` sidecar describing its exact I/O contract:
 
 FlashRelay ships dedicated pure-CUDA `IPluginV3` plugin libraries under [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/) so each model family embeds only its own optimized kernels inside built `.engine` files:
 
-- **`details/`** (`flashrelay_details_trt_plugins.dll`, `libflashrelay_details_trt_plugins.so`, SM 12.0 + PTX, **35 CUDA units**, **37 creators**): specialized entry and trunk blocks, routed attention, dense taps, 32/48 overlapping attention with paired bias, pixel attention, and parallel 59-channel HR reconstruction. Six revisions 1–3 are accepted as raw checkpoints. Regenerate ONNX files after upgrading; graphs with a different plugin contract are rejected.
+- **`details/`** (`flashrelay_details_trt_plugins.dll`, `libflashrelay_details_trt_plugins.so`, SM 12.0 + PTX, **33 CUDA units**, **32 creators**): W8 entry and trunk blocks, routed attention, channel-gated edge convolutions, pixel attention and the combined 59-channel HR readout. Both bundled binaries were rebuilt with CUDA 13.4.92 and TensorRT 11.4.0.106 headers, without the five obsolete creators.
 - **`denoise/`** (`flashrelay_denoise_trt_plugins.{dll,so}`, `SM 7.5–12.0 + PTX`, **20 CUDA units**, **16 creators**): fused trunk + native-lattice `ContourHead` (`FR_ContourExtend`, `FR_ContourWeave`, `FR_ContourCodes`, `FR_ContourOutput`, with `fr_contour.cu` compiled without `--use_fast_math`).
+
+The five Details dense exits concatenate 7, 6, 7, 6 and 7 block outputs, respectively, along the NHWC channel axis (`Concat`, axis 3). Each applies `MatMul` with the transposed linear weight, adds the bias and the last block output, then feeds `Six_ConvGate`. The projection uses ordinary channel order, not a packed joint FFN layout.
+
+Details requires raw W8 weights without OCAB, including both HR convolutions and all six early local branches. Earlier Six revisions and the W16 experiment are incompatible. Regenerate Details ONNX files and engines; the converter rejects old graph revisions and wiring.
 
 ### Rebuilding the CUDA plugins (optional)
 

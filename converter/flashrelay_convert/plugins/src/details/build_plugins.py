@@ -1,7 +1,7 @@
 """Build the two-platform FlashRelay Details TensorRT IPluginV3 library.
 
 The entry and trunk blocks use different parameter layouts. Keep both specializations;
-the static 576x576 graph requires all 37 creator names. Registry and the per-pixel,
+the static 576x576 graph requires all 32 creator names. Registry and the per-pixel,
 projection and exit units in NO_FAST_MATH_SOURCES use their original IEEE math flags.
 """
 
@@ -30,9 +30,7 @@ SOURCES = (
     "entry_query.cu",
     "fr_spatial_ffn.cu",
     "entry_block.cu",
-    "overlap.cu",
-    "add_swiglu.cu",
-    "dense.cu",
+    "eca.cu",
     "conv_gate.cu",
     "fr_fused_ffn.cu",
     "fr_tile_routed_attn.cu",
@@ -56,9 +54,7 @@ SOURCES = (
     "fr_plugin_registry.cu",
 )
 NO_FAST_MATH_SOURCES = frozenset({
-    "overlap.cu",
-    "add_swiglu.cu",
-    "dense.cu",
+    "eca.cu",
     "conv_gate.cu",
     "synthesis.cu",
     "chart.cu",

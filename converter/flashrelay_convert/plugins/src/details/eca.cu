@@ -1,13 +1,6 @@
-// 32x32 Q, 48x48 KV. The bias is stored in even/odd pairs.
-#define SIX_BIAS_PAIR84
-#define SIX_WIDE_TUNE
-#define SIX_LINEAR48
-#define SIX_PAD_ROWS
 #define SIX_CHANNEL_NAMESPACE drft
 #include "channel.cuh"
 #undef SIX_CHANNEL_NAMESPACE
-#include "overlap.cuh"
-#include "qkv.cuh"
 #include "pre_rgb.cuh"
 namespace drft {
 __global__ void eca3(float const *pooled,float const* weight,half* gates){
@@ -41,12 +34,10 @@ struct Eca {
 };
 }
 
-nvinfer1::IPluginCreatorInterface* const* six_group_overlap(int32_t& n) noexcept {
+nvinfer1::IPluginCreatorInterface* const* six_group_eca(int32_t& n) noexcept {
     static drft::Creator<drft::Eca> eca;
-    static drft::Creator<drft::Overlap32> oc;
-    static drft::Creator<drft::NormQKV> qkv;
     static drft::Creator<drft::Pixel12> pre;
-    static nvinfer1::IPluginCreatorInterface* const creators[]{&eca,&oc,&qkv,&pre};
-    n = 4;
+    static nvinfer1::IPluginCreatorInterface* const creators[]{&eca,&pre};
+    n = 2;
     return creators;
 }

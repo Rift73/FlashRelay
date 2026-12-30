@@ -132,20 +132,13 @@ template<bool Cab> struct ChannelOp {
 using ChannelMerge = ChannelOp<false>;
 
 
-// W8/W16 overlap attention.  One CTA owns one head of one window. K and V
-// are fetched directly, including zero padding; padded keys remain in softmax.
+// Shared MMA helpers for the pixel readout and projections.
 namespace oc {
 using u32 = unsigned;
 struct Frag { float x,y,z,w; };
 __device__ __forceinline__ uint4 load4(const half* src) {
     uint4 a;
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-       : "=r"(a.x),"=r"(a.y),"=r"(a.z),"=r"(a.w) : "r"((u32)__cvta_generic_to_shared(src)));
-    return a;
-}
-__device__ __forceinline__ uint4 trans4(const half* src) {
-    uint4 a;
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
        : "=r"(a.x),"=r"(a.y),"=r"(a.z),"=r"(a.w) : "r"((u32)__cvta_generic_to_shared(src)));
     return a;
 }
@@ -160,10 +153,6 @@ __device__ __forceinline__ u32 h2(float a,float b){
     half2 h=__floats2half2_rn(a,b);
     return *reinterpret_cast<u32*>(&h);
 }
-__device__ __forceinline__ float max4(float x){
-    x=fmaxf(x,__shfl_xor_sync(0xffffffff,x,2));
-    return fmaxf(x,__shfl_xor_sync(0xffffffff,x,1));
-}
 __device__ __forceinline__ float sum4(float x){
     x+=__shfl_xor_sync(0xffffffff,x,2);
     return x+__shfl_xor_sync(0xffffffff,x,1);
@@ -173,110 +162,7 @@ __device__ __forceinline__ void fetch(half* dst,half const* src,int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
         :: "r"((u32)__cvta_generic_to_shared(dst)), "l"(src), "r"(n));
 }
-
-__global__ __launch_bounds__(128,2)
-void overlap(half const* __restrict__ input, uint2 const* __restrict__ bias,half* __restrict__ dst){
-    constexpr int S=40;
-    __shared__ __align__(16) half mem[(64+256*2)*S];
-    half* q=mem; half* k=q+64*S; half* v=k+256*S;
-    int const tid=threadIdx.x, lane=tid&31, warp=tid>>5;
-    int const head=blockIdx.x&3, win=blockIdx.x>>2;
-    int const y0=(win/36)*8,x0=(win%36)*8;
-    int const j=(tid&3)*8;
-    #pragma unroll
-    for(int i=0;i<2;++i){
-        int r=i*32+(tid>>2);
-        int idx=((y0+r/8)*288+x0+r%8)*384+head*32+j;
-        fetch(q+r*S+j,input+idx,16);
-    }
-    #pragma unroll
-    for(int i=0;i<8;++i){
-        int r=i*32+(tid>>2);
-        int y=y0-4+r/16,x=x0-4+r%16;
-        bool ok=(unsigned)y<288u && (unsigned)x<288u;
-        int idx=ok?(y*288+x)*384+128+head*32+j:0;
-        fetch(k+r*S+j,input+idx,ok?16:0);
-        fetch(v+r*S+j,input+idx+128,ok?16:0);
-        if(i==3) asm volatile("cp.async.commit_group;");
-    }
-    asm volatile("cp.async.commit_group;");
-    asm volatile("cp.async.wait_group 0;");
-    __syncthreads();
-    const int off=(lane&15)*S+(lane>>4)*8;
-    const uint4 q0=load4(q+warp*16*S+off),q1=load4(q+warp*16*S+off+16);
-    const uint2* b=bias+(head*4+warp)*32*32+lane;
-    Frag acc[4]={};
-    float m0=-1.e30f,m1=-1.e30f,s0=0,s1=0;
-    constexpr float scale=0.1767766952966369f;
-    #pragma unroll 1
-    for(int step=0;step<256;step+=64){
-        Frag scores[8]={};
-        #pragma unroll
-        for(int t=0;t<4;++t){
-            auto keys=k+(step+16*t)*S+off;
-            uint4 a=load4(keys),d=load4(keys+16);
-            mma(q0,a.x,a.z,scores[2*t]); mma(q0,a.y,a.w,scores[2*t+1]);
-            mma(q1,d.x,d.z,scores[2*t]); mma(q1,d.y,d.w,scores[2*t+1]);
-        }
-        float a0=m0,a1=m1;
-        #pragma unroll
-        for(int u=0;u<8;++u){
-            uint2 val=b[(step/8+u)*32];
-            float2 t=f2(val.x),d=f2(val.y);
-            auto& z=scores[u];
-            z.x=fmaf(z.x,scale,t.x);z.y=fmaf(z.y,scale,t.y);
-            z.z=fmaf(z.z,scale,d.x);z.w=fmaf(z.w,scale,d.y);
-            a0=fmaxf(a0,fmaxf(z.x,z.y)); a1=fmaxf(a1,fmaxf(z.z,z.w));
-        }
-        a0=max4(a0);a1=max4(a1);
-        float r0=__expf(m0-a0),r1=__expf(m1-a1);
-        m0=a0;m1=a1;
-        s0*=r0; s1*=r1;
-        #pragma unroll
-        for(auto& z:acc){
-            z.x*=r0;z.y*=r0;z.z*=r1;z.w*=r1;
-        }
-        #pragma unroll
-        for(int u=0;u<8;u+=2){
-            auto& a=scores[u];auto& d=scores[u+1];
-            a.x=__expf(a.x-m0);a.y=__expf(a.y-m0);a.z=__expf(a.z-m1);a.w=__expf(a.w-m1);
-            d.x=__expf(d.x-m0);d.y=__expf(d.y-m0);d.z=__expf(d.z-m1);d.w=__expf(d.w-m1);
-            s0+=(a.x+a.y)+(d.x+d.y);s1+=(a.z+a.w)+(d.z+d.w);
-            uint4 pr=make_uint4(h2(a.x,a.y),h2(a.z,a.w),h2(d.x,d.y),h2(d.z,d.w));
-            #pragma unroll
-            for(int j=0;j<2;j++){
-                auto w=trans4(v+(step+8*u)*S+off+16*j);
-                mma(pr,w.x,w.y,acc[2*j]);
-                mma(pr,w.z,w.w,acc[2*j+1]);
-            }
-        }
-    }
-    float s=1.f/sum4(s0), t=1.f/sum4(s1);
-    int row=(y0+warp*2)*288+x0+lane/4;
-    #pragma unroll
-    for(int i=0;i<4;++i){
-        auto p=reinterpret_cast<u32*>(dst+row*128+head*32+i*8)+(lane%4);
-        p[0]=h2(acc[i].x*s,acc[i].y*s);
-        p[288*128/2]=h2(acc[i].z*t,acc[i].w*t);
-    }
 }
-}
-struct Overlap {
-    static constexpr char const* name="DRFT_Overlap";
-    static constexpr int inputs=2, outChannels=128;
-    static constexpr size_t bytes=0;
-    static DataType dtype(int){return DataType::kHALF;}
-    static bool shape(int j,Dims const& d){
-        return d.nbDims==4 && (j==0 ?
-            (d.d[0]==1 && d.d[1]==288 && d.d[2]==288 && d.d[3]==384) :
-            (d.d[0]==4 && d.d[1]==4 && d.d[2]==32 && d.d[3]==128));
-    }
-    static int run(void const* const* p,void* out,void*,cudaStream_t s){
-        oc::overlap<<<36*36*4,128,0,s>>>(static_cast<half const*>(p[0]),
-                     static_cast<uint2 const*>(p[1]),static_cast<half*>(out));
-        return cudaPeekAtLastError()!=cudaSuccess;
-    }
-};
 
 
 // Dense aggregation: read every tap exactly once; group sum and RMS stay

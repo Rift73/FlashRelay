@@ -33,26 +33,14 @@ OVERLAYS = {
         "kernel_forward.h",
         "1d6fab90be671a5fa5e90c695c13ad161dd1a49c7f2f5b00503d8bedb7a2f3c3",
     ),
-    "bfback": (
-        "kernel_backward.h",
-        "28e31e45fac5bd3b1889d7c95b216361c5d58dda984f4e5c882a37f0b60696ac",
-    ),
-    "bffront": (
-        "kernel_forward.h",
-        "03bc7c3d42b0f17416491ef86028e2556156e752b0398a84b8c4e4e5de569114",
-    ),
 }
 # Library path relative to the loader's ROOT : source, private overlay, defines.
 PROD = {
     "fp32_backward.so": ("fp32_backward.cu", "fpback", ()),
     "fp32_forward.so": ("fp32_forward.cu", "fpfront", ()),
-    "bf16_backward.so": ("bf16_backward.cu", "bfback", ()),
-    "bf16_forward.so": ("bf16_forward.cu", "bffront", ("BF211", "PAD211")),
 }
 CONTROLS = {
     "fp32_serial.so": ("fp32_backward.cu", "fpback", ("SERIAL_TEST",)),
-    "bf16_serial.so": ("bf16_backward.cu", "bfback", ("SERIAL_TEST",)),
-    "bf16_unpadded.so": ("bf16_forward.cu", "bffront", ("BF211",)),
 }
 
 
@@ -131,8 +119,6 @@ def identity() -> str:
 
 def command(job: BuildJob, overlay: Path, dest: Path) -> list[str]:
     source, key, defines = job
-    # FP32 entry points lack explicit visibility; do not hide them.
-    host = "-fPIC,-fvisibility=hidden" if key.startswith("bf") else "-fPIC"
     return [
         str(CUDA / "bin/nvcc"),
         "-std=c++20",
@@ -142,7 +128,7 @@ def command(job: BuildJob, overlay: Path, dest: Path) -> list[str]:
         "--expt-relaxed-constexpr",
         "--extended-lambda",
         "-Xptxas=-v",
-        f"-Xcompiler={host}",
+        "-Xcompiler=-fPIC",
         "-shared",
         "-cudart=shared",
         "-Xlinker=-rpath",
@@ -178,10 +164,8 @@ def compile_one(job: BuildJob, overlay: Path, dest: Path, temp: Path) -> None:
         env={"PATH": f"{CUDA}/bin:/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": str(temp)},
     )
     exports = {
-        "fpback": {"fr6_init", "fr6_backward_windows", "fr6_far_backward"},
+        "fpback": {"fr6_init", "fr6_far_backward"},
         "fpfront": {"fr6_init", "fr6_forward"},
-        "bfback": {"fr6_init", "fr6_backward_windows"},
-        "bffront": {"fr6_init", "fr6_forward"},
     }
     syms = subprocess.check_output(["nm", "-D", "--defined-only", dest], text=True)
     missing = exports[job[1]] - {
@@ -234,7 +218,7 @@ def main() -> None:
     parser.add_argument(
         "--controls",
         action="store_true",
-        help="include both serial and unpadded BF16 controls",
+        help="include the serial FP32 backward control",
     )
     # Accepted for compatibility with existing deployment commands. One build covers all sizes.
     parser.add_argument("--lq", type=int, help=argparse.SUPPRESS)

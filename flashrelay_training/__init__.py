@@ -1,8 +1,7 @@
 """Local SM120 training attention for FlashRelay, with runtime window counts.
 
-Re-tile only the 32-channel products, after AOTAutograd. The generator still
-owns attention math (including Fourier expansion, centering and relative bias),
-its saved tensors, and the reduction of each window's dense bias gradient.
+Re-tile FP32 W32 and tile-routed products after AOTAutograd. The generator
+still owns Fourier expansion, centering and the saved tensors.
 Enabled only by the explicit local build; the eager/export graphs do not change.
 """
 
@@ -28,8 +27,6 @@ _MAX_WINDOWS = 65535
 def _supported_shape(n: int, h: int, m: int, keys: int, dtype: torch.dtype) -> bool:
     if not (1 <= n <= _MAX_WINDOWS):
         return False
-    if (h, m, keys) == (4, 1024, 2304):
-        return dtype in (torch.bfloat16, torch.float32)
     return dtype == torch.float32 and keys == 1024 and (h, m) in ((2, 1024), (1, 256))
 
 
@@ -42,7 +39,7 @@ _POINTERS = ct.POINTER(ct.c_void_p)
 _STRIDES = ct.POINTER(ct.c_int64)
 _STREAM = ct.c_void_p
 _WORKSPACE_TILE = 8208  # 16-byte header and a 64 x 32 FP32 dQ tile.
-_libs: dict[tuple[torch.dtype, bool], ct.CDLL] = {}
+_libs: dict[str, ct.CDLL] = {}
 _active_key: bytes | None = None
 
 
@@ -63,26 +60,24 @@ def _strides(*args: Tensor | None) -> ct.Array:
     )
 
 
-def _load(path: Path, *, backward: bool, fp32: bool) -> ct.CDLL:
+def _load(path: Path, *, backward: bool) -> ct.CDLL:
     lib = ct.CDLL(str(path))
     lib.fr6_init.argtypes = [_STRIDES]
     info = (ct.c_int64 * 6)()
     _check(lib.fr6_init(info))
     if backward:
-        if info[1] != 4 * 16 * _WORKSPACE_TILE:
+        if info[1] != 2 * 16 * _WORKSPACE_TILE:
             raise RuntimeError("FlashRelay Six incompatible dQ workspace")
-        lib.fr6_backward_windows.argtypes = [_POINTERS, _STRIDES, ct.c_int, ct.c_int64, _STREAM]
-        if fp32:
-            lib.fr6_far_backward.argtypes = [
-                _POINTERS,
-                _STRIDES,
-                ct.c_int,
-                ct.c_int,
-                ct.c_int,
-                ct.c_int,
-                ct.c_int64,
-                _STREAM,
-            ]
+        lib.fr6_far_backward.argtypes = [
+            _POINTERS,
+            _STRIDES,
+            ct.c_int,
+            ct.c_int,
+            ct.c_int,
+            ct.c_int,
+            ct.c_int64,
+            _STREAM,
+        ]
     else:
         lib.fr6_forward.argtypes = [
             _POINTERS,
@@ -105,43 +100,31 @@ def _tokens(t: Tensor) -> Tensor:
 
 
 def _supported_layout(q: Tensor, k: Tensor, v: Tensor) -> bool:
-    # The BF16 launchers accept head-major Q and either *matching* K/V
-    # layout. The FP32 kernels take all three strides independently.
-    if q.dtype == torch.bfloat16 and (
-        not q.is_contiguous() or k.stride() != v.stride()
-    ):
-        return False
     return all(
         t.is_contiguous() or t.transpose(1, 2).is_contiguous() for t in (q, k, v)
     )
 
 
-def _guard(q: Tensor, k: Tensor, v: Tensor, b: Tensor | None) -> None:
+def _guard(q: Tensor, k: Tensor, v: Tensor) -> None:
     # The custom op is callable independently of FX; guard native arguments too.
     n, h, m, d = q.shape
-    wide = h == 4
     if not (
         d == 32
         and q.is_cuda
         and q.device.index == torch.cuda.current_device()
         and _supported_shape(n, h, m, k.shape[2], q.dtype)
-        and (q.dtype, True) in _libs
-        and k.shape == v.shape == (n, h, 2304 if wide else 1024, d)
+        and _libs
+        and k.shape == v.shape == (n, h, 1024, d)
         and _supported_layout(q, k, v)
-        and (b is not None) == wide
     ):
         raise ValueError("Unexpected FlashRelay Six attention shape or device")
-    if b is not None and (b.shape != (4, 1024, 2304) or not b.is_contiguous()):
-        raise ValueError("Expected one shared OCAB bias per head")
-    for t in (q, k, v, b):
-        if t is not None and (
-            t.dtype != q.dtype or t.device != q.device or t.data_ptr() % 16
-        ):
+    for t in (q, k, v):
+        if t.dtype != q.dtype or t.device != q.device or t.data_ptr() % 16:
             raise ValueError("Unsupported FlashRelay Six attention input layout")
 
 
 def _forward_fake(
-    q: Tensor, k: Tensor, v: Tensor, b: Tensor | None
+    q: Tensor, k: Tensor, v: Tensor
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     # Dropout is always zero. The two placeholder Philox values are never consumed.
     return (
@@ -153,15 +136,14 @@ def _forward_fake(
 
 
 def _forward(
-    q: Tensor, k: Tensor, v: Tensor, b: Tensor | None
+    q: Tensor, k: Tensor, v: Tensor
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    _guard(q, k, v, b)
-    result = _forward_fake(q, k, v, b)
-    bias = None if b is None else b.as_strided((q.size(0), *b.shape), (0, *b.stride()))
+    _guard(q, k, v)
+    result = _forward_fake(q, k, v)
     _check(
-        _libs[q.dtype, False].fr6_forward(
-            _pointers(q, k, v, bias, *result[:2]),
-            _strides(q, k, v, bias),
+        _libs["forward"].fr6_forward(
+            _pointers(q, k, v, None, *result[:2]),
+            _strides(q, k, v, None),
             *q.shape[:3],
             k.shape[2],
             torch.cuda.current_stream().cuda_stream,
@@ -175,16 +157,11 @@ def _backward_fake(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    b: Tensor | None,
     o: Tensor,
     lse: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-    db = (
-        None
-        if b is None
-        else torch.empty((q.size(0), *b.shape), device=q.device, dtype=q.dtype)
-    )
-    return _tokens(q), _tokens(k), _tokens(v), db
+    # Preserve ATen's fourth result (no bias gradient).
+    return _tokens(q), _tokens(k), _tokens(v), None
 
 
 def _backward(
@@ -192,11 +169,10 @@ def _backward(
     q: Tensor,
     k: Tensor,
     v: Tensor,
-    b: Tensor | None,
     o: Tensor,
     lse: Tensor,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None]:
-    _guard(q, k, v, b)
+    _guard(q, k, v)
     n, h, m, _ = q.shape
     if torch.are_deterministic_algorithms_enabled():
         raise RuntimeError(
@@ -220,49 +196,41 @@ def _backward(
     ):
         raise ValueError("Expected contiguous FP32 attention statistics")
 
-    bias = None if b is None else b.as_strided((q.size(0), *b.shape), (0, *b.stride()))
-    result = _backward_fake(dy, q, k, v, b, o, lse)
-    # Match ATen's dot(dO, O) reduction; BF16 computes it inside the CUDA kernel.
-    if q.dtype == torch.float32:
-        delta = (
-            (dy.transpose(1, 2) * o.transpose(1, 2))
-            .sum(-1)
-            .transpose(-1, -2)
-            .contiguous()
-        )
-    else:
-        delta = torch.empty_like(lse, memory_format=torch.contiguous_format)
+    result = _backward_fake(dy, q, k, v, o, lse)
+    # Match ATen's dot(dO, O) reduction.
+    delta = (
+        (dy.transpose(1, 2) * o.transpose(1, 2))
+        .sum(-1)
+        .transpose(-1, -2)
+        .contiguous()
+    )
     ws = torch.empty(
         n * h * (m // 64) * _WORKSPACE_TILE, dtype=torch.uint8, device=q.device
     )
-    inputs = q, k, v, bias, o, lse, dy
+    inputs = q, k, v, None, o, lse, dy
     ptrs = _pointers(*inputs, delta, *result, ws)
     strides = _strides(*inputs)
     stream = torch.cuda.current_stream().cuda_stream
-    lib = _libs[q.dtype, True]
-    if b is None:
-        _check(lib.fr6_far_backward(ptrs, strides, n, h, m, 0, ws.numel(), stream))
-    else:
-        _check(lib.fr6_backward_windows(ptrs, strides, n, ws.numel(), stream))
+    _check(_libs["backward"].fr6_far_backward(ptrs, strides, n, h, m, 0, ws.numel(), stream))
     return result
 
 
-_lib = torch.library.Library("flashrelay_six_128", "DEF")
+_lib = torch.library.Library("flashrelay_details_128", "DEF")
 _tags = (torch.Tag.needs_fixed_stride_order, torch.Tag.pt2_compliant_tag)
 _lib.define(
-    "sdpa_fwd(Tensor q, Tensor k, Tensor v, Tensor? bias) -> (Tensor, Tensor, Tensor, Tensor)",
+    "sdpa_fwd(Tensor q, Tensor k, Tensor v) -> (Tensor, Tensor, Tensor, Tensor)",
     tags=_tags,
 )
 _lib.define(
-    "sdpa_bwd(Tensor grad, Tensor q, Tensor k, Tensor v, Tensor? bias, Tensor o, Tensor lse) -> (Tensor, Tensor, Tensor, Tensor?)",
+    "sdpa_bwd(Tensor grad, Tensor q, Tensor k, Tensor v, Tensor o, Tensor lse) -> (Tensor, Tensor, Tensor, Tensor?)",
     tags=(*_tags, torch.Tag.nondeterministic_bitwise),
 )
 _lib.impl("sdpa_fwd", _forward, "CUDA")
 _lib.impl("sdpa_bwd", _backward, "CUDA")
-torch.library.register_fake("flashrelay_six_128::sdpa_fwd", _forward_fake, lib=_lib)
-torch.library.register_fake("flashrelay_six_128::sdpa_bwd", _backward_fake, lib=_lib)
-_FORWARD = torch.ops.flashrelay_six_128.sdpa_fwd.default
-_BACKWARD = torch.ops.flashrelay_six_128.sdpa_bwd.default
+torch.library.register_fake("flashrelay_details_128::sdpa_fwd", _forward_fake, lib=_lib)
+torch.library.register_fake("flashrelay_details_128::sdpa_bwd", _backward_fake, lib=_lib)
+_FORWARD = torch.ops.flashrelay_details_128.sdpa_fwd.default
+_BACKWARD = torch.ops.flashrelay_details_128.sdpa_bwd.default
 
 
 @dataclass(frozen=True)
@@ -282,22 +250,18 @@ class _AttentionPass(CustomInferenceAwareGraphPass):
             a = node.args
             if not _supported_call(node, bw):
                 continue
-            q, k, v, b = a[int(bw) : int(bw) + 4]
-            _n, h, m, d = q.meta["val"].shape
-            with graph.inserting_before(node):
-                if bw:
-                    dy = a[0]
-                    token_stride = (m * h * d, d, h * d, 1)
-                    if dy.meta["val"].stride() != token_stride:
-                        dy = graph.call_function(force_stride_order, (dy, token_stride))
-                if b is not None:
-                    # Never materialize N copies of the relative position table.
-                    b = graph.call_function(torch.ops.aten.select.int, (b, 0, 0))
+            q, k, v = a[int(bw) : int(bw) + 3]
             if bw:
-                node.args = (dy, q, k, v, b, a[5], a[6])
+                dy = a[0]
+                _n, h, m, d = q.meta["val"].shape
+                token_stride = (m * h * d, d, h * d, 1)
+                if dy.meta["val"].stride() != token_stride:
+                    with graph.inserting_before(node):
+                        dy = graph.call_function(force_stride_order, (dy, token_stride))
+                node.args = (dy, q, k, v, a[5], a[6])
                 node.target = _BACKWARD
             else:
-                node.args = (q, k, v, b)
+                node.args = (q, k, v)
                 node.target = _FORWARD
             node.kwargs = {}
 
@@ -315,10 +279,11 @@ def _supported_call(node: torch.fx.Node, bw: bool) -> bool:
             return False
     elif not (5 <= len(a) <= 7 and a[4] is True and not any(a[5:])):
         return False
-    q, k, v, b = (
-        x.meta["val"] if isinstance(x, torch.fx.Node) else x
-        for x in a[int(bw) : int(bw) + 4]
-    )
+    # Scale is based on the 24 content channels for Fourier-augmented heads.
+    start = int(bw)
+    if a[start + 3] is not None or kw.get("scale") != 1 / math.sqrt(24):
+        return False
+    q, k, v = (x.meta["val"] for x in a[start : start + 3])
     if not all(
         isinstance(x, Tensor)
         and x.ndim == 4
@@ -329,7 +294,6 @@ def _supported_call(node: torch.fx.Node, bw: bool) -> bool:
     ):
         return False
     n, h, m, d = q.shape
-    wide = h == 4
     if d != 32 or k.shape != v.shape or k.shape != (n, h, k.shape[2], d):
         return False
     if not _supported_shape(n, h, m, k.shape[2], q.dtype):
@@ -337,7 +301,7 @@ def _supported_call(node: torch.fx.Node, bw: bool) -> bool:
     if not _supported_layout(q, k, v):
         return False
     if bw:
-        if tuple(a[10]) != (True, True, True, wide):
+        if tuple(a[10]) != (True, True, True, False):
             return False
         o, lse = (x.meta["val"] for x in a[5:7])
         if not (
@@ -349,22 +313,7 @@ def _supported_call(node: torch.fx.Node, bw: bool) -> bool:
             and lse.is_contiguous()
         ):
             return False
-    # Scale is based on the 24 content channels for Fourier-augmented heads.
-    if wide:
-        return (
-            kw.get("scale") in (None, 1 / math.sqrt(32))
-            and q.dtype in (torch.bfloat16, torch.float32)
-            and isinstance(b, Tensor)
-            and b.dtype == q.dtype
-            and b.shape == (n, 4, 1024, 2304)
-            and (n == 1 or b.stride(0) == 0)
-            and b.stride()[1:] == (2359296, 2304, 1)
-        )
-    return (
-        b is None
-        and q.dtype == torch.float32
-        and kw.get("scale") == 1 / math.sqrt(24)
-    )
+    return True
 
 
 def bind(manifest: Path) -> _AttentionPass:
@@ -383,20 +332,21 @@ def bind(manifest: Path) -> _AttentionPass:
         raise RuntimeError("FlashRelay Six active build does not match its manifest")
     digest = hashlib.sha256(Path(__file__).read_bytes() + build.encode())
     paths = {}
-    for dtype, label in ((torch.float32, "fp32"), (torch.bfloat16, "bf16")):
-        for backward, suffix in ((True, "backward"), (False, "forward")):
-            name = f"{label}_{suffix}.so"
-            path = root / name
-            sha = hashlib.sha256(path.read_bytes())
-            if sha.hexdigest() != record["libraries"][name]:
-                raise RuntimeError(f"FlashRelay Six binary mismatch: {name}")
-            paths[dtype, backward] = path
-            digest.update(sha.digest())
+    if set(record["libraries"]) != {"fp32_forward.so", "fp32_backward.so"}:
+        raise RuntimeError("Rebuild and re-enable the FlashRelay Details training kernels.")
+    for direction in ("backward", "forward"):
+        name = f"fp32_{direction}.so"
+        path = root / name
+        sha = hashlib.sha256(path.read_bytes())
+        if sha.hexdigest() != record["libraries"][name]:
+            raise RuntimeError(f"FlashRelay Six binary mismatch: {name}")
+        paths[direction] = path
+        digest.update(sha.digest())
     key = digest.digest()
     if _active_key is None:
         loaded = {
-            (t, bw): _load(path, backward=bw, fp32=t == torch.float32)
-            for (t, bw), path in paths.items()
+            direction: _load(path, backward=direction == "backward")
+            for direction, path in paths.items()
         }
         _libs.update(loaded)
         _active_key = key

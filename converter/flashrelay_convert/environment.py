@@ -1,4 +1,4 @@
-"""Verify installed packages, NVIDIA GPUs, and the unified FlashRelay CUDA plugin library:
+"""Verify installed packages, NVIDIA GPUs, and the bundled FlashRelay Details plugin library:
 
     python -m flashrelay_convert.environment
 """
@@ -45,9 +45,9 @@ def main() -> None:
 
     lib_path = plugin_library_path()
     nb_creators = count_exported_creators(lib_path)
-    if nb_creators < 18:
+    if nb_creators != 32:
         raise SystemExit(
-            f"FlashRelay CUDA plugin library {lib_path.name} exported only {nb_creators} creators (expected >= 18)."
+            f"FlashRelay CUDA plugin library {lib_path.name} exported {nb_creators} creators (expected 32 for W8 Details)."
         )
     print(f"FlashRelay CUDA plugins: {lib_path.name} ({nb_creators} creators exported)")
 

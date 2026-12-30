@@ -18,7 +18,8 @@ STATE_KEYS = ("params_ema", "params", "state_dict", "model")
 DETAILS_REQUIRED_KEYS = (
     "_flashrelay_schema",
     "stem_full.weight",
-    "groups.0.six.ocab.table",
+    "groups.0.six.dense.weight",
+    "plus.local.5.eca.weight",
     "groups.4.six.dense.weight",
     "g5_blocks.12.proj.weight",
     "priv_block_2.proj.weight",
@@ -108,15 +109,6 @@ def detect_family(state: dict[str, Any]) -> tuple[str, int]:
         )
     schema = state["_flashrelay_schema"].tolist()
     required = REQUIRED_KEYS_BY_FAMILY[family]
-    if family == "flashrelay_details":
-        if schema[1] >= 2:
-            required += ("hr_refine.weight",)
-        if schema[1] >= 3:
-            required += ("plus.group_gain", "plus.project.weight")
-        if ("hr_refine.weight" in state) != (schema[1] >= 2) or (
-            any(k.startswith("plus.") for k in state) != (schema[1] >= 3)
-        ):
-            raise UserError("FlashRelay Details schema disagrees with its reconstruction layers.")
     missing = [k for k in required if k not in state]
     if missing:
         raise UserError(f"Schema {schema} ({family}) is missing required weights: {', '.join(missing)}.")

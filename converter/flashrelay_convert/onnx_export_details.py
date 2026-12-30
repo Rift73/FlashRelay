@@ -1,6 +1,6 @@
 """Static 2x Details export. Build plugin inputs directly from folded CPU weights.
 
-The ordering of 32-channel MMA fragments, Fourier features, window bias and
+The ordering of 32-channel MMA fragments, Fourier features and
 reconstruction phases is part of the CUDA ABI, not an ONNX layout choice.
 """
 
@@ -23,7 +23,7 @@ from . import UserError
 from .vendor import flashrelay_arch as arch
 
 MANIFEST_KEY = "flashrelay.tensorrt.export"
-REVISION = "details-six-1"
+REVISION = "details-six-w8-2"
 SIZE = (576, 576)
 INPUT = "input_aligned_4"
 OUTPUT = "output"
@@ -71,18 +71,6 @@ def _conv_weight(w: Tensor) -> Tensor:
         .reshape(-1, len(w), 32)
         .half()
     )
-
-
-def _oca_bias(table: Tensor) -> Tensor:
-    # Each lane reads two adjacent eight-key fragments as one uint4.
-    lane = torch.arange(32)
-    base = 15 + torch.arange(8)[:, None] * 8 + 2 * (lane % 4) - lane // 4
-    index = base[..., None] + torch.tensor([0, 1, -8, -7])
-    tiled = (
-        table.view(79, 79, 4)[:, index].permute(4, 0, 1, 2, 3).reshape(4, 79, 8, 128)
-    )
-    paired = torch.stack((tiled[:, :, 2:], tiled[:, :, :6]), 1)
-    return paired.reshape(-1, 2, 32, 4).transpose(1, 2).reshape(4, 158, 6, 128).half()
 
 
 def _qk_half_fits(
@@ -363,38 +351,11 @@ class _Graph:
                 rev = 0
                 x = self.nhwc(self.nchw(x))
         m = group.six
-        a = m.ocab
-        f = a.ffn
-        qkv = self.op("Six_NormQKV", x, *_pair(a.norm1), *_projection(a.qkv))
-        attn = self.op("Six_Overlap32Pair", qkv, _oca_bias(a.table))
-        proj = a.proj.weight[_mma(128)].reshape(128, 4, 32).transpose(0, 1).half()
-        w, bias = _pair(f.fc_gate_value)
-        w = w.view(2, 4, 64, 128).transpose(0, 1).reshape(4, 128, 128)
-        gate = (
-            w[:, _mma(128)].reshape(4, 128, 4, 32).transpose(1, 2).reshape(16, 128, 32)
-        )
-        bias = bias.view(2, 4, 64).transpose(0, 1).reshape(512)
-        skip, ff = self.op(
-            "Six_Add128LNSwiGLU",
-            attn,
-            proj,
-            a.proj.bias.half(),
-            x,
-            *_pair(a.norm2),
-            gate,
-            bias,
-            count=2,
-        )
-        out = torch.cat((m.dense.weight, f.fc_out.weight), 1)[_mma(128)]
-        out = out.reshape(128, -1, 32).transpose(0, 1).half()
-        bias = (m.dense.bias + f.fc_out.bias).half()
-        dw, db = _pair(f.dwconv)
-        filt = (
-            torch.cat((dw.reshape(256, 9), db[:, None]), 1)
-            .reshape(8, 32, 10)
-            .transpose(1, 2)
-        )
-        z = self.op(f"Six_DWJoint{len(taps)}", *taps, ff, skip, out, bias, filt)
+        # Taps and the residual are ordinary NHWC. Keep the linear projection
+        # in channel order, without the old joint FFN plugin's MMA packing.
+        history = self.op("Concat", *taps, axis=3)
+        dense = self.op("MatMul", history, m.dense.weight.T.half())
+        z = self.op("Add", x, self.op("Add", dense, m.dense.bias.half()))
         conv, weight = self.op(
             "Six_ConvGate",
             z,
@@ -594,7 +555,7 @@ _SPEC = dict(
 )
 # Hashes operator attributes, wiring, weight shapes, dtypes and bindings.
 # Only the learnt readout coefficient and the initializer bytes vary by model.
-_TOPOLOGY = "f72758f4aa18da64c3be256efc2dcae895c42c3e8ea3983cdc08aa2dafa7c9d4"
+_TOPOLOGY = "b8d7c849944b671dfa951ebb24e117401c69e14479a4fe254e144d37c6ed4f46"
 
 
 def _layout(proto: onnx.ModelProto) -> tuple[str, float]:
@@ -660,7 +621,7 @@ def _check_range(model):
         for key, layer in model.named_modules():
             if (
                 key in checks
-                or key.endswith("six.ocab.qkv")
+                or key.endswith(("six.dense", "six.edge"))
                 or (
                     key.startswith("plus.")
                     and isinstance(
@@ -733,7 +694,7 @@ def export_onnx(checkpoint: Path, state, scale, size):
         "structure": {"topology": topology, "alpha_u": alpha},
         "checkpoint_sha256": sha,
         "tail": {"tail_precision": "fp16", "tail_scale": 1.0, "peaks": peaks},
-        "graph": {"blocks": 48, "iet": 9, "half_qk": 46, "ocab": 5},
+        "graph": {"blocks": 48, "iet": 9, "half_qk": 46, "ocab": 0},
         "ops": dict(Counter(node.op_type for node in proto.graph.node)),
     }
     oh.set_model_props(
@@ -747,12 +708,7 @@ def read_manifest(proto: onnx.ModelProto, manifest: dict[str, Any]):
         manifest.get("backend_revision") != REVISION
         or manifest.get("format") != "flashrelay-trt"
         or manifest.get("family") != "flashrelay_details"
-        or manifest.get("schema")
-        not in [
-            list(arch._DETAILS_SCHEMA),
-            list(arch._DETAILS_HR_SCHEMA),
-            list(arch._DETAILS_PRE_HR_SCHEMA),
-        ]
+        or manifest.get("schema") != list(arch._DETAILS_SCHEMA)
         or manifest.get("specialization") != _SPEC
         or len(proto.metadata_props) != 1
     ):

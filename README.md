@@ -4,7 +4,7 @@
 
 FlashRelay has two models for RGB single-image super-resolution. Both take NCHW tensors in [0, 1] and produce a 2× image. Select the model that matches your training checkpoint.
 
-- **`flashrelay_details`** uses the Six revision 3 design: five overlapping cross-attention exits, train-time edge branches, six early local paths, a dual-origin RGB tail and parallel high-resolution reconstruction.
+- **`flashrelay_details`** uses the W8 Six backbone without overlapping cross-attention (OCAB). It keeps the dense edge-enhanced exits, six early local paths, dual-origin RGB tail and parallel high-resolution reconstruction.
 - **`flashrelay_denoise`** uses the native-lattice contour decoder. It reconstructs brightness separately and transports opponent color from input differences.
 
 The PDFs describe earlier experiments. The source, checkpoint markers and deployment notes below describe the current models.
@@ -18,13 +18,13 @@ $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 | Property | `flashrelay_details` | `flashrelay_denoise` |
 |---|---|---|
 | Factory / scale | `flashrelay_details(scale=2, use_check=False)` | `flashrelay_denoise(scale=2, use_check=False)` |
-| Checkpoint schema | `[-6, 3, 32, 48, 5, 128, 12]` (raw) | `[12, 0, 0]` (raw) |
+| Checkpoint schema | `[-6, 4, 8, 0, 0, 128, 12]` (raw) | `[12, 0, 0]` (raw) |
 | Backbone layout | Dual-origin PU2 (128 channels), 33 blocks in G0–G4, regional Flash-ATD, 13 blocks in G5 | Same group depths; conditioning and exits differ |
 | Exit refinement (2 blocks) | Private exit tower (`priv_block`, `priv_block_2`) on Haar-packed tail/tap/stem feedback | Joint synthesis refinement (`refine.0`, `refine.1`) on `conv_after` |
 | Reconstruction | RGB and phase residuals, HR convolution and parallel 32-channel upsampling path | Single native-lattice `ContourHead` |
-| Parameters | 15,213,106 trainable / 10,679,442 folded | 8,527,745 trainable / 8,512,385 folded |
+| Parameters | 14,247,966 trainable / 9,714,302 folded | 8,527,745 trainable / 8,512,385 folded |
 
-The 48 bifocal blocks include two exit-refinement blocks. Details adds five 32/48 overlap modules beyond that count. The families share a layout, not a state dictionary.
+The 48 bifocal blocks include two exit-refinement blocks. The families share a layout, not a state dictionary.
 
 ## 2  How the models work
 
@@ -41,7 +41,7 @@ The 48 bifocal blocks include two exit-refinement blocks. Details adds five 32/4
   - **Near heads (`8×8` windows = `16×16` input pixels):** capture fine edge geometry, alternating shifts of `0` and `4` tokens across consecutive blocks.
   - **Far heads (`32×32` windows = `64×64` input pixels):** capture broader texture and tone, alternating shifts of `0` and `16` tokens.
   - **Head allocation:** the first block (`G0.0`) uses `(4 near, 0 far)` to lock in clean local edges; most trunk blocks use `(2 near, 2 far)`, shifting to `(1 near, 3 far)` in deep synthesis blocks of `G4` and `G5`.
-  - **Position:** each query and key uses 24 content channels and 8 Fourier channels [5]. Overlapping cross-attention in Details is separate: it uses a learned relative-position bias over the 32/48 geometry.
+  - **Position:** each query and key uses 24 content channels and 8 Fourier channels [5].
   - **Spatial-Gated FFN:** each block finishes with a `3×3` depthwise spatial-gated feed-forward network (`128` channels) using FP32 inner gate normalization.
 
 ### 2.3  Smart Long-Distance Lookup (Tile-Routed Attention / Flash-IET)
@@ -63,7 +63,7 @@ $$B(u,\, v + \Delta) = \sum_{f=1}^{4} \Big[\, a_f \cos\!\big(\omega_f^\top (u - 
 
 ### 2.5  Different paths to RGB
 
-**Details.** Every G0–G4 exit combines dense feature taps and an edge-enhanced convolution with a 32×32 query window that reads 48×48 keys and values (eight tokens of context on each side). An extra six local branches operate in G0/G1. The final readout combines two packed origins, a G2 tap and private refinement. In parallel, a 32-channel path uses two successive 2× PixelShuffle stages with pixel attention. A separate LR feature projection supplies 16 HR channels. At export, the 11-channel HR correction and the 48-channel parallel correction become one 59-channel projection. This model can predict RGB detail directly; it has no hard constraint preventing a color change on neutral input.
+**Details.** Each G0–G4 exit adds a learned projection of all block outputs to the final block, then applies a channel-gated edge convolution as a residual. In G0 and G1, blocks 0, 2 and 4 each add a local branch from the block input before the history tap. The final readout combines two packed origins, a G2 tap and private refinement. In parallel, a 32-channel path uses two successive 2× PixelShuffle stages with pixel attention. A separate LR feature projection supplies 16 HR channels. In the TensorRT graph, the 11-channel HR correction and the 48-channel parallel correction become one 59-channel projection. This model can predict RGB detail directly; it has no hard constraint preventing a color change on neutral input.
 
 **Denoise.** Two refinement blocks feed one contour decoder. Its color update uses signed local opponent differences on the native lattice, rather than adding unconstrained RGB texture. The architecture and checkpoint format for this family are unchanged.
 
@@ -83,7 +83,7 @@ $$B(u,\, v + \Delta) = \sum_{f=1}^{4} \Big[\, a_f \cos\!\big(\omega_f^\top (u - 
 import torch
 from flashrelay_arch import flashrelay_details, flashrelay_denoise
 
-model_details = flashrelay_details(scale=2)                     # Training (Six revision 3)
+model_details = flashrelay_details(scale=2)                     # Training (W8, no OCAB)
 model_denoise = flashrelay_denoise(scale=2)                     # Training (schema [12, 0, 0])
 model_lowmem  = flashrelay_details(scale=2, use_check=True)     # Activation checkpointing
 
@@ -93,7 +93,7 @@ with torch.inference_mode():
     sr = deploy(torch.rand(1, 3, 256, 256))
 ```
 
-For raw checkpoints, use `FlashRelayDetails.from_state_dict(state)` or `FlashRelayDenoise.from_state_dict(state)`. Details accepts earlier Six revisions 1 and 2 by adding the missing reconstruction paths with zero initial contribution. A checkpoint from a different model is not converted by changing its marker.
+For raw FP32 checkpoints, use `FlashRelayDetails.from_state_dict(state)` or `FlashRelayDenoise.from_state_dict(state)`. Details requires the W8 marker above, all six local branches and both HR paths. Six revisions 1–3 contain OCAB and are incompatible. The W16 experiment (`[-6, 4, 16, 0, 0, 128, 12]`) can have the same parameter shapes but uses different windows and shifts. Do not relabel either checkpoint or reuse its optimizer state. Denoise checkpoints are unchanged.
 
 ### Optional training attention kernels
 
@@ -106,13 +106,13 @@ python flashrelay_training/build.py verify
 python flashrelay_training/build.py enable
 ```
 
-The optional pack specializes the compiled generator, including the generator in GAN training. It covers 32/48 overlap attention (BF16 and FP32), FP32 wide and tile-routed attention, and their gradients. It matches actual static tensor geometry; there is no recipe whitelist for batch, gradient accumulation or crop. It does not replace every attention operation. The trainer must pass the model's compiler hook to Inductor; calling vanilla `torch.compile` by itself does not install the hook.
+The optional pack specializes the compiled generator, including the generator in GAN training. It covers unmasked FP32 W32 (two heads, 1,024 queries) and tile-routed attention (one head, 256 queries), both with 1,024 keys, plus their gradients. Other cases, including BF16 attention, use native PyTorch. It matches actual static tensor geometry; there is no recipe whitelist for batch, gradient accumulation or crop. It does not replace every attention operation. The trainer must pass the model's compiler hook to Inductor; calling vanilla `torch.compile` by itself does not install the hook.
 
 This source build targets Linux x86-64, SM 12.0, PyTorch CUDA 13.4 commit `45a70b7c0d318efced057e4c1adb33b936c52523` and nvcc 13.4.92. It checks headers from PyTorch and the CUTLASS copy in the TensorFlow wheel against `headers.sha256`. Header patches are applied in a private build directory, not to installed packages. Build products and active manifests are machine-local. Rebuild and re-enable after changing kernel sources. The raw PyTorch models do not require this stack.
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) identifies `flashrelay_details` (current schema `[-6, 3, 32, 48, 5, 128, 12]`) and `flashrelay_denoise` (schema `[12, 0, 0]`). It embeds the matching CUDA library in the engine: 37 plugin creators for Details or 16 for Denoise. A compatible TensorRT runtime can then load the trusted engine without an external plugin file:
+The [TensorRT converter](converter/README.md) identifies both families by the raw schemas above. Regenerate Details ONNX and engine files from a matching checkpoint. The bundled Windows and Linux Details libraries were rebuilt for W8 without OCAB (32 plugin creators, SM 12.0 + PTX). Denoise retains its 16 creators. The engine embeds the matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
@@ -133,7 +133,6 @@ TensorRT and PyTorch do not have the same precision contract. A converter build 
 | **Flash-IET (Tile-Routed Attention)** | Groups tokens into `16×16` tiles and attends only to self + the top-3 most similar tiles using *Seed → Reuse → Explore* two-hop search. |
 | **Regional Flash-ATD** | A 64-slot learned texture palette pooled across `3×3` neighborhoods of `32×32` tiles (`192×192` input pixels), with zero token sorting. |
 | **SlowGain** | A training parameterization that scales selected weights by four and folds the factor into the export weights. |
-| **Overlapping cross-attention** | A block can read context across the edge of its query window. |
 | **High-resolution correction** | A spatial convolution mixes neighboring output pixels after the unpacking steps. |
 | **Chroma transport** | Denoise moves color using differences between observed colors. |
 

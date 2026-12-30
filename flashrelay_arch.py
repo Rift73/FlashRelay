@@ -1,7 +1,7 @@
 """FlashRelay 2x super-resolution for RGB tensors, with optional traiNNer registration.
 
-Details uses five 32/48 overlapping-attention exits, online edge reparameterization,
-six early local branches and parallel 32-channel reconstruction (Six revision 3).
+Details uses W8 near attention, dense edge-enhanced group exits, six early
+local branches and parallel high-resolution reconstruction.
 Denoise retains the native-lattice contour decoder and its original schema.
 Use from_state_dict for automatic revision checks and prepare_for_export on
 an FP32 CPU eval model for a frozen copy. Save raw training weights only.
@@ -630,6 +630,8 @@ def _tile_gather(x: Tensor, ids: Tensor) -> Tensor:
 # ---------------------------------------------------------------------------
 
 _SCHEMA_DENOISE = 12
+# Six revision 4: near window, no overlap window or exits, trunk width, RGB phases.
+_DETAILS_SCHEMA = (-6, 4, 8, 0, 0, 128, 12)
 _RGB_MEAN = (0.4488, 0.4371, 0.4040)
 _AMP_BOUND = 2.0
 _SQRT_2 = math.sqrt(2.0)
@@ -2552,19 +2554,26 @@ def _prewarm_compile_tables(dev: torch.device, input_shape: tuple[int, ...] | No
             _AXIS_CACHE[(dev, max_t)] = _make_axis_vals(dev, max_t)
 
 
-def resolve_checkpoint_schema(state_dict: Mapping[str, Any]) -> tuple[str, bool, bool]:
+def resolve_checkpoint_schema(
+    state_dict: Mapping[str, Any], *, prefix: str = ""
+) -> tuple[str, bool, bool]:
     """Validate `_flashrelay_schema` and return `(family, slow_gains_folded, wn_folded)`."""
-    raw = state_dict.get("_flashrelay_schema")
+    raw = state_dict.get(prefix + "_flashrelay_schema")
     if isinstance(raw, Tensor) and raw.dtype == torch.int32 and raw.ndim == 1:
-        if tuple(raw.tolist()) in (_DETAILS_PRE_HR_SCHEMA, _DETAILS_HR_SCHEMA, _DETAILS_SCHEMA):
+        if tuple(raw.tolist()) == _DETAILS_SCHEMA:
+            if any(k.startswith(prefix + "groups.") and ".six.ocab." in k for k in state_dict):
+                raise ValueError("FlashRelay Details W8 cannot load OCAB weights.")
+            for name in ("hr_refine.weight", "plus.group_gain", "plus.project.weight", "plus.hr.weight"):
+                if prefix + name not in state_dict:
+                    raise ValueError(f"FlashRelay Details is missing reconstruction weight {name}.")
             return "flashrelay_details", False, False
         if raw.numel() == 3:
             marker_id, sg_i, wn_i = raw.tolist()
             if marker_id == _SCHEMA_DENOISE and sg_i in (0, 1) and wn_i in (0, 1):
                 return "flashrelay_denoise", bool(sg_i), bool(wn_i)
     raise ValueError(
-        "Unsupported _flashrelay_schema. Expected an int32 FlashRelay Details "
-        "(Six) or FlashRelay Denoise checkpoint."
+        "Unsupported _flashrelay_schema. Expected int32 FlashRelay Details "
+        f"W8 without OCAB {list(_DETAILS_SCHEMA)} or a FlashRelay Denoise checkpoint."
     )
 
 
@@ -3804,7 +3813,6 @@ class DetailsGroup(nn.Module):
                     [tap.float() for tap in reads],
                     x.float(),
                     use_check=use_check,
-                    split=True,
                 )
         if lowp_dtype is not None:
             x = x.to(lowp_dtype)
@@ -4223,10 +4231,7 @@ def _apply_slow_gains(
 ) -> dict[str, int]:
     """Reparameterize the five low-fan-in structural weight classes by power-of-two `gain`."""
     counts = {"dw3x3": 0, "wn_gain": 0, "ln_weight": 0, "far_pos_amp": 0, "boundary": 0}
-    for name, mod in model.named_modules():
-        # New OCAB kernels are already stored at their physical scale.
-        if ".six." in name:
-            continue
+    for mod in model.modules():
         if (
             isinstance(mod, nn.Conv2d)
             and not isinstance(mod, GainDWConv2d)
@@ -4294,33 +4299,6 @@ def _apply_slow_gains(
             mod.w_gain = float(gain)
             counts["boundary"] += 1
     return counts
-
-
-def _build_relative_position_index(
-    q_window_size: tuple[int, int],
-    k_window_size: tuple[int, int],
-    device: torch.device,
-) -> torch.Tensor:
-    """Build cross-attention relative-position indices for OCAB."""
-    qh, qw = q_window_size
-    kh, kw = k_window_size
-
-    coords_q_h = torch.arange(qh, device=device)
-    coords_q_w = torch.arange(qw, device=device)
-    coords_q = torch.stack(torch.meshgrid(coords_q_h, coords_q_w, indexing='ij'))
-    coords_q_flatten = coords_q.flatten(1)
-
-    coords_k_h = torch.arange(kh, device=device)
-    coords_k_w = torch.arange(kw, device=device)
-    coords_k = torch.stack(torch.meshgrid(coords_k_h, coords_k_w, indexing='ij'))
-    coords_k_flatten = coords_k.flatten(1)
-
-    relative_coords = coords_k_flatten[:, None, :] - coords_q_flatten[:, :, None]
-    relative_coords = relative_coords.permute(1, 2, 0).contiguous()
-    relative_coords[:, :, 0] += qh - 1
-    relative_coords[:, :, 1] += qw - 1
-    relative_coords[:, :, 0] *= qw + kw - 1
-    return relative_coords.sum(-1).long()
 
 
 class _EDBBSeqConv3x3(nn.Module):
@@ -4428,64 +4406,6 @@ class EDBBConvBlock(nn.Module):
         rep_kernel = branch.k0 * edge_kernel
         rep_bias = branch.bias
         return rep_kernel, rep_bias
-
-
-class ConvSwiGLUFFN(nn.Module):
-    """Convolutional SwiGLU Feed-Forward Network.
-
-    Combines gated linear units (SwiGLU) with depthwise convolution
-    for locality injection. Uses 2/3 hidden dimension scaling.
-
-    Uses fused gate+value projection for better memory bandwidth.
-    """
-
-    def __init__(
-        self,
-        dim: int,
-        expansion_factor: float = 2.667,  # 2/3 * 4
-        drop: float = 0.,
-   ) -> None:
-        super().__init__()
-        hidden_dim = int(dim * expansion_factor)
-        # Round to multiple of 8 for tensor core efficiency
-        hidden_dim = ((hidden_dim + 7) // 8) * 8
-        self.hidden_dim = hidden_dim
-
-        # Fused gate and value projection (reads input once instead of twice)
-        self.fc_gate_value = nn.Linear(dim, hidden_dim * 2)
-
-        # Depthwise conv for locality injection
-        self.dwconv = nn.Conv2d(hidden_dim, hidden_dim, 3, 1, 1, groups=hidden_dim)
-
-        # Output projection
-        self.fc_out = nn.Linear(hidden_dim, dim)
-
-        self.drop = nn.Dropout(drop) if drop > 0.0 else nn.Identity()
-
-    def forward(self, x: torch.Tensor, H: int, W: int) -> torch.Tensor:
-        # x: (B, N, C) where N = H * W
-        B, N, C = x.shape
-
-        # Fused gate and value projection, then split
-        gate_value = self.fc_gate_value(x)
-        gate, value = gate_value.chunk(2, dim=-1)
-
-        # SwiGLU: SiLU(gate) * value
-        x = F.silu(gate) * value
-
-        # Reshape for depthwise conv
-        # Keep the channel dimension explicit. This is equivalent in PyTorch,
-        # but it prevents TensorRT from trying to infer the grouped-convolution
-        # channel count through a symbolic H*W reshape in dynamic ONNX graphs.
-        x = x.transpose(1, 2).view(B, self.hidden_dim, H, W)
-        x = self.dwconv(x)
-        x = x.flatten(2).transpose(1, 2)  # (B, N, hidden)
-
-        # Output projection
-        x = self.fc_out(x)
-        x = self.drop(x)
-
-        return x
 
 
 class PixelAttention(nn.Module):
@@ -4744,108 +4664,27 @@ class TransferEdge(EDBBConvBlock):
             return self.conv3x3.weight + z, self.conv3x3.bias + t
 
 
-class WideOverlap(nn.Module):
-    """32x32 queries with a 48x48 context and per-head relative bias."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.norm1 = DetailsLayerNorm32(128)
-        self.qkv = nn.Linear(128, 384)
-        # Match the narrow initialization's random draws. The wide extension
-        # preserves the central 23x23 relative positions and the subsequent RNG.
-        self.table = nn.Parameter(torch.empty(23 * 23, 4))
-        nn.init.trunc_normal_(self.table, std=0.02)
-        self.proj = nn.Linear(128, 128)
-        self.norm2 = DetailsLayerNorm32(128)
-        self.ffn = ConvSwiGLUFFN(128, expansion_factor=2.0)
-        with torch.random.fork_rng(devices=[]), torch.no_grad():
-            table = torch.empty(79, 79, 4)
-            nn.init.trunc_normal_(table, std=0.02)
-            table[28:51, 28:51] = self.table.view(23, 23, 4)
-            self.table = nn.Parameter(table.view(6241, 4))
-        self.register_buffer(
-            "index", _build_relative_position_index((32, 32), (48, 48), torch.device("cpu")),
-            persistent=False,
-        )
-
-    def forward(self, x, *, split=False):
-        # Keep both projections and the FFN on the original batch. Only the
-        # FP32 SDPA bias-gradient workspace is bounded, not its window or dtype.
-        b, h, w, c = x.shape
-        qkv = self.qkv(self.norm1(x))
-        if split and b > 4:
-            attn = torch.cat([self.attend(chunk) for chunk in qkv.split(4, dim=0)], dim=0)
-        else:
-            attn = self.attend(qkv)
-        x = x + self.proj(attn)
-        return x + self.ffn(self.norm2(x).view(b, -1, c), h, w).reshape(b, h, w, c)
-
-    def attend(self, qkv):
-        b, h, w, _ = qkv.shape
-        oh, ow = h, w
-        if h % 32 or w % 32:
-            # Keep the parent trunk's original four-pixel divisibility rule.
-            # Extra K/V are zero after projection, exactly like the outer halo.
-            qkv = F.pad(qkv, (0, 0, 0, (-w) % 32, 0, (-h) % 32))
-            b, h, w, _ = qkv.shape
-        q, kv = qkv.split((128, 256), -1)
-        q = (
-            q.reshape(b, h // 32, 32, w // 32, 32, 4, 32)
-            .permute(0, 1, 3, 5, 2, 4, 6)
-            .reshape(-1, 4, 1024, 32)
-            .contiguous()  # A single column of windows can still alias packed QKV.
-        )
-        kv = F.pad(kv, (0, 0, 8, 8, 8, 8)).unfold(1, 48, 32).unfold(2, 48, 32)
-        k, v = (
-            kv.reshape(b, h // 32, w // 32, 2, 4, 32, 48, 48)
-            .permute(3, 0, 1, 2, 4, 6, 7, 5)
-            .reshape(2, -1, 4, 2304, 32)
-            .contiguous()
-            .unbind()
-        )
-        bias = self.table[self.index].permute(2, 0, 1).to(q.dtype).contiguous()
-        if self.training and q.dtype == torch.bfloat16:
-            # A common offset cancels in softmax. Include the padded tokens:
-            # ignoring them or re-zeroing the halo would alter the computation.
-            km = k.mean(-2, keepdim=True, dtype=torch.float32)
-            vm = v.mean(-2, keepdim=True, dtype=torch.float32)
-            y = F.scaled_dot_product_attention(
-                q, (k - km).to(k), (v - vm).to(v), attn_mask=bias[None]
-            )
-            y = (y + vm).to(q)
-        else:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias[None])
-        return (
-            y.reshape(b, h // 32, w // 32, 4, 32, 32, 32)
-            .permute(0, 1, 4, 2, 5, 3, 6)
-            .reshape(b, h, w, 128)[:, :oh, :ow]
-        )
-
-
 class Exit(nn.Module):
     def __init__(self, depth):
         super().__init__()
-        self.ocab = WideOverlap()
         self.dense = nn.Linear(depth * 128, 128)
         self.edge = TransferEdge(128)
         self.eca = nn.Conv1d(1, 1, 3, padding=1, bias=False)
 
-    def forward(self, taps, x, *, use_check=False, split=False):
+    def forward(self, taps, x, *, use_check=False):
         if use_check and self.training and torch.is_grad_enabled():
             # No dropout or stochastic operations in these exits.
             return checkpoint(
                 self._body,
                 taps,
                 x,
-                split,
                 use_reentrant=False,
                 preserve_rng_state=False,
             )
-        return self._body(taps, x, False)
+        return self._body(taps, x)
 
-    def _body(self, taps, x, split):
-        y = self.ocab(x, split=split)
-        y = y + self.dense(torch.cat(taps, -1))
+    def _body(self, taps, x):
+        y = x + self.dense(torch.cat(taps, -1))
         z = self.edge(y.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
         gate = self.eca(z.float().mean((1, 2)).unsqueeze(1)).sigmoid()
         return y + z * (2 * gate[:, None]).to(z)
@@ -4901,15 +4740,6 @@ class ParallelReconstruction(nn.Module):
         return self.hr(features[:, :, :h, :w])
 
 
-_DETAILS_PRE_HR_SCHEMA = (-6, 1, 32, 48, 5, 128, 12)
-
-
-_DETAILS_HR_SCHEMA = (-6, 2, 32, 48, 5, 128, 12)
-
-
-_DETAILS_SCHEMA = (-6, 3, 32, 48, 5, 128, 12)
-
-
 class FlashRelayDetails(nn.Module):
     """Unfolded 2x model. SlowGain applies before adding the new branches."""
 
@@ -4923,7 +4753,7 @@ class FlashRelayDetails(nn.Module):
         self.use_check = bool(use_check)
         self.g5_roles = dict(_G5_IET_ROLES)
         self.compile_cache_key_tag = (
-            f"flashrelay-six-v3-3248-hr59-local6-check{int(self.use_check)}"
+            f"flashrelay-details-w8-hr59-local6-check{int(self.use_check)}"
         )
         self.register_buffer(
             "_flashrelay_schema", torch.tensor(_DETAILS_SCHEMA, dtype=torch.int32)
@@ -5042,7 +4872,6 @@ class FlashRelayDetails(nn.Module):
         self.hr_refine = nn.Conv2d(11, 3, 3, padding=1, bias=False)
         nn.init.zeros_(self.hr_refine.weight)
         self.plus = ParallelReconstruction()
-        self._loaded_schema = _DETAILS_SCHEMA
 
     def _init_weights(self) -> None:
         _init_linear_and_ln(self)
@@ -5092,11 +4921,8 @@ class FlashRelayDetails(nn.Module):
         if self.mean.is_cuda:
             _details_get_seed_offsets(self.mean.device)
         if self.training and self.use_check and self.mean.is_cuda:
-            # Prime the inherited OCAB LayerNorm outside the checkpoint:
-            # a lazy device-cache write inside it breaks graph capture.
             import torch._functorch.config as config
 
-            _cuda_bf16_triton_ok(self.mean.device)
             config.ban_recompute_not_in_allowlist = False
             config.ban_recompute_materialized_backward = False
 
@@ -5147,18 +4973,6 @@ class FlashRelayDetails(nn.Module):
 
         return bind(manifest)
 
-    def get_compile_inductor_options(self, mode):
-        # Measured on the default-mode B16/LQ192 training graph. A cross-chunk
-        # fusion can retain all four FP32 OCAB bias gradients through G3.
-        if (
-            mode in ("default", "max-autotune-no-cudagraphs")
-            and self.training
-            and self.use_check
-            and self.mean.is_cuda
-        ):
-            return {"fusion_memory_timeline_peak_memory_increase_gb": 0.0}
-        return {}
-
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         if any(g.six.edge._is_folded for g in self.groups):
             raise ValueError("Export copies cannot save training checkpoints")
@@ -5166,37 +4980,13 @@ class FlashRelayDetails(nn.Module):
 
     def map_state_dict(self, state_dict: dict[str, Tensor], prefix: str = "") -> dict[str, Tensor]:
         """Use the same version check for traiNNer's key preflight and PyTorch loading."""
-        key = prefix + "_flashrelay_schema"
-        weight = prefix + "hr_refine.weight"
-        marker = state_dict.get(key)
-        if not torch.is_tensor(marker) or marker.dtype != torch.int32:
-            raise ValueError("Expected a raw 2x FlashRelay Six checkpoint.")
-        version = tuple(marker.tolist())
-        if version == _DETAILS_SCHEMA and weight in state_dict:
-            return state_dict
-        if (
-            version not in (_DETAILS_PRE_HR_SCHEMA, _DETAILS_HR_SCHEMA)
-            or (weight in state_dict) != (version == _DETAILS_HR_SCHEMA)
-            or any(k.startswith(prefix + "plus.") for k in state_dict)
-        ):
-            raise ValueError(
-                "FlashRelay Six checkpoint schema does not match its HR refinement weights."
-            )
-        # G and EMA may be constructed separately. Start their new tensors
-        # identically, even on reload, without advancing the trainer's RNG.
-        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-            torch.random.default_generator.manual_seed(torch.initial_seed())
-            extra = ParallelReconstruction().state_dict(prefix=prefix + "plus.")
-        if version == _DETAILS_PRE_HR_SCHEMA:
-            extra[weight] = torch.zeros_like(self.hr_refine.weight, device="cpu")
-        return {**state_dict, **extra, key: marker.new_tensor(_DETAILS_SCHEMA)}
+        family, _, _ = resolve_checkpoint_schema(state_dict, prefix=prefix)
+        if family != "flashrelay_details":
+            raise ValueError("Expected a FlashRelay Details checkpoint.")
+        return state_dict
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
-        mapped = self.map_state_dict(state_dict, prefix)
-        self._loaded_schema = tuple(state_dict[prefix + "_flashrelay_schema"].tolist())
-        if mapped is not state_dict:
-            # Child modules are loaded recursively from PyTorch's local dictionary.
-            state_dict.update(mapped)
+        self.map_state_dict(state_dict, prefix)
         for name, value in state_dict.items():
             if (
                 name.startswith(prefix)
@@ -5208,57 +4998,6 @@ class FlashRelayDetails(nn.Module):
                         f"Expected finite, unfolded FP32 training weights: {name}"
                     )
         super()._load_from_state_dict(state_dict, prefix, *args)
-
-    def upgrade_hr_resume(
-        self, state: dict[str, Any], ema: FlashRelayDetails | None
-    ) -> dict[str, Any]:
-        """Extend the original single-group AdamW layout without resetting its moments."""
-        if ema is not None and self._loaded_schema != ema._loaded_schema:  # noqa: SLF001
-            raise ValueError("FlashRelay Six generator and EMA checkpoint versions differ.")
-        if self._loaded_schema == _DETAILS_SCHEMA:
-            return state
-
-        identities = state.get("optimizer_identities")
-        optimizers = state["optimizers"]
-        if (
-            not identities
-            or not optimizers
-            or identities[0]["type"] != "torch.optim.adamw.AdamW"
-            or len(identities[0]["groups"]) != 1
-            or len(optimizers[0]["param_groups"]) != 1
-        ):
-            raise ValueError("Legacy Six resume requires its named single-group AdamW generator.")
-        names = identities[0]["groups"][0]
-        group = optimizers[0]["param_groups"][0]
-        ids = group["params"]
-        params = [
-            (f"net_g.{name}", tuple(p.shape)) for name, p in self.named_parameters()
-        ]
-        first_new = (
-            "net_g.hr_refine.weight"
-            if self._loaded_schema == _DETAILS_PRE_HR_SCHEMA
-            else "net_g.plus.group_gain"
-        )
-        if (
-            ids != list(range(len(names)))
-            or not optimizers[0]["state"].keys() <= set(ids)
-            or names != params[:len(names)]
-            or len(names) >= len(params)
-            or params[len(names)][0] != first_new
-        ):
-            raise ValueError("Legacy Six AdamW layout does not match the checkpoint schema.")
-
-        # Old tensors keep both their IDs and their steps. AdamW creates moments
-        # only for the newly appended parameters on their first update.
-        result = state.copy()
-        result["optimizer_identities"] = [
-            {**identities[0], "groups": [params]}, *identities[1:]
-        ]
-        result["optimizers"] = [
-            {**optimizers[0], "param_groups": [{**group, "params": list(range(len(params)))}]},
-            *optimizers[1:],
-        ]
-        return result
 
     def forward(self, x: Tensor) -> Tensor:
         check = self.use_check and self.training and torch.is_grad_enabled()
@@ -5557,7 +5296,7 @@ class FlashRelayDetails(nn.Module):
     def from_state_dict(
         cls, state_dict: Mapping[str, Any], *, scale: int = 2, use_check: bool = False
     ) -> FlashRelayDetails:
-        """Load a raw training checkpoint, including the two earlier Six revisions."""
+        """Load raw W8 Details weights with both high-resolution paths."""
         weights = normalize_state_dict(state_dict)
         family, _, _ = resolve_checkpoint_schema(weights)
         if family != "flashrelay_details":
@@ -5621,7 +5360,7 @@ class FoldedFlashRelayDetails(FlashRelayDetails):
 
 
 def flashrelay_details(scale: int = 2, use_check: bool = False) -> FlashRelayDetails:
-    """FlashRelay Details 2x super-resolution model (overlapping attention + parallel HR reconstruction)."""
+    """FlashRelay Details 2x (W8 bifocal attention and parallel HR reconstruction)."""
     return FlashRelayDetails(scale=scale, use_check=use_check)
 
 
