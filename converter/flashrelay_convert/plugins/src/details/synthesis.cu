@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 #define FR_IET_PAIR_V 0
 // Native 2x FlashRelay Spindle (research, 576x576 only). Explicit static NCHW RGB and NHWC features.
 #include "fr_plugin_common.h"
@@ -258,10 +259,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1, unsigned c0, unsigned c1) {
 
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+    fr_w8::mma_m16n8k16_f16(d0, d1, a0, a1, a2, a3, b0, b1, c0, c1);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
@@ -272,7 +270,7 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 __device__ __forceinline__ void cp_async_16_cg(void* smem_ptr, void const* gmem_ptr) {
 #if __CUDA_ARCH__ >= 800
     unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sm), "l"(gmem_ptr));
+    fr_w8::copy16(sm, gmem_ptr);
 #else
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<uint4 const*>(gmem_ptr);
 #endif
@@ -287,13 +285,13 @@ __device__ __forceinline__ void cp_async_16_ca(void* smem_ptr, void const* gmem_
 }
 __device__ __forceinline__ void cp_async_commit() {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n");
+    fr_w8::commit();
 #endif
 }
 template<int N>
 __device__ __forceinline__ void cp_async_wait() {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+    fr_w8::wait<N>();
 #endif
 }
 
@@ -361,9 +359,7 @@ __global__ __launch_bounds__(256,2) void chart_gemm(
       for(int n=0;n<4;n++){
         int r=(wm*2+m)*16+(lane&15),c=(wn*8+n*2+(lane>>4))^(r&7);
         unsigned p=(unsigned)__cvta_generic_to_shared(&sm.tiles[r][c*8]);
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-          ::"r"(p),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),
-            "r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+        fr_w8::store4(p, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
       }};
 
     __syncthreads(); spill(); __syncthreads();
@@ -435,7 +431,7 @@ __global__ __launch_bounds__(256,2) void detail96(
         if constexpr(PACK) {
             unsigned smx=static_cast<unsigned>(__cvta_generic_to_shared(&sm.patch[r][8*((c+4)^(r&7))]));
             auto ptr=(c<2?full:pbar)+pv*16+(c&1)*8;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(smx),"l"(ptr),"r"(valid?16:0));
+            fr_w8::copy16(smx, ptr, valid?16:0);
         }
         else {
             uint4 v=valid ? __ldg(reinterpret_cast<uint4 const*>(img+p*64)+c+4):make_uint4(0,0,0,0);
@@ -712,7 +708,7 @@ struct __align__(16) Tile128 {
     uint4 bias[16];
 };
 template<int H,int ST,bool SW,int EXIT=0,bool SCALE=false>
-__global__ __launch_bounds__(256,2) void truck(const h * __restrict__ x,const h* __restrict__ sk,
+__global__ __launch_bounds__(256,fr_w8::PanelBlocks) void truck(const h * __restrict__ x,const h* __restrict__ sk,
                        const h* __restrict__ w,const h* __restrict__ b,h * __restrict__ y){
     extern __shared__ char pool[];
     auto &sm=*reinterpret_cast<Tile128<H,ST>*>(pool);
@@ -729,7 +725,7 @@ __global__ __launch_bounds__(256,2) void truck(const h * __restrict__ x,const h*
                 bool in=(unsigned)ix<288 && (unsigned)iy<288;
                 int p=in?iy*288+ix:0;
                 unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(sm.main.patch[g&1][r]+(c^((r>>1)&3))*8));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(dst),"l"((SCALE?sk:x)+p*128+g*32+c*8),"r"(in?16:0));
+                fr_w8::copy16(dst, (SCALE?sk:x)+p*128+g*32+c*8, in?16:0);
             }
         }
     };
@@ -818,8 +814,7 @@ __global__ __launch_bounds__(256,2) void truck(const h * __restrict__ x,const h*
             int c=(wn*8+n*2+(lane>>4))^(r&7);
             if constexpr(SW){
                 unsigned smp=static_cast<unsigned>(__cvta_generic_to_shared(&sm.tiles[r][c*8]));
-                asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"::
-                        "r"(smp),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),"r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+                fr_w8::store4(smp, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
             }else{
                 #pragma unroll
                 for(int i=0;i<2;i++) {
@@ -926,7 +921,7 @@ __global__ __launch_bounds__(256,2) void mix48(
             int i=y-d, a=x-d;
             auto p=(d?s:b)+((i>>1)*288+(a>>1))*128+((i&1)*2+(a&1))*32+k*8;
             unsigned adr=static_cast<unsigned>(__cvta_generic_to_shared(&sm.in.a[o][r][8*(k^((r>>1)&3))]));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(adr),"l"(p),"r"(valid?16:0));
+            fr_w8::copy16(adr, p, valid?16:0);
         }
     }
     if(t<4)cp_async_16_cg(sm.bias+t,pb+t*8);
@@ -983,8 +978,7 @@ __global__ __launch_bounds__(256,2) void mix48(
         for(int n=0;n<2;++n){
             int r=warp*16+(l&15), c=(2*n+(l>>4))^((r>>1)&3);
             unsigned adr=static_cast<unsigned>(__cvta_generic_to_shared(&sm.raw[o][r][c*8]));
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"::
-                    "r"(adr),"r"(z[o][n*2][0]),"r"(z[o][n*2][1]),"r"(z[o][n*2+1][0]),"r"(z[o][n*2+1][1]):"memory");
+            fr_w8::store4(adr, z[o][n*2][0], z[o][n*2][1], z[o][n*2+1][0], z[o][n*2+1][1]);
         }
     }
     __syncthreads();
@@ -1073,19 +1067,22 @@ void haar32(const h* __restrict__ act,const h* __restrict__ full,const h* __rest
     __half2 const lo = __floats2half2_rn(out4[0], out4[1]), hi = __floats2half2_rn(out4[2], out4[3]);
     reinterpret_cast<uint2*>(src_out + tile * 128)[lane]=make_uint2(*reinterpret_cast<unsigned const*>(&lo), *reinterpret_cast<unsigned const*>(&hi));
 }
+// The 16x16 output tile aliases both input panels after the last HMMA.
+// One 56 KiB stage fits Turing; use two for overlap on larger SMs.
+template<int S>
 struct __align__(16) TapTile {
-    union { h p0[2][324][32]; h bar[4][256][16]; };   // 41,472; bar after the last HMMA
-    h p1[2][361][32];                                 // 46,208
-    h w[3][64][32];                                   // 12,288
+    struct Panels { h p0[S][324][32]; h p1[S][361][32]; h w[3][64][32]; };
+    union { Panels ab; h bar[4][256][16]; };
     uint4 bias[8];
 };
-static_assert(sizeof(TapTile)==100096);               // limit 101,376: one block per SM
+static_assert(sizeof(TapTile<2>)==100096 && sizeof(TapTile<1>)==56256);
 
-__global__ __launch_bounds__(256,1) void taps(        // grid (18,18), dynamic 100096
+template<int S>
+__global__ __launch_bounds__(256,1) void taps(
     const h* __restrict__ x0,const h* __restrict__ x1, // ReverseProj output, Add_6 (NHWC)
     const h* __restrict__ w,const h* __restrict__ b,h* __restrict__ out){
     extern __shared__ char pool[];
-    auto& sm=*reinterpret_cast<TapTile*>(pool);
+    auto& sm=*reinterpret_cast<TapTile<S>*>(pool);
     const int t=threadIdx.x,lane=t&31,hi=lane>>4,wr=(t>>5)*2;
     const int X=blockIdx.x*16,Y=blockIdx.y*16;
     auto fill=[&](h* d,int n,int wd,int lead,const h* src,int g){
@@ -1094,24 +1091,31 @@ __global__ __launch_bounds__(256,1) void taps(        // grid (18,18), dynamic 1
             int r=i>>2,c=i&3,x=X+r%wd-lead,y=Y+r/wd-lead;
             bool in=(unsigned)x<288u && (unsigned)y<288u; int p=in?y*288+x:0;
             unsigned a=static_cast<unsigned>(__cvta_generic_to_shared(d+r*32+(c^((r>>1)&3))*8));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                         ::"r"(a),"l"(src+p*128+g*32+c*8),"r"(in?16:0));
+            fr_w8::copy16(a, src+p*128+g*32+c*8, in?16:0);
         }
     };
-    auto input=[&](int g){ fill(sm.p0[g&1][0],324,18,1,x0,g); fill(sm.p1[g&1][0],361,19,2,x1,g); };
+    auto input=[&](int g){ fill(sm.ab.p0[g%S][0],324,18,1,x0,g); fill(sm.ab.p1[g%S][0],361,19,2,x1,g); };
     auto wt=[&](int g,int s){ int r=t>>2,c=t&3;
-        cp_async_16_cg(&sm.w[s%3][r][(c^((r>>1)&3))*8],w+((g*9+s)*64+r)*32+c*8); };
+        cp_async_16_cg(&sm.ab.w[s%3][r][(c^((r>>1)&3))*8],w+((g*9+s)*64+r)*32+c*8); };
     if(t<8) cp_async_16_cg(sm.bias+t,b+t*8);
     input(0); wt(0,0); cp_async_commit(); wt(0,1); cp_async_commit();
     unsigned z0[2][8][2]={},z1[2][8][2]={};
     #pragma unroll 1
     for(int g=0;g<4;++g){
+        if constexpr (S == 1) {
+            if (g > 0) {
+                __syncthreads();  // last use of the previous panels
+                input(g);
+                cp_async_commit();
+                cp_async_wait<0>();
+            }
+        }
         #pragma unroll
         for(int s=0;s<9;++s){
             cp_async_wait<1>(); __syncthreads();
             if(s+2<9) wt(g,s+2); else if(g<3) wt(g+1,s-7);
-            if(s==1 && g<3) fill(sm.p0[(g+1)&1][0],324,18,1,x0,g+1);
-            if(s==4 && g<3) fill(sm.p1[(g+1)&1][0],361,19,2,x1,g+1);
+            if(S==2 && s==1 && g<3) fill(sm.ab.p0[(g+1)%S][0],324,18,1,x0,g+1);
+            if(S==2 && s==4 && g<3) fill(sm.ab.p1[(g+1)%S][0],361,19,2,x1,g+1);
             cp_async_commit();
             #pragma unroll
             for(int k=0;k<2;++k){
@@ -1119,17 +1123,17 @@ __global__ __launch_bounds__(256,1) void taps(        // grid (18,18), dynamic 1
                 #pragma unroll
                 for(int m=0;m<2;++m){ int r=(wr+m+s/3)*18+s%3+(lane&15);
                     ldmatrix_x4(a0[m][0],a0[m][1],a0[m][2],a0[m][3],
-                                &sm.p0[g&1][r][((k*2+hi)^((r>>1)&3))*8]); }
+                                &sm.ab.p0[g%S][r][((k*2+hi)^((r>>1)&3))*8]); }
                 #pragma unroll
                 for(int m=0;m<3;++m) for(int d=0;d<2;++d){
                     int r=(wr+m+s/3)*19+s%3+1-d+(lane&15);
                     ldmatrix_x4(a1[m][d][0],a1[m][d][1],a1[m][d][2],a1[m][d][3],
-                                &sm.p1[g&1][r][((k*2+hi)^((r>>1)&3))*8]); }
+                                &sm.ab.p1[g%S][r][((k*2+hi)^((r>>1)&3))*8]); }
                 #pragma unroll
                 for(int v=0;v<4;++v){
                     unsigned B[4]; int r=v*16+(lane&7)+hi*8;
                     ldmatrix_x4(B[0],B[1],B[2],B[3],
-                                &sm.w[s%3][r][((k*2+((lane>>3)&1))^((r>>1)&3))*8]);
+                                &sm.ab.w[s%3][r][((k*2+((lane>>3)&1))^((r>>1)&3))*8]);
                     #pragma unroll
                     for(int m=0;m<2;++m) for(int i=0;i<2;++i){
                         auto& p=z0[m][v*2+i]; auto& A=a0[m];
@@ -1233,7 +1237,7 @@ void stem128(const h* __restrict__ src, const h* __restrict__ rgb,
             bool valid=(unsigned)ty<288u && (unsigned)tx<288u;
             int p=valid?ty*288+tx:0;
             unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(vec(r,c)));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(dst),"l"(src+p*80+c*8),"r"(valid?16:0));
+            fr_w8::copy16(dst, src+p*80+c*8, valid?16:0);
         }
         cp_async_commit();
     }else{
@@ -1293,8 +1297,7 @@ void stem128(const h* __restrict__ src, const h* __restrict__ rgb,
             int c=(wn*8+n*2+(lane>>4))^(r&7);
             if constexpr(SW){
                 unsigned smp=static_cast<unsigned>(__cvta_generic_to_shared(&sm.tiles[r][c*8]));
-                asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"::
-                        "r"(smp),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),"r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+                fr_w8::store4(smp, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
             }else{
                 #pragma unroll
                 for(int i=0;i<2;i++) {
@@ -1355,7 +1358,7 @@ __device__ __forceinline__ void activate(UnpackTile& sm, int g) {
         cells[i] = gelu4(cells[i]);
 }
 template<bool RMS, bool GELU=false>
-__global__ __launch_bounds__(256,2) void conv_rms_unpack(
+__global__ __launch_bounds__(256,fr_w8::PanelBlocks) void conv_rms_unpack(
     const h* __restrict__ x,const h* __restrict__ sk,const h* __restrict__ w,
     const h* __restrict__ b,const h* __restrict__ sw,const h* __restrict__ sb,
     h* __restrict__ y){
@@ -1374,7 +1377,7 @@ __global__ __launch_bounds__(256,2) void conv_rms_unpack(
                 bool in=(unsigned)ix<288 && (unsigned)iy<288;
                 int p=in?iy*288+ix:0;
                 unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(sm.main.patch[g&1][r]+(c^((r>>1)&3))*8));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(dst),"l"(x+p*128+g*32+c*8),"r"(in?16:0));
+                fr_w8::copy16(dst, x+p*128+g*32+c*8, in?16:0);
             }
         }
     };
@@ -1451,9 +1454,7 @@ __global__ __launch_bounds__(256,2) void conv_rms_unpack(
       for(int n=0;n<4;n++){
         int r=(wm*2+m)*16+(lane&15),c=(wn*8+n*2+(lane>>4))^(r&7);
         unsigned p=(unsigned)__cvta_generic_to_shared(&sm.out.tiles[r][c*8]);
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-          ::"r"(p),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),
-            "r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+        fr_w8::store4(p, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
       }};
   spill(); __syncthreads();
   #pragma unroll
@@ -1641,7 +1642,7 @@ __global__ __launch_bounds__(128,2) void final16(const half2* __restrict__ x,con
     }
 }
 } // namespace spmx
-int run(int op,void const* const* in,void* out,cudaStream_t s,void* second=nullptr) noexcept {
+int run(int op,void const* const* in,void* out,cudaStream_t s,void* second,bool compact) noexcept {
     if(!in || !out) return 1;
     switch(op){
     case 0:
@@ -1673,8 +1674,12 @@ int run(int op,void const* const* in,void* out,cudaStream_t s,void* second=nullp
             (const float*)in[5],(h*)out,(h*)second);
         break;
     case 6:
-        spmx::taps<<<dim3(18,18),256,sizeof(spmx::TapTile),s>>>(
-            (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(h*)out);
+        if (compact)
+            spmx::taps<1><<<dim3(18,18),256,sizeof(spmx::TapTile<1>),s>>>(
+                (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(h*)out);
+        else
+            spmx::taps<2><<<dim3(18,18),256,sizeof(spmx::TapTile<2>),s>>>(
+                (const h*)in[0],(const h*)in[1],(const h*)in[2],(const h*)in[3],(h*)out);
         break;
     case 7:
         spmx::haar32<<<10368,256,0,s>>>(
@@ -1799,18 +1804,29 @@ constexpr Contract spec[]{
 class Op final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild,
                  public IPluginV3OneRuntime {
     int id;
+    bool compact_;
     PluginFieldCollection fc_{0,nullptr};
 public:
-    explicit Op(int op):id(op){}
+    explicit Op(int op, bool compact=false):id(op),compact_(compact){}
     IPluginCapability* getCapabilityInterface(PluginCapabilityType t) noexcept override {
         if (t == PluginCapabilityType::kCORE) return static_cast<IPluginV3OneCore*>(this);
         if (t == PluginCapabilityType::kBUILD) return static_cast<IPluginV3OneBuild*>(this);
         if (t == PluginCapabilityType::kRUNTIME) return static_cast<IPluginV3OneRuntime*>(this);
         return nullptr;
     }
-    IPluginV3* clone() noexcept override { return new (std::nothrow) Op(id); }
-    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override { if(id==6 && cudaFuncSetAttribute(spmx::taps,cudaFuncAttributeMaxDynamicSharedMemorySize,sizeof(spmx::TapTile))!=cudaSuccess) return nullptr;
-        return clone();
+    IPluginV3* clone() noexcept override { return new (std::nothrow) Op(id, compact_); }
+    IPluginV3* attachToContext(IPluginResourceContext*) noexcept override {
+        if (id != 6) return clone();
+        int dev, limit;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+            return nullptr;
+        bool compact = limit < int(sizeof(spmx::TapTile<2>));
+        auto status = compact
+            ? cudaFuncSetAttribute(spmx::taps<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(spmx::TapTile<1>))
+            : cudaFuncSetAttribute(spmx::taps<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(spmx::TapTile<2>));
+        if (status != cudaSuccess) return nullptr;
+        return new (std::nothrow) Op(id,compact);
     }
     char const* getPluginName() const noexcept override { return spec[id].name; }
     char const* getPluginVersion() const noexcept override { return "1"; }
@@ -1856,7 +1872,7 @@ public:
                     void* const* out,void*,cudaStream_t s) noexcept override {
         if(!out || !in || onShapeChange(d,spec[id].count,od,getNbOutputs())) return 1;
         for(int p=0;p<spec[id].count;p++) if(!in[p]) return 1;
-        return run(id,in,out[0],s,id==5?out[1]:nullptr);
+        return run(id,in,out[0],s,id==5?out[1]:nullptr,compact_);
     }
     PluginFieldCollection const* getFieldsToSerialize() noexcept override {return &fc_;}
 };

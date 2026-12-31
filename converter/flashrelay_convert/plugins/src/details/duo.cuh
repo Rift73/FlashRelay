@@ -3,7 +3,7 @@
 //     col[128:192] = col[p[128:192]]
 // This permutes BOTH the panel-2 projection rows and their half2 biases.
 // W and B packed for the original Duo kernel are not interchangeable.
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, fr_w8::PanelBlocks)
 void dualwindow(
     __half const* __restrict__ X,
     __half const* __restrict__ ln_w,
@@ -12,7 +12,7 @@ void dualwindow(
     __half const* __restrict__ B,
     __half* __restrict__ OUT,
     __half const* __restrict__ pq,__half const* __restrict__ pk, __half* __restrict__ out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int M=288*288, N_OUT=448, NT=5;
     constexpr bool FULL_TILE=true, DO_GELU=false;
     // 16 x 8 spatial footprint, two 8x8 windows.

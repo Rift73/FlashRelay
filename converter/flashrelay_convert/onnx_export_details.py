@@ -1,4 +1,4 @@
-"""Static 2x Details export. Build plugin inputs directly from folded CPU weights.
+"""Static 2x W8 Details and Denoise export. Build plugin inputs directly from folded CPU weights.
 
 The ordering of 32-channel MMA fragments, Fourier features and
 reconstruction phases is part of the CUDA ABI, not an ONNX layout choice.
@@ -23,7 +23,6 @@ from . import UserError
 from .vendor import flashrelay_arch as arch
 
 MANIFEST_KEY = "flashrelay.tensorrt.export"
-REVISION = "details-six-w8-2"
 SIZE = (576, 576)
 INPUT = "input_aligned_4"
 OUTPUT = "output"
@@ -216,8 +215,6 @@ class _Graph:
                 value = param
             args.append(value)
         outputs = [f"{name}_{i}" for i in range(count)]
-        if typ == "Six_PlusFuse59":
-            outputs = [OUTPUT]
         self.nodes.append(oh.make_node(typ, args, outputs, name=name, **attrs))
         return outputs[0] if count == 1 else outputs
 
@@ -527,7 +524,10 @@ class _Graph:
         u, v, t = self.nhwc(base), self.nhwc(out), self.nhwc(t)
         w, b = _projection(up[6].pa_conv)
         t = op("Six_PlainPA128", t, w[:, :, 0, 0], b)
-        op("Six_PlusFuse59", INPUT, rgb, u, v, t, _hr59(m))
+        raw = op("Six_PlusFuse59", INPUT, rgb, u, v, t, _hr59(m))
+        if m.luma_guard is not None:
+            op("Six_LumaGuard", INPUT, raw, m.luma_guard.strength.float())
+        self.nodes[-1].output[0] = OUTPUT
 
 
 @torch.no_grad()
@@ -544,7 +544,6 @@ def _fold(net):
 
 
 _SPEC = dict(
-    model="flashrelay_details",
     scale=2,
     dynamic=False,
     height=576,
@@ -555,7 +554,16 @@ _SPEC = dict(
 )
 # Hashes operator attributes, wiring, weight shapes, dtypes and bindings.
 # Only the learnt readout coefficient and the initializer bytes vary by model.
-_TOPOLOGY = "b8d7c849944b671dfa951ebb24e117401c69e14479a4fe254e144d37c6ed4f46"
+_FAMILIES = {
+    "flashrelay_details": (
+        arch.FlashRelayDetails, "details-six-w8-2",
+        "b8d7c849944b671dfa951ebb24e117401c69e14479a4fe254e144d37c6ed4f46",
+    ),
+    "flashrelay_denoise": (
+        arch.FlashRelayDenoise, "denoise-six-w8-1",
+        "02c04e0469d664826a867419ec141d87333e175442e8194956dc54b665c62fb9",
+    ),
+}
 
 
 def _layout(proto: onnx.ModelProto) -> tuple[str, float]:
@@ -576,15 +584,15 @@ def _layout(proto: onnx.ModelProto) -> tuple[str, float]:
             raise UserError("Expected embedded FP16 or FP32 weights.")
         expected = math.prod(w.dims) * (4 if w.data_type == 1 else 2)
         if len(w.raw_data) != expected or not np.isfinite(nh.to_array(raw)).all():
-            raise UserError(f"Invalid weight in Details graph: {w.name}")
+            raise UserError(f"Invalid weight in W8 graph: {w.name}")
         w.ClearField("raw_data")
     return hashlib.sha256(desc.SerializeToString(deterministic=True)).hexdigest(), alpha
 
 
-def _model(g: _Graph):
+def _model(g: _Graph, family: str):
     args = [oh.make_tensor_value_info(INPUT, 1, [1, 3, 576, 576])]
     out = [oh.make_tensor_value_info(OUTPUT, 1, [1, 3, 1152, 1152])]
-    graph = oh.make_graph(g.nodes, "flashrelay_details", args, out, g.weights)
+    graph = oh.make_graph(g.nodes, family, args, out, g.weights)
     return oh.make_model(graph, opset_imports=[oh.make_opsetid("", 20)], ir_version=9)
 
 
@@ -667,30 +675,31 @@ def _check_range(model):
 
 
 @torch.no_grad()
-def export_onnx(checkpoint: Path, state, scale, size):
+def export_onnx(checkpoint: Path, state, scale, size, family: str):
+    cls, revision, expected = _FAMILIES[family]
     if scale != 2 or size != SIZE:
-        raise UserError("Details TensorRT export requires static 2x, 576x576 input.")
+        raise UserError("FlashRelay W8 TensorRT export requires static 2x, 576x576 input.")
     source_schema = state["_flashrelay_schema"].tolist()
     try:
-        net = arch.FlashRelayDetails.from_state_dict(state).eval()
+        net = cls.from_state_dict(state).eval()
         model = _fold(net)
     except (ValueError, KeyError, RuntimeError) as e:
-        raise UserError(f"Could not load FlashRelay Details: {e}") from e
+        raise UserError(f"Could not load {family}: {e}") from e
     peaks = _check_range(model)
     g = _Graph()
     g.build(model)
-    proto = _model(g)
+    proto = _model(g, family)
     topology, alpha = _layout(proto)
-    if topology != _TOPOLOGY:
-        raise UserError("Unexpected Details graph for this checkpoint.")
+    if topology != expected:
+        raise UserError("Unexpected W8 graph for this checkpoint.")
     with checkpoint.open("rb") as f:
         sha = hashlib.file_digest(f, "sha256").hexdigest()
     manifest = {
         "format": "flashrelay-trt",
-        "family": "flashrelay_details",
+        "family": family,
         "schema": source_schema,
-        "backend_revision": REVISION,
-        "specialization": _SPEC.copy(),
+        "backend_revision": revision,
+        "specialization": dict(_SPEC, model=family),
         "structure": {"topology": topology, "alpha_u": alpha},
         "checkpoint_sha256": sha,
         "tail": {"tail_precision": "fp16", "tail_scale": 1.0, "peaks": peaks},
@@ -704,26 +713,29 @@ def export_onnx(checkpoint: Path, state, scale, size):
 
 
 def read_manifest(proto: onnx.ModelProto, manifest: dict[str, Any]):
+    family = manifest.get("family")
+    if not isinstance(family, str) or family not in _FAMILIES:
+        raise UserError("Expected a flashrelay_details or flashrelay_denoise ONNX manifest.")
+    cls, revision, expected = _FAMILIES[family]
     if (
-        manifest.get("backend_revision") != REVISION
+        manifest.get("backend_revision") != revision
         or manifest.get("format") != "flashrelay-trt"
-        or manifest.get("family") != "flashrelay_details"
-        or manifest.get("schema") != list(arch._DETAILS_SCHEMA)
-        or manifest.get("specialization") != _SPEC
+        or manifest.get("schema") != list(cls._schema)
+        or manifest.get("specialization") != dict(_SPEC, model=family)
         or len(proto.metadata_props) != 1
     ):
-        raise UserError("Invalid FlashRelay Details graph metadata.")
+        raise UserError("Invalid FlashRelay W8 graph metadata.")
     digest = manifest.get("checkpoint_sha256")
     if (
         not isinstance(digest, str)
         or len(digest) != 64
         or set(digest) - set("0123456789abcdef")
     ):
-        raise UserError("Missing or invalid Details checkpoint hash.")
+        raise UserError("Missing or invalid W8 checkpoint hash.")
     topology, alpha = _layout(proto)
-    if topology != _TOPOLOGY or manifest.get("structure") != {
+    if topology != expected or manifest.get("structure") != {
         "topology": topology,
         "alpha_u": alpha,
     }:
-        raise UserError("Unexpected FlashRelay Details wiring or readout coefficient.")
+        raise UserError("Unexpected FlashRelay W8 wiring or readout coefficient.")
     return manifest

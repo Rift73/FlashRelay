@@ -36,8 +36,8 @@ TensorRT-only ONNX file (--onnx), into a self-contained TensorRT engine with
 FlashRelay's CUDA kernels embedded (--engine), or into both (default).
 
 The ONNX holds FlashRelay's fused TensorRT plugin nodes: only this tool's engine
-build can read it. Precision is mixed: FP16 Tensor Core trunk with FP32 I/O,
-and separate reconstruction kernels for Details and Denoise.
+build can read it. Both models use the W8 reconstruction with an FP16 Tensor
+Core trunk and FP32 I/O. Denoise adds a final FP32 brightness correction.
 
 <input> is a raw unfused FP32 FlashRelay checkpoint (.safetensors or .pth)
 or an .onnx file written by this tool; from an .onnx file only an engine is built."""

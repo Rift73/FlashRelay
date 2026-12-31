@@ -14,4 +14,4 @@ if not exist "%CMD%" (
     exit /b 1
 )
 setlocal EnableDelayedExpansion
-cmd /k call "!ACTIVATE!" ^&^& echo. ^&^& echo flashrelay-convert is ready. For example: ^&^& echo   flashrelay-convert model.safetensors --size 576x576 ^&^& echo   flashrelay-convert model.safetensors --min 256x256 --opt 576x576 --max 1280x720 ^&^& echo All options: flashrelay-convert -help ^&^& echo.
+cmd /k call "!ACTIVATE!" ^&^& echo. ^&^& echo flashrelay-convert is ready. For example: ^&^& echo   flashrelay-convert model.safetensors --size 576x576 ^&^& echo   flashrelay-convert denoise_init.safetensors --engine ^&^& echo All options: flashrelay-convert -help ^&^& echo.

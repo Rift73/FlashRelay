@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Six_TailPA43: static B1 SM120 producer fusion for the dualpa36 tail.
 // One CTA computes 8x16 packed pixels and gates both independent origins.
 // Inputs (all FP16, LINEAR, in order):
@@ -34,15 +35,14 @@ union alignas(16) Shared {
 static_assert(sizeof(ConvTile) == 47872 && sizeof(Shared) == 49152);
 
 __device__ __forceinline__ void copy16(void* dst, void const* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                 :: "r"(static_cast<u32>(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
+    fr_w8::copy16(static_cast<u32>(__cvta_generic_to_shared(dst)), src);
 }
 __device__ __forceinline__ void commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    fr_w8::commit();
 }
 template<int Keep>
 __device__ __forceinline__ void wait_groups() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(Keep) : "memory");
+    fr_w8::wait<Keep>();
 }
 __device__ __forceinline__ uint4 matrix(void const* ptr) {
     uint4 v;
@@ -54,10 +54,7 @@ __device__ __forceinline__ uint4 matrix(void const* ptr) {
 
 // Conv: FP16 accumulation, then a separate FP16 bias add, not a bias seed.
 __device__ __forceinline__ void conv_mma(uint4 a, u32 b0, u32 b1, u32 (&d)[2]) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1])
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    fr_w8::mma_m16n8k16_f16(d[0], d[1], a.x, a.y, a.z, a.w, b0, b1, d[0], d[1]);
 }
 
 // PA: same operand permutation, FP32 MMA, expf/reciprocal and FP16 rounding
@@ -69,10 +66,7 @@ __device__ __forceinline__ int swizzle(int row, int vec) {
 }
 
 __device__ __forceinline__ void mma(uint4 a, unsigned b0, unsigned b1, float4& d) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    fr_w8::mma_m16n8k16_f32(d.x, d.y, d.z, d.w, a.x, a.y, a.z, a.w, b0, b1, d.x, d.y, d.z, d.w);
 }
 
 __device__ __forceinline__ float2 unpack(unsigned u) {
@@ -119,9 +113,7 @@ __device__ __forceinline__ void tail_conv(ConvTile& sm, ConvHalf (&z)[2],
             bool const valid = (unsigned)ix < N && (unsigned)iy < N;
             int const p = valid ? iy*N + ix : 0;
             auto* dst = &sm.patch[g&1][r][c ^ ((r>>1)&3)];
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                         :: "r"(static_cast<u32>(__cvta_generic_to_shared(dst))),
-                            "l"(x + p*128 + g*32 + c*8), "r"(valid ? 16 : 0) : "memory");
+            fr_w8::copy16(static_cast<u32>(__cvta_generic_to_shared(dst)), x + p*128 + g*32 + c*8, valid ? 16 : 0);
         }
     };
     auto weight = [&](int g, int tap) {
@@ -195,9 +187,7 @@ __device__ __forceinline__ void store_body(PaTile& sm, ConvHalf const& z) {
     for (int n=0; n<4; ++n) {
         int const vec = (warp & 1)*8 + n*2 + (lane >> 4);
         u32 const addr = static_cast<u32>(__cvta_generic_to_shared(&sm.sx[row][swizzle(row,vec)]));
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-                     :: "r"(addr), "r"(z[2*n][0]), "r"(z[2*n][1]),
-                        "r"(z[2*n+1][0]), "r"(z[2*n+1][1]) : "memory");
+        fr_w8::store4(addr, z[2*n][0], z[2*n][1], z[2*n+1][0], z[2*n+1][1]);
     }
 }
 
@@ -263,7 +253,7 @@ __device__ __forceinline__ void write_pa(GateFrag const& f, uint4 bias,
     dst[(2*N+8)*16] = gate_vector<true >(f.x[3], bias, f.acc[1]);
 }
 
-__global__ __launch_bounds__(Threads,2)
+__global__ __launch_bounds__(Threads,fr_w8::PanelBlocks)
 void tail_pa43(half const* __restrict__ x, half const* __restrict__ wc,
                half const* __restrict__ bc, half const* __restrict__ side,
                half const* __restrict__ wp, half const* __restrict__ bp,

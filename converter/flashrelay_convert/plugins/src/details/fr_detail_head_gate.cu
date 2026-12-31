@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 #include "fr_plugin_common.h"
 // Spindle detail gate only. Tail activations bypass the gate and enter wfinal directly.
 #include <NvInfer.h>
@@ -41,9 +42,9 @@ void phase_gate48_16x16_kernel(
         int yy,xx,r=i/6,c=i%6;
         bool ok=pos(r,yy,xx);
         unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(&smem[r][c*4]));
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(dst),"l"(ab+(ok?(yy*width+xx)*96:0)+48+c*8),"r"(ok?16:0):"memory");
+        fr_w8::copy16(dst, ab+(ok?(yy*width+xx)*96:0)+48+c*8, ok?16:0);
     }
-    asm volatile("cp.async.commit_group; cp.async.wait_group 0;":::"memory");
+    fr_w8::commit(); fr_w8::wait<0>();
     __syncthreads();
     int const q=lane&7;
     auto tree=[](float a,float b,float c) FR_LAMBDA_INLINE {

@@ -39,7 +39,7 @@ int fr_trt_version() noexcept {
     return cached;
 }
 
-// One library for the fixed 576x576 Details graph. Some shared units define
+// One library for the fixed 576x576 W8 graph. Some shared units define
 // additional operators whose tensor contract is not part of this graph.
 namespace fr_regional_atd { nvinfer1::IPluginCreatorInterface* get_creator() noexcept; }
 namespace fr_tile_routed_attn {
@@ -65,6 +65,9 @@ Creator* const* six_group_hr_writer(int32_t&) noexcept;
 Creator* const* six_group_hr_prime(int32_t&) noexcept;
 Creator* const* six_group_pixel_attention(int32_t&) noexcept;
 Creator* const* six_group_tail_attention(int32_t&) noexcept;
+#ifdef FR_DENOISE
+Creator* const* six_group_luma_guard(int32_t&) noexcept;
+#endif
 
 namespace {
 constexpr char const* names[] = {
@@ -100,6 +103,9 @@ constexpr char const* names[] = {
     "Six_PlusFuse59",
     "Six_Prime32",
     "Six_PlainPA128",
+#ifdef FR_DENOISE
+    "Six_LumaGuard",
+#endif
 };
 constexpr int32_t count = sizeof(names) / sizeof(names[0]);
 struct Registry {
@@ -147,6 +153,9 @@ struct Registry {
             six_group_hr_prime,
             six_group_pixel_attention,
             six_group_tail_attention,
+#ifdef FR_DENOISE
+            six_group_luma_guard,
+#endif
         }) {
             size = 0;
             auto entries = group(size);

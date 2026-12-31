@@ -5,7 +5,7 @@
 FlashRelay has two models for RGB single-image super-resolution. Both take NCHW tensors in [0, 1] and produce a 2× image. Select the model that matches your training checkpoint.
 
 - **`flashrelay_details`** uses the W8 Six backbone without overlapping cross-attention (OCAB). It keeps the dense edge-enhanced exits, six early local paths, dual-origin RGB tail and parallel high-resolution reconstruction.
-- **`flashrelay_denoise`** uses the native-lattice contour decoder. It reconstructs brightness separately and transports opponent color from input differences.
+- **`flashrelay_denoise`** uses the same W8 reconstruction and adds a brightness correction for repeating grids and excess grain. It keeps the RGB differences predicted by the backbone.
 
 The PDFs describe earlier experiments. The source, checkpoint markers and deployment notes below describe the current models.
 
@@ -18,11 +18,11 @@ $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 | Property | `flashrelay_details` | `flashrelay_denoise` |
 |---|---|---|
 | Factory / scale | `flashrelay_details(scale=2, use_check=False)` | `flashrelay_denoise(scale=2, use_check=False)` |
-| Checkpoint schema | `[-6, 4, 8, 0, 0, 128, 12]` (raw) | `[12, 0, 0]` (raw) |
-| Backbone layout | Dual-origin PU2 (128 channels), 33 blocks in G0–G4, regional Flash-ATD, 13 blocks in G5 | Same group depths; conditioning and exits differ |
-| Exit refinement (2 blocks) | Private exit tower (`priv_block`, `priv_block_2`) on Haar-packed tail/tap/stem feedback | Joint synthesis refinement (`refine.0`, `refine.1`) on `conv_after` |
-| Reconstruction | RGB and phase residuals, HR convolution and parallel 32-channel upsampling path | Single native-lattice `ContourHead` |
-| Parameters | 14,247,966 trainable / 9,714,302 folded | 8,527,745 trainable / 8,512,385 folded |
+| Checkpoint schema | `[-6, 4, 8, 0, 0, 128, 12]` (raw) | `[-6, 5, 8, 0, 0, 128, 12]` (raw) |
+| Backbone layout | Dual-origin PU2 (128 channels), 33 blocks in G0–G4, regional Flash-ATD, 13 blocks in G5 | Same W8 backbone and exits |
+| Exit refinement (2 blocks) | Private exit tower (`priv_block`, `priv_block_2`) on Haar-packed tail/tap/stem feedback | Same private exit tower |
+| Reconstruction | RGB and phase residuals, HR convolution and parallel 32-channel upsampling path | Same reconstruction, followed by `LumaGuard` |
+| Parameters | 14,247,966 trainable / 9,714,302 folded | 14,247,968 trainable / 9,714,304 folded |
 
 The 48 bifocal blocks include two exit-refinement blocks. The families share a layout, not a state dictionary.
 
@@ -59,17 +59,17 @@ $$B(u,\, v + \Delta) = \sum_{f=1}^{4} \Big[\, a_f \cos\!\big(\omega_f^\top (u - 
 ### 2.4  Shared Regional Texture Palette (Regional Flash-ATD)
 
 - **Plain-English idea:** Large image areas share recurring building blocks — paper grain, skin tones, foliage, or regular halftone grids. At the end of the main trunk (`G4`), FlashRelay builds a **64-slot texture palette** over wide `192×192` input-pixel regions and blends matching textures back into every token, without expensive sorting operations.
-- **Mechanics:** 64 slots pool information over a 3×3 neighborhood of 32×32 tiles. Pool and read temperatures start at 4; the upper bounds are 8 for Details and 16 for Denoise.
+- **Mechanics:** 64 slots pool information over a 3×3 neighborhood of 32×32 tiles. Pool and read temperatures start at 4; the upper bound is 8 in both families.
 
 ### 2.5  Different paths to RGB
 
 **Details.** Each G0–G4 exit adds a learned projection of all block outputs to the final block, then applies a channel-gated edge convolution as a residual. In G0 and G1, blocks 0, 2 and 4 each add a local branch from the block input before the history tap. The final readout combines two packed origins, a G2 tap and private refinement. In parallel, a 32-channel path uses two successive 2× PixelShuffle stages with pixel attention. A separate LR feature projection supplies 16 HR channels. In the TensorRT graph, the 11-channel HR correction and the 48-channel parallel correction become one 59-channel projection. This model can predict RGB detail directly; it has no hard constraint preventing a color change on neutral input.
 
-**Denoise.** Two refinement blocks feed one contour decoder. Its color update uses signed local opponent differences on the native lattice, rather than adding unconstrained RGB texture. The architecture and checkpoint format for this family are unchanged.
+**Denoise.** The same reconstruction runs first. `LumaGuard` estimates a repeating brightness error from the residual over bicubic at each subpixel position. It reduces this correction near edges and regular input patterns, then smooths weak, dense, non-repeating texture. This can soften grain already present in the input. Choose Details to retain it. Both corrections are active at initialization. Two learned parameters scale the local grid correction (0.875–1.125) and grain blend (0.68–1.00); they cannot turn these operations off. The same correction is applied to R, G and B. Brightening stops when the highest channel reaches 1; darkening stops when the lowest reaches 0. Pixels already at or outside either limit are left unchanged. It cannot recover color missed by the backbone, remove every grid or guarantee unchanged color after additional training.
 
 ## 3  Training and export
 
-- **Training parameters.** Details retains its SlowGain parameterization. Its edge branches form the effective convolution kernel during training; export folds them into fixed weights. Denoise retains its own bounded normalization and spectral conditioning. The families do not share an optimizer state.
+- **Training parameters.** Both families retain SlowGain and the same edge branches. The branches form the effective convolution kernel during training; export folds them into fixed weights. Denoise adds two scalar parameters.
 - **Training acceleration.** The model file includes optional Triton implementations. The separate [training attention sources](flashrelay_training/) target compiled, non-deterministic single-GPU training on the supported Linux/CUDA stack. They are not TensorRT plugins and are not needed to load a checkpoint. See the build instructions below.
 - **Export.** Call `prepare_for_export()` on a CPU FP32 model in evaluation mode. It returns a separate frozen model. Keep the unfused training checkpoint; the converter reads raw weights.
 
@@ -84,7 +84,7 @@ import torch
 from flashrelay_arch import flashrelay_details, flashrelay_denoise
 
 model_details = flashrelay_details(scale=2)                     # Training (W8, no OCAB)
-model_denoise = flashrelay_denoise(scale=2)                     # Training (schema [12, 0, 0])
+model_denoise = flashrelay_denoise(scale=2)                     # Training (W8, luma guard)
 model_lowmem  = flashrelay_details(scale=2, use_check=True)     # Activation checkpointing
 
 # Non-mutating lossless folding on a CPU FP32 eval model before inference/export:
@@ -93,7 +93,15 @@ with torch.inference_mode():
     sr = deploy(torch.rand(1, 3, 256, 256))
 ```
 
-For raw FP32 checkpoints, use `FlashRelayDetails.from_state_dict(state)` or `FlashRelayDenoise.from_state_dict(state)`. Details requires the W8 marker above, all six local branches and both HR paths. Six revisions 1–3 contain OCAB and are incompatible. The W16 experiment (`[-6, 4, 16, 0, 0, 128, 12]`) can have the same parameter shapes but uses different windows and shifts. Do not relabel either checkpoint or reuse its optimizer state. Denoise checkpoints are unchanged.
+For raw FP32 checkpoints, use `FlashRelayDetails.from_state_dict(state)` or `FlashRelayDenoise.from_state_dict(state)`. Details requires the W8 marker above, all six local branches and both HR paths. Six revisions 1–3 contain OCAB and are incompatible. The W16 experiment (`[-6, 4, 16, 0, 0, 128, 12]`) can have the same parameter shapes but uses different windows and shifts. Do not relabel either checkpoint or reuse its optimizer state. Legacy v4 Denoise (`[12, 0, 0]`) needs the earlier code and converter.
+
+To initialize the new Denoise model, use `FlashRelayDenoise.from_details(state)` or the converter from the repository root:
+
+```sh
+python -m converter.flashrelay_convert.init_denoise details.safetensors denoise_init.safetensors
+```
+
+Use unfused W8 Details weights. The destination must be new. Convert the live generator and its EMA separately if you have both. This is a weight transfer, not an optimizer resume or a trained Denoise checkpoint. Do not edit the marker by hand.
 
 ### Optional training attention kernels
 
@@ -112,7 +120,7 @@ This source build targets Linux x86-64, SM 12.0, PyTorch CUDA 13.4 commit `45a70
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) identifies both families by the raw schemas above. Regenerate Details ONNX and engine files from a matching checkpoint. The bundled Windows and Linux Details libraries were rebuilt for W8 without OCAB (32 plugin creators, SM 12.0 + PTX). Denoise retains its 16 creators. The engine embeds the matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
+The [TensorRT converter](converter/README.md) identifies both families by the raw schemas above. Regenerate ONNX and engine files from a matching checkpoint. The bundled Windows and Linux Details libraries were rebuilt for W8 without OCAB (32 plugin creators, SM 12.0 + PTX). Denoise adds a 33rd creator, `Six_LumaGuard`. The engine embeds the matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
@@ -134,7 +142,7 @@ TensorRT and PyTorch do not have the same precision contract. A converter build 
 | **Regional Flash-ATD** | A 64-slot learned texture palette pooled across `3×3` neighborhoods of `32×32` tiles (`192×192` input pixels), with zero token sorting. |
 | **SlowGain** | A training parameterization that scales selected weights by four and folds the factor into the export weights. |
 | **High-resolution correction** | A spatial convolution mixes neighboring output pixels after the unpacking steps. |
-| **Chroma transport** | Denoise moves color using differences between observed colors. |
+| **LumaGuard** | Denoise adjusts brightness equally in all three channels, preserving the color differences predicted by W8 before final rounding. |
 
 ---
 

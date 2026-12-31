@@ -1,7 +1,7 @@
-"""Build the two-platform FlashRelay Details TensorRT IPluginV3 library.
+"""Build the two-platform FlashRelay W8 TensorRT IPluginV3 library.
 
 The entry and trunk blocks use different parameter layouts. Keep both specializations;
-the static 576x576 graph requires all 32 creator names. Registry and the per-pixel,
+the static 576x576 graph uses 32 common creators and a Denoise-only readout. Registry and the per-pixel,
 projection and exit units in NO_FAST_MATH_SOURCES use their original IEEE math flags.
 """
 
@@ -54,6 +54,7 @@ SOURCES = (
     "fr_plugin_registry.cu",
 )
 NO_FAST_MATH_SOURCES = frozenset({
+    "../denoise/luma_guard.cu",
     "eca.cu",
     "conv_gate.cu",
     "synthesis.cu",
@@ -162,11 +163,11 @@ def audit_binary(
     print("[AUDIT] PASS — 0 LOCAL spills, 0 PTX .local allocations across all targets.", flush=True)
 
 
-def main() -> None:
+def main(*, denoise: bool = False) -> None:
     ap = argparse.ArgumentParser(description="Build unified FlashRelay pure-CUDA TensorRT IPluginV3 library")
     ap.add_argument("--trt-include", default=None, help="Directory containing NvInfer.h / NvInferRuntimePlugin.h")
     ap.add_argument("--nvcc", default=None, help="Path to nvcc")
-    ap.add_argument("--arches", default="120", help="Comma-separated SM targets (default: 120 for SM120 Blackwell)")
+    ap.add_argument("--arches", default="75,80,86,89,120" if denoise else "120", help="Comma-separated SM targets")
     ap.add_argument("--no-ptx", action="store_true", help="Omit PTX fallback for highest arch")
     ap.add_argument("--out", default=None, help="Output .dll / .so path")
     ap.add_argument("--jobs", type=int, default=4, help="Parallel nvcc compilation workers")
@@ -177,8 +178,10 @@ def main() -> None:
     bin_dir = src_dir.parent.parent / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     is_win = platform.system() == "Windows"
+    family = "denoise" if denoise else "details"
+    sources = (*SOURCES, "../denoise/luma_guard.cu") if denoise else SOURCES
     out_path = Path(args.out) if args.out else bin_dir / (
-        "flashrelay_details_trt_plugins.dll" if is_win else "libflashrelay_details_trt_plugins.so"
+        f"flashrelay_{family}_trt_plugins.dll" if is_win else f"libflashrelay_{family}_trt_plugins.so"
     )
 
     nvcc = find_nvcc(args.nvcc)
@@ -210,6 +213,8 @@ def main() -> None:
             obj = tmp_dir / (Path(cu_name).stem + obj_ext)
             strict = cu_name in NO_FAST_MATH_SOURCES
             flags = [nvcc, "-std=c++17", "-O3", *gencodes]
+            if denoise and cu_name == "fr_plugin_registry.cu":
+                flags += ["-DFR_DENOISE"]
             if not strict:
                 flags += ["--use_fast_math", "-DFR_UNIFIED_PLUGIN_LIB", "--cudart", "static"]
             if is_win:
@@ -228,7 +233,7 @@ def main() -> None:
             return cu_name, obj
 
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = [pool.submit(compile_one, cu) for cu in SOURCES]
+            futs = [pool.submit(compile_one, cu) for cu in sources]
             for fut in as_completed(futs):
                 cu_name, obj = fut.result()
                 objs.append(obj)
@@ -236,7 +241,7 @@ def main() -> None:
                 print(f"  [OK] {cu_name:30s} ({fm:9s}) -> {obj.name}", flush=True)
 
         obj_map = {o.stem: o for o in objs}
-        ordered_objs = [obj_map[Path(cu).stem] for cu in SOURCES]
+        ordered_objs = [obj_map[Path(cu).stem] for cu in sources]
 
         staged_out = tmp_dir / out_path.name
         link_cmd = [nvcc, *gencodes, "-shared", "--cudart=static"]

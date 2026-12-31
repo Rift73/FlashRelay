@@ -48,9 +48,6 @@ static inline bool query_use_sumlng() noexcept {
 static inline bool query_use_sumlng_16x8() noexcept {
     return query_sm_major() >= 12;
 }
-static bool g_use_sumlng = false;
-static bool g_use_sumlng_16x8 = false;
-
 static inline int pick_strip_h(int H, int W, int l2_bytes) noexcept {
     if (H <= 0 || W <= 0) return 96;
     size_t const row_bytes = static_cast<size_t>(W) * 384u * sizeof(__half); // 256 (H) + 128 (SUM)
@@ -910,10 +907,15 @@ void super_proj_sum_lng_kernel(
 #endif
 }
 
-// Low-L2 (SM80+) fused FFN pass 2: 8x8 tile, single-read register-held SUM + STATS -> LN1 -> FC1_lo -> DWConv*A -> FC2 + SUM [- U]
-// Exact bit-for-bit parity (0.00e+00) with unfused super_proj_fuse + super_spatial_ffn!
+// Older targets need more registers for the gate. Keep the original
+// two-block launch bound on the full SM120 projection.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+constexpr int ProjectionBlocks = 2;
+#else
+constexpr int ProjectionBlocks = 1;
+#endif
 template<bool FULL_TILE>
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, FULL_TILE ? ProjectionBlocks : 1)
 void late_proj_sum_lng_kernel(
     __half const* __restrict__ gw,
     __half const* __restrict__ gb,
@@ -933,7 +935,7 @@ void late_proj_sum_lng_kernel(
     __half* __restrict__ SUM_OUT,
     float2* __restrict__ STATS_OUT,
     int M) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     extern __shared__ char sm_raw[];
     __half (*smY)[128] = reinterpret_cast<__half (*)[128]>(sm_raw);
     __half (*smB)[64][64] = reinterpret_cast<__half (*)[64][64]>(sm_raw + 32768);
@@ -1178,7 +1180,7 @@ void late_proj_sum_lng_kernel(
 }
 
 template<bool DO_SUB>
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, 1)
 void super_spatial_ffn_regsum_kernel(
     __half const* __restrict__ g_ln,
     __half const* __restrict__ sum_in,
@@ -1193,14 +1195,25 @@ void super_spatial_ffn_regsum_kernel(
     __half const* __restrict__ b_fc2,
     __half const* __restrict__ u_sub_global,
     __half* __restrict__ out_global,
-    int H, int W) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int H, int W, float* rms=nullptr, __half const* exit_w=nullptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     extern __shared__ char sm_raw[];
     struct SmTileA {
         union { __half w_lo[2][128][64]; uint2 halo[100][32]; __half w_slab[2][64][128]; } top;
         __half s_buf[64][128];
     };
     SmTileA& sm = *reinterpret_cast<SmTileA*>(sm_raw);
+    auto load_slab = [&](const __half* weights) FR_LAMBDA_INLINE {
+        #pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            #pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                int const idx = threadIdx.x + it * 512, r = idx >> 4, c8 = idx & 15;
+                cp_async_16_cg(&sm.top.w_slab[st][r][swz128(r, c8) * 8], weights + (st * 64 + r) * 128 + c8 * 8);
+            }
+            cp_async_commit();
+        }
+    };
     int const tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     int const wy = warp >> 2, wx = warp & 3, g = lane >> 2, t4 = lane & 3;
     int const y0 = blockIdx.y * 8, x0 = blockIdx.x * 8;
@@ -1329,15 +1342,7 @@ void super_spatial_ffn_regsum_kernel(
             }
         }
         __syncthreads();
-        #pragma unroll
-        for (int st = 0; st < 2; ++st) {
-            #pragma unroll
-            for (int it = 0; it < 2; ++it) {
-                int const idx = tid + it * 512, r = idx >> 4, c8 = idx & 15;
-                cp_async_16_cg(&sm.top.w_slab[st][r][swz128(r, c8) * 8], w_fc2 + (st * 64 + r) * 128 + c8 * 8);
-            }
-            cp_async_commit();
-        }
+        load_slab(w_fc2);
         int const row0 = oy * 8 + ox, c8 = lane >> 1, sub = lane & 1;
         uint2 qa[4];
         #pragma unroll
@@ -1355,34 +1360,55 @@ void super_spatial_ffn_regsum_kernel(
         }
     }
     unsigned acc0[4] = {}, acc1[4] = {};
-    #pragma unroll
-    for (int st = 0; st < 2; ++st) {
-        if (st == 0) cp_async_wait<1>(); else cp_async_wait<0>();
-        __syncthreads();
-        int const k0 = st * 64;
+    auto project = [&]() FR_LAMBDA_INLINE {
         #pragma unroll
-        for (int ks = 0; ks < 64; ks += 16) {
-            unsigned a0, a1, a2, a3;
-            int const ar = wy * 16 + (lane & 15), ac8 = (k0 + ks) / 8 + (lane >> 4);
-            ldmatrix_x4(a0, a1, a2, a3, &sm.s_buf[ar][swz128(ar, ac8) * 8]);
+        for (int st = 0; st < 2; ++st) {
+            if (st == 0) cp_async_wait<1>(); else cp_async_wait<0>();
+            __syncthreads();
+            int const k0 = st * 64;
             #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                unsigned b0, b1, b2, b3;
-                int const br = ks + (lane & 15), bc8 = (wx * 32 + j * 16) / 8 + (lane >> 4);
-                ldmatrix_x4_trans(b0, b1, b2, b3, &sm.top.w_slab[st][br][swz128(br, bc8) * 8]);
-                mma_m16n8k16_f16(acc0[j*2+0], acc1[j*2+0], a0, a1, a2, a3, b0, b1, acc0[j*2+0], acc1[j*2+0]);
-                mma_m16n8k16_f16(acc0[j*2+1], acc1[j*2+1], a0, a1, a2, a3, b2, b3, acc0[j*2+1], acc1[j*2+1]);
+            for (int ks = 0; ks < 64; ks += 16) {
+                unsigned a0, a1, a2, a3;
+                int const ar = wy * 16 + (lane & 15), ac8 = (k0 + ks) / 8 + (lane >> 4);
+                ldmatrix_x4(a0, a1, a2, a3, &sm.s_buf[ar][swz128(ar, ac8) * 8]);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    unsigned b0, b1, b2, b3;
+                    int const br = ks + (lane & 15), bc8 = (wx * 32 + j * 16) / 8 + (lane >> 4);
+                    ldmatrix_x4_trans(b0, b1, b2, b3, &sm.top.w_slab[st][br][swz128(br, bc8) * 8]);
+                    mma_m16n8k16_f16(acc0[j*2+0], acc1[j*2+0], a0, a1, a2, a3, b0, b1, acc0[j*2+0], acc1[j*2+0]);
+                    mma_m16n8k16_f16(acc0[j*2+1], acc1[j*2+1], a0, a1, a2, a3, b2, b3, acc0[j*2+1], acc1[j*2+1]);
+                }
             }
         }
-    }
+    };
+    project();
     uint4 const bv = __ldg(reinterpret_cast<uint4 const*>(b_fc2 + out_col));
+    if (exit_w || rms) __syncthreads();
+    auto emit = [&](int row, size_t tok, uint4 res) FR_LAMBDA_INLINE {
+        // A 48 KiB tile can retire FC2 before reusing its input panel.
+        // The two optional outputs have the same half-rounding points as
+        // the 16x8 path. Only full 288-square blocks request them.
+        if (exit_w)
+            *reinterpret_cast<uint4*>(&sm.s_buf[row][swz128(row, c8_out)*8]) = res;
+        else {
+            st_u4_cs(out_global + tok * 128 + out_col, res);
+            if (rms) {
+                float2 a=__half22float2(h2bits(res.x)), b=__half22float2(h2bits(res.y));
+                float2 c=__half22float2(h2bits(res.z)), d=__half22float2(h2bits(res.w));
+                float p=((fmaf(a.x,a.x,a.y*a.y)+fmaf(b.x,b.x,b.y*b.y))
+                        +fmaf(c.x,c.x,c.y*c.y))+fmaf(d.x,d.x,d.y*d.y);
+                reinterpret_cast<float*>(&sm.top)[row*16+c8_out] = p;
+            }
+        }
+    };
     if (v0) {
         size_t const goff = tok0 * 128 + out_col;
         uint4 const u0 = make_uint4(
             h2_to_u32(__hadd2(h2bits(acc0[0]), h2bits(bv.x))), h2_to_u32(__hadd2(h2bits(acc0[1]), h2bits(bv.y))),
             h2_to_u32(__hadd2(h2bits(acc0[2]), h2bits(bv.z))), h2_to_u32(__hadd2(h2bits(acc0[3]), h2bits(bv.w))));
         uint4 const sb = DO_SUB ? ld_u4_cs(u_sub_global + goff) : make_uint4(0u, 0u, 0u, 0u);
-        st_u4_cs(out_global + goff, make_uint4(
+        emit(ar0, tok0, make_uint4(
             add_sub_h2_fp32(u0.x, sk0.x, sb.x, DO_SUB), add_sub_h2_fp32(u0.y, sk0.y, sb.y, DO_SUB),
             add_sub_h2_fp32(u0.z, sk0.z, sb.z, DO_SUB), add_sub_h2_fp32(u0.w, sk0.w, sb.w, DO_SUB)));
     }
@@ -1392,9 +1418,27 @@ void super_spatial_ffn_regsum_kernel(
             h2_to_u32(__hadd2(h2bits(acc1[0]), h2bits(bv.x))), h2_to_u32(__hadd2(h2bits(acc1[1]), h2bits(bv.y))),
             h2_to_u32(__hadd2(h2bits(acc1[2]), h2bits(bv.z))), h2_to_u32(__hadd2(h2bits(acc1[3]), h2bits(bv.w))));
         uint4 const sb = DO_SUB ? ld_u4_cs(u_sub_global + goff) : make_uint4(0u, 0u, 0u, 0u);
-        st_u4_cs(out_global + goff, make_uint4(
+        emit(ar1, tok1, make_uint4(
             add_sub_h2_fp32(u1.x, sk1.x, sb.x, DO_SUB), add_sub_h2_fp32(u1.y, sk1.y, sb.y, DO_SUB),
             add_sub_h2_fp32(u1.z, sk1.z, sb.z, DO_SUB), add_sub_h2_fp32(u1.w, sk1.w, sb.w, DO_SUB)));
+    }
+    if (exit_w) {
+        load_slab(exit_w);
+        #pragma unroll
+        for (int j=0; j<4; ++j) acc0[j] = acc1[j] = 0;
+        project();
+        st_u4_cs(out_global+tok0*128+out_col, make_uint4(acc0[0],acc0[1],acc0[2],acc0[3]));
+        st_u4_cs(out_global+tok1*128+out_col, make_uint4(acc1[0],acc1[1],acc1[2],acc1[3]));
+    } else if (rms) {
+        __syncthreads();
+        if (tid < 256) {
+            int row = tid/4;
+            auto p = reinterpret_cast<float const*>(&sm.top)+row*16+t4;
+            float s = (p[0]+p[8])+(p[4]+p[12]);
+            s += __shfl_xor_sync(0xffffffffu, s, 2);
+            s += __shfl_xor_sync(0xffffffffu, s, 1);
+            if (t4 == 0) rms[(y0+row/8)*W+x0+row%8] = rsqrtf(fmaf(s,1.f/128.f,1.f));
+        }
     }
 #endif
 }
@@ -2016,7 +2060,7 @@ void super_spatial_ffn_regsum_16x8_kernel(
 #endif
 }
 
-int init_fused_ffn() noexcept;
+int init_fused_ffn(bool& wide) noexcept;
 int launch_fused_ffn_band(
     __half const* gw, __half const* gb, __half const* GW, __half const* GB,
     bool do_sub,
@@ -2031,7 +2075,7 @@ int launch_fused_ffn_band(
     __half* Y_out, __half* ws_scratch,
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
     cudaStream_t stream,
-    float* Y_rms_out, __half const* exit_w) noexcept;
+    float* Y_rms_out, __half const* exit_w, bool wide) noexcept;
 
 template<bool DO_SUB>
 class FusedFFNPlugin final : public IPluginV3, public IPluginV3OneCore, public IPluginV3OneBuild, public IPluginV3OneRuntime {
@@ -2102,7 +2146,7 @@ public:
         return full_bytes;
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        if constexpr (!DO_SUB) return init_fused_ffn() || !g_use_sumlng || !g_use_sumlng_16x8;
+        if constexpr (!DO_SUB) return init_fused_ffn(use_sumlng_16x8_);
         l2_bytes_ = query_l2_bytes();
         use_sumlng_ = query_use_sumlng();
         use_sumlng_16x8_ = use_sumlng_ && query_use_sumlng_16x8();
@@ -2155,13 +2199,13 @@ public:
         auto* OUT    = static_cast<__half*>(out[0]);
         auto* OUT_R  = (!DO_SUB && out_rms_) ? static_cast<float*>(out[1]) : nullptr;
         if constexpr (!DO_SUB) {
-            if (H!=288 || W!=288 || !g_use_sumlng || !g_use_sumlng_16x8) return 1;
+            if (H!=288 || W!=288) return 1;
             return launch_fused_ffn_band(
                 static_cast<__half const*>(in[14]), static_cast<__half const*>(in[15]),
                 static_cast<__half const*>(in[16])+320*128, static_cast<__half const*>(in[17])+320,
                 false, O, -1, SKIP, nullptr, W1, B1, ln2_w, ln2_b, W2, B2,
                 fln_w, fln_b, fdw_w, fdw_b, w_fc2, b_fc2,
-                OUT, h_buf, H,W, 0,H, 0,H, stream, OUT_R, nullptr);
+                OUT, h_buf, H,W, 0,H, 0,H, stream, OUT_R, nullptr, use_sumlng_16x8_);
         }
 
         if (use_sumlng_ && S == H) {
@@ -2242,12 +2286,18 @@ public:
     }
 };
 
-int init_fused_ffn() noexcept {
-    if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<false,true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess) return 1;
-    if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess) return 1;
-    if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess) return 1;
-    g_use_sumlng = query_use_sumlng();
-    g_use_sumlng_16x8 = g_use_sumlng && query_use_sumlng_16x8();
+int init_fused_ffn(bool& wide) noexcept {
+    // The packed late gate is not interchangeable with the stock FFN.
+    // Choose a complete implementation per execution context, not via L2
+    // size or process-global state shared by different devices.
+    int const major = query_sm_major();
+    if (major < 7) return 1;
+    wide = major >= 12;
+    if (wide) {
+        if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<false,true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess) return 1;
+        if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess) return 1;
+        if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess) return 1;
+    }
     if (cudaFuncSetAttribute(super_proj_fuse_256_kernel<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(super_proj_fuse_256_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(super_proj_fuse_256_kernel<true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
@@ -2256,22 +2306,20 @@ int init_fused_ffn() noexcept {
         cudaFuncSetAttribute(super_spatial_ffn_strip_kernel<true>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
         return 1;
     }
-    if (g_use_sumlng) {
-        if (cudaFuncSetAttribute(super_proj_sum_lng_kernel<true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(super_proj_sum_lng_kernel<false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(late_proj_sum_lng_kernel<true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(late_proj_sum_lng_kernel<false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(super_spatial_ffn_regsum_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
-            cudaFuncSetAttribute(super_spatial_ffn_regsum_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+    if (cudaFuncSetAttribute(super_proj_sum_lng_kernel<true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(super_proj_sum_lng_kernel<false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(late_proj_sum_lng_kernel<true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(late_proj_sum_lng_kernel<false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(super_spatial_ffn_regsum_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
+        cudaFuncSetAttribute(super_spatial_ffn_regsum_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
+        return 1;
+    }
+    if (wide) {
+        if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
+            cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
+            cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<true,  false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
+            cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess) {
             return 1;
-        }
-        if (g_use_sumlng_16x8) {
-            if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
-                cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
-                cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<true,  false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
-                cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess) {
-                g_use_sumlng_16x8 = false;
-            }
         }
     }
     return 0;
@@ -2291,20 +2339,20 @@ int launch_fused_ffn_band(
     __half* Y_out, __half* ws_scratch,
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
     cudaStream_t stream,
-    float* Y_rms_out, __half const* exit_w) noexcept {
+    float* Y_rms_out, __half const* exit_w, bool wide) noexcept {
     if (exit_w && (!do_sub || !sub_global || H!=288 || W!=288 || Y_rms_out ||
-        !g_use_sumlng || !g_use_sumlng_16x8 || o_ring_mask>=0 ||
+        o_ring_mask>=0 ||
         ffn_r0!=0 || ffn_r1!=H || proj_r0!=0 || proj_r1!=H)) return 1;
     int const hh = proj_r1 - proj_r0;
     // The optional output is one FP32 scale per site, never a full normalized FP16 tensor.
-    if (Y_rms_out && (H!=288 || W!=288 || do_sub || !g_use_sumlng || !g_use_sumlng_16x8 || o_ring_mask>=0 ||
+    if (Y_rms_out && (H!=288 || W!=288 || do_sub || o_ring_mask>=0 ||
         ffn_r0!=0 || ffn_r1!=H || proj_r0!=0 || proj_r1!=H)) return 1;
     int const m_strip = hh * W;
     int const grid_p = (m_strip + 127) / 128;
     size_t const h_bytes = align256(static_cast<size_t>(m_strip) * 256u * sizeof(__half));
     __half* h_buf = ws_scratch;
     __half* sum_buf = reinterpret_cast<__half*>(reinterpret_cast<char*>(ws_scratch) + h_bytes);
-    if (g_use_sumlng && o_ring_mask < 0 && ffn_r0 == 0 && ffn_r1 == H && proj_r0 == 0 && proj_r1 == H) {
+    if (o_ring_mask < 0 && ffn_r0 == 0 && ffn_r1 == H && proj_r0 == 0 && proj_r1 == H) {
         size_t const gln_bytes = align256(static_cast<size_t>(m_strip) * 128u * sizeof(__half));
         __half* gln_buf = h_buf;
         float2* stats_buf = reinterpret_cast<float2*>(reinterpret_cast<char*>(h_buf) + gln_bytes);
@@ -2314,7 +2362,7 @@ int launch_fused_ffn_band(
         else
             late_proj_sum_lng_kernel<false><<<grid_p, 512, 49152, stream>>>(
                 gw,gb,GW,GB,O_base, W1, B1, X_global, ln1_w, ln1_b, fc1_W + 128 * 128, fc1_B + 128, ln2_w, ln2_b, gln_buf, sum_buf, stats_buf, m_strip);
-        if (g_use_sumlng_16x8) {
+        if (wide) {
             dim3 const grid_s((W + 7) / 8, (H + 15) / 16, 1);
             bool const full_out = ((H & 15) == 0) && ((W & 7) == 0);
             if (exit_w) {
@@ -2345,10 +2393,10 @@ int launch_fused_ffn_band(
             dim3 const grid_s((W + 7) / 8, (H + 7) / 8, 1);
             if (do_sub)
                 super_spatial_ffn_regsum_kernel<true><<<grid_s, 512, 49152, stream>>>(
-                    gln_buf, sum_buf, stats_buf, ln1_w, ln1_b, fc1_W, fc1_B, dw_w, dw_b, fc2_W, fc2_B, sub_global, Y_out, H, W);
+                    gln_buf, sum_buf, stats_buf, ln1_w, ln1_b, fc1_W, fc1_B, dw_w, dw_b, fc2_W, fc2_B, sub_global, Y_out, H, W, nullptr, exit_w);
             else
                 super_spatial_ffn_regsum_kernel<false><<<grid_s, 512, 49152, stream>>>(
-                    gln_buf, sum_buf, stats_buf, ln1_w, ln1_b, fc1_W, fc1_B, dw_w, dw_b, fc2_W, fc2_B, nullptr, Y_out, H, W);
+                    gln_buf, sum_buf, stats_buf, ln1_w, ln1_b, fc1_W, fc1_B, dw_w, dw_b, fc2_W, fc2_B, nullptr, Y_out, H, W, Y_rms_out);
         }
         return cudaGetLastError() == cudaSuccess ? 0 : 1;
     }

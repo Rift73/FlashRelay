@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Standalone SM120 PA128 for plus.up.6. Reuse the paired 64x128 MMA from the earlier
 // Six tail for two consecutive 64-cell panels in logical order, not two PU2 origins.
 // Shared helper math is from ../fr_v1_six_20261228/astra_far/pa128/pa128.cuh.
@@ -54,12 +55,12 @@ void gate128(half const* __restrict__ body, half const* __restrict__ side,
 
     stage<64>(sx, body + tile * 128);
     stage<128>(sw, W);
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    fr_w8::commit();
     uint4 const bias = reinterpret_cast<uint4 const*>(b)[vec];
 
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        fr_w8::wait<0>();
         __syncthreads();
 
         float4 acc[2][4] = {};
@@ -87,7 +88,7 @@ void gate128(half const* __restrict__ body, half const* __restrict__ side,
         if (pass == 0) {
             __syncthreads();
             stage<64>(sx, side + tile * 128);
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            fr_w8::commit();
         }
 
         // Weight rows p[8*j + 2*t + u] = 8*t + 2*j + u within each

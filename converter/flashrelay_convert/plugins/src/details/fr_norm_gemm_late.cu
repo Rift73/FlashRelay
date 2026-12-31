@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 #define FR_IET_PAIR_V 0
 #include "fr_plugin_common.h"
 // Multi-Arch (SM75..SM120) Pure-CUDA Double-Buffered SMEM Fused LN+GEMM & Proj+Skip+LN+GEMM:
@@ -395,9 +396,18 @@ __device__ __forceinline__ void matmul_smY_shfl(
 __device__ __forceinline__ int swz32_ng(int r, int c8) { return c8 ^ ((r >> 1) & 3); }
 
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
 __device__ __forceinline__ unsigned ngn_ex2_f16x2(unsigned x) { unsigned y; asm("ex2.approx.f16x2 %0, %1;" : "=r"(y) : "r"(x)); return y; }
-__device__ __forceinline__ unsigned ngn_max_f16x2(unsigned a, unsigned b) { unsigned y; asm("max.f16x2 %0, %1, %2;" : "=r"(y) : "r"(a), "r"(b)); return y; }
+__device__ __forceinline__ unsigned ngn_max_f16x2(unsigned a, unsigned b) {
+#if __CUDA_ARCH__ >= 800
+    unsigned y; asm("max.f16x2 %0, %1, %2;" : "=r"(y) : "r"(a), "r"(b)); return y;
+#else
+    float2 fa = __half22float2(*reinterpret_cast<__half2*>(&a));
+    float2 fb = __half22float2(*reinterpret_cast<__half2*>(&b));
+    __half2 r = __floats2half2_rn(fmaxf(fa.x, fb.x), fmaxf(fa.y, fb.y));
+    return *reinterpret_cast<unsigned*>(&r);
+#endif
+}
 __device__ __forceinline__ unsigned ngn_sub_f16x2(unsigned a, unsigned b) { unsigned y; asm("sub.f16x2 %0, %1, %2;" : "=r"(y) : "r"(a), "r"(b)); return y; }
 __device__ __forceinline__ unsigned ngn_mul_f16x2(unsigned a, unsigned b) { unsigned y; asm("mul.f16x2 %0, %1, %2;" : "=r"(y) : "r"(a), "r"(b)); return y; }
 __device__ __forceinline__ void ngn_ldmatrix_x4_trans(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
@@ -2315,9 +2325,7 @@ static NormGemmAttnCreator g_ng_attn;
 } // namespace lg_norm_gemm
 
 namespace lg_norm_gemm_host {
-static bool g_ng_use_bn128 = false;
 int init_norm_gemm_attn() noexcept {
-    { int dev = 0, l2 = 64*1024*1024, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess) { cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev); cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev); } g_ng_use_bn128 = (l2 > 0 && l2 < 16*1024*1024 && maj >= 8); }
     if (cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_near4_fused_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_near4_fused_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(lg_norm_gemm::norm_gemm_448_bn128_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
@@ -2341,23 +2349,14 @@ int launch_norm_gemm_attn(
     if (!qk_norm) {
         if (!pack_qk || M!=288*288) return 1;
         lg_norm_gemm::norm_gemm_kernel<448,false,true,true,true,true><<<grid,512,49152,stream>>>(X,lw,lb,W,B,O,M);
-    } else if (qk_norm) {
+    } else {
         if (pack_qk && (M & 127) == 0)
             lg_norm_gemm::norm_gemm_kernel<448, false, true,  true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         else if (pack_qk && (M & 7) == 0)
             lg_norm_gemm::norm_gemm_kernel<448, false, false, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         else
             lg_norm_gemm::norm_gemm_kernel<448, false, false, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    } else if (g_ng_use_bn128 && pack_qk && (M & 127) == 0)
-        lg_norm_gemm::norm_gemm_448_bn128_kernel<true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    else if (g_ng_use_bn128 && pack_qk && (M & 7) == 0)
-        lg_norm_gemm::norm_gemm_448_bn128_kernel<false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    else if (pack_qk && (M & 127) == 0)
-        lg_norm_gemm::norm_gemm_kernel<448, false, true,  true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    else if (pack_qk && (M & 7) == 0)
-        lg_norm_gemm::norm_gemm_kernel<448, false, false, true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    else
-        lg_norm_gemm::norm_gemm_kernel<448, false, false, false, false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
+    }
     return cudaGetLastError() == cudaSuccess ? 0 : 1;
 }
 

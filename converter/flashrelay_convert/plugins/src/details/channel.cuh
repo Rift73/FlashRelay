@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Shared channel kernels. Keep each translation unit in its own namespace.
 #include <NvInfer.h>
 #include <cuda_runtime.h>
@@ -143,10 +144,7 @@ __device__ __forceinline__ uint4 load4(const half* src) {
     return a;
 }
 __device__ __forceinline__ void mma(uint4 a,u32 b0,u32 b1,Frag& v){
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},"
-                 "{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(v.x),"+f"(v.y),"+f"(v.z),"+f"(v.w)
-        : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b0),"r"(b1));
+    fr_w8::mma_m16n8k16_f32(v.x, v.y, v.z, v.w, a.x, a.y, a.z, a.w, b0, b1, v.x, v.y, v.z, v.w);
 }
 __device__ __forceinline__ float2 f2(u32 i){return __half22float2(*reinterpret_cast<half2*>(&i));}
 __device__ __forceinline__ u32 h2(float a,float b){
@@ -159,8 +157,7 @@ __device__ __forceinline__ float sum4(float x){
 }
 
 __device__ __forceinline__ void fetch(half* dst,half const* src,int n) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-        :: "r"((u32)__cvta_generic_to_shared(dst)), "l"(src), "r"(n));
+    fr_w8::copy16((u32)__cvta_generic_to_shared(dst), src, n);
 }
 }
 
@@ -197,7 +194,7 @@ void projection(const __grid_constant__ Taps<D> taps, half const* residual,half 
             oc::fetch(&s.a[r][off],x+stride*r+8*c,16);
             oc::fetch(&s.b[r][off],w+32*r+8*c,16);
         }
-        asm volatile("cp.async.commit_group;");
+        fr_w8::commit();
     };
     stage(0);
     stage(1);
@@ -205,9 +202,9 @@ void projection(const __grid_constant__ Taps<D> taps, half const* residual,half 
     #pragma unroll 1
     for(int k=0;k<D*4;++k){
         if(k+2<D*4) stage(k+2);
-        if(k+2<D*4) asm volatile("cp.async.wait_group 2;");
-        else if(k+1<D*4) asm volatile("cp.async.wait_group 1;");
-        else asm volatile("cp.async.wait_group 0;");
+        if(k+2<D*4) fr_w8::wait<2>();
+        else if(k+1<D*4) fr_w8::wait<1>();
+        else fr_w8::wait<0>();
         __syncthreads();
         auto& s=sm[k%3];
         #pragma unroll

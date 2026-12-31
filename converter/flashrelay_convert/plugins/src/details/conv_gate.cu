@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Pool and gate only. The graph consumes both outputs separately.
 #define SIX_CHANNEL_NAMESPACE conv_gate
 #include "channel.cuh"
@@ -20,14 +21,12 @@ struct Shared {
         uint2 tile[256][32];         // 256 pixels, 32 four-channel lanes
         float4 sums[2][8][32];       // two separate pool128 reductions
     };
-    uint2 bias[32];
 };
-static_assert(sizeof(Panels) == 63744 && sizeof(Shared) == 65792);
+static_assert(sizeof(Panels) == 63744 && sizeof(Shared) == 65536);
 
 __device__ __forceinline__ void copy16(void* dst, uint4 const* src, int bytes) {
     unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                 :: "r"(addr), "l"(src), "r"(bytes) : "memory");
+    fr_w8::copy16(addr, src, bytes);
 }
 
 template<int Row>
@@ -76,7 +75,6 @@ void conv_pool(uint4 const* __restrict__ x, uint4 const* __restrict__ w,
     int wm = warp >> 1, wn = warp & 1;
     int q = 4 * (blockIdx.x >> 1) + (blockIdx.x & 1);
     int p = 128 * q;
-    if (t < 16) copy16(&sm.bias[t * 2], b + t, 16);
     load_row<0>(sm.ab, x, p, 0, t);
     load_row<1>(sm.ab, x, p, 0, t);
     load_weight(sm.ab, w, 0, 0, t);
@@ -133,7 +131,7 @@ void conv_pool(uint4 const* __restrict__ x, uint4 const* __restrict__ w,
         }
     }
     edge::cp_async_wait<0>();
-    __syncthreads();   // panels -> tile (bias lives outside the union)
+    __syncthreads();   // panels -> tile
     #pragma unroll
     for (int m = 0; m < 2; ++m) {
         #pragma unroll
@@ -142,8 +140,7 @@ void conv_pool(uint4 const* __restrict__ x, uint4 const* __restrict__ w,
             int c = (wn * 8 + n * 2 + (lane >> 4)) ^ (r & 7);
             unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&sm.tile[r][2 * c]));
             uint2 lo = acc[m][2 * n], hi = acc[m][2 * n + 1];
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};"
-                         :: "r"(addr), "r"(lo.x), "r"(lo.y), "r"(hi.x), "r"(hi.y) : "memory");
+            fr_w8::store4(addr, lo.x, lo.y, hi.x, hi.y);
         }
     }
     __syncthreads();
@@ -152,7 +149,8 @@ void conv_pool(uint4 const* __restrict__ x, uint4 const* __restrict__ w,
     // w, w+8, ..., w+120. The *same* rounded half bits feed z and the sum.
     int cohort = warp >> 3, local = warp & 7;
     int group = q + 2 * cohort;
-    uint2 bias = sm.bias[lane];
+    // Bias is 256 bytes; read it through cache to keep the tile within 64 KiB.
+    uint2 bias = reinterpret_cast<uint2 const*>(b)[lane];
     float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
     #pragma unroll
     for (int i = 0; i < 16; ++i) {

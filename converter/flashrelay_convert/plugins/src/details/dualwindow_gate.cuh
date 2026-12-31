@@ -15,7 +15,7 @@ __device__ __forceinline__ uint2 merge_gate97(uint2 y, uint2 z, uint2 g) {
                       *reinterpret_cast<unsigned const*>(&hi));
 }
 
-__global__ __launch_bounds__(512, 2)
+__global__ __launch_bounds__(512, fr_w8::PanelBlocks)
 void dualwindow_gate(
     __half const* __restrict__ Y,
     __half const* __restrict__ ln_w,
@@ -26,7 +26,7 @@ void dualwindow_gate(
     __half const* __restrict__ pq, __half const* __restrict__ pk, __half* __restrict__ out,
     __half const* __restrict__ Z, __half const* __restrict__ gate,
     __half* __restrict__ X_out) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int M=288*288, N_OUT=448, NT=5;
     constexpr bool FULL_TILE=true, DO_GELU=false;
     // 16 x 8 spatial footprint, two 8x8 windows.

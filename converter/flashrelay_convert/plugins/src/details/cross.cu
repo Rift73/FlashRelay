@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Static SM120 trial: converter fr_phase_crossing.cu, unscaled linear NHWC.
 // Stop at the *rounded* B.  Nothing here approximates G or folds it into J.
 #include "fr_plugin_common.h"
@@ -28,10 +29,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     unsigned& d0, unsigned& d1,
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1, unsigned c0, unsigned c1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+    fr_w8::mma_m16n8k16_f16(d0, d1, a0, a1, a2, a3, b0, b1, c0, c1);
 }
 __device__ __forceinline__ int jc_swz(int r, int c) { return c ^ ((r & 3) << 1) ^ ((r & 4) << 3); }
 

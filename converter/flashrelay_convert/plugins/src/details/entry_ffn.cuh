@@ -48,8 +48,6 @@ static inline bool query_use_sumlng() noexcept {
 static inline bool query_use_sumlng_16x8() noexcept {
     return query_sm_major() >= 12;
 }
-static bool g_use_sumlng = false;
-static bool g_use_sumlng_16x8 = false;
 
 static inline int pick_strip_h(int H, int W, int l2_bytes) noexcept {
     if (H <= 0 || W <= 0) return 96;
@@ -1965,9 +1963,9 @@ public:
     }
 };
 
-int init_fused_ffn() noexcept {
-    g_use_sumlng = query_use_sumlng();
-    g_use_sumlng_16x8 = g_use_sumlng && query_use_sumlng_16x8();
+int init_fused_ffn(bool& use_sumlng, bool& wide_sumlng) noexcept {
+    use_sumlng = query_use_sumlng();
+    wide_sumlng = use_sumlng && query_use_sumlng_16x8();
     if (cudaFuncSetAttribute(super_proj_fuse_256_kernel<true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(super_proj_fuse_256_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(super_proj_fuse_256_kernel<true,  true >, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
@@ -1976,14 +1974,14 @@ int init_fused_ffn() noexcept {
         cudaFuncSetAttribute(super_spatial_ffn_strip_kernel<true>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
         return 1;
     }
-    if (g_use_sumlng) {
+    if (use_sumlng) {
         if (cudaFuncSetAttribute(super_proj_sum_lng_kernel<true>,      cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
             cudaFuncSetAttribute(super_proj_sum_lng_kernel<false>,     cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
             cudaFuncSetAttribute(super_spatial_ffn_regsum_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
             cudaFuncSetAttribute(super_spatial_ffn_regsum_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess) {
             return 1;
         }
-        if (g_use_sumlng_16x8) {
+        if (wide_sumlng) {
             if (cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel_prefetch<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99840) != cudaSuccess ||
                     cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
                 cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
@@ -1991,7 +1989,7 @@ int init_fused_ffn() noexcept {
                 cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<false, true,  true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
                 cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<true,  false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess ||
                 cudaFuncSetAttribute(super_spatial_ffn_regsum_16x8_kernel<true,  true,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(SMEM_REGSUM_16X8)) != cudaSuccess) {
-                g_use_sumlng_16x8 = false;
+                wide_sumlng = false;
             }
         }
     }
@@ -2011,14 +2009,14 @@ int launch_fused_ffn_band(
     __half* Y_out, __half* ws_scratch,
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
     cudaStream_t stream,
-    __half* Y_rms_out = nullptr) noexcept {
+    __half* Y_rms_out, bool use_sumlng, bool wide_sumlng) noexcept {
     int const hh = proj_r1 - proj_r0;
     int const m_strip = hh * W;
     int const grid_p = (m_strip + 127) / 128;
     size_t const h_bytes = align256(static_cast<size_t>(m_strip) * 256u * sizeof(__half));
     __half* h_buf = ws_scratch;
     __half* sum_buf = reinterpret_cast<__half*>(reinterpret_cast<char*>(ws_scratch) + h_bytes);
-    if (g_use_sumlng && o_ring_mask < 0 && ffn_r0 == 0 && ffn_r1 == H && proj_r0 == 0 && proj_r1 == H) {
+    if (use_sumlng && o_ring_mask < 0 && ffn_r0 == 0 && ffn_r1 == H && proj_r0 == 0 && proj_r1 == H) {
         size_t const gln_bytes = align256(static_cast<size_t>(m_strip) * 128u * sizeof(__half));
         __half* gln_buf = h_buf;
         float2* stats_buf = reinterpret_cast<float2*>(reinterpret_cast<char*>(h_buf) + gln_bytes);
@@ -2028,7 +2026,7 @@ int launch_fused_ffn_band(
         else
             super_proj_sum_lng_kernel<false><<<grid_p, 512, 49152, stream>>>(
                 O_base, W1, B1, X_global, ln1_w, ln1_b, fc1_W + 128 * 128, fc1_B + 128, ln2_w, ln2_b, gln_buf, sum_buf, stats_buf, m_strip);
-        if (g_use_sumlng_16x8) {
+        if (wide_sumlng) {
             dim3 const grid_s((W + 7) / 8, (H + 15) / 16, 1);
             bool const full_out = ((H & 15) == 0) && ((W & 7) == 0);
             if (do_sub) {

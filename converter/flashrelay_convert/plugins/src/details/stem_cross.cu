@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // G0 origin-1 stem + crossing; keep the rounded side activation in registers.
 #include "fr_plugin_common.h"
 #include <NvInfer.h>
@@ -27,30 +28,27 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     unsigned& d0, unsigned& d1,
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1, unsigned c0, unsigned c1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+    fr_w8::mma_m16n8k16_f16(d0, d1, a0, a1, a2, a3, b0, b1, c0, c1);
 }
 __device__ __forceinline__ int jc_swz(int r, int c) { return c ^ ((r & 3) << 1) ^ ((r & 4) << 3); }
 
 __device__ __forceinline__ void cp_async_16_cg(void* smem_ptr, void const* gmem_ptr) {
 #if __CUDA_ARCH__ >= 800
     unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sm), "l"(gmem_ptr));
+    fr_w8::copy16(sm, gmem_ptr);
 #else
     *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<uint4 const*>(gmem_ptr);
 #endif
 }
 __device__ __forceinline__ void cp_async_commit() {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n");
+    fr_w8::commit();
 #endif
 }
 template<int N>
 __device__ __forceinline__ void cp_async_wait() {
 #if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+    fr_w8::wait<N>();
 #endif
 }
 
@@ -121,7 +119,7 @@ void stem_cross138(const h* __restrict__ src, const h* __restrict__ rgb,
             bool valid=(unsigned)ty<288u && (unsigned)tx<288u;
             int p=valid?ty*288+tx:0;
             unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(vec(r,c)));
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(dst),"l"(src+p*80+c*8),"r"(valid?16:0));
+            fr_w8::copy16(dst, src+p*80+c*8, valid?16:0);
         }
         cp_async_commit();
     }else{
@@ -181,8 +179,7 @@ void stem_cross138(const h* __restrict__ src, const h* __restrict__ rgb,
             int c=(wn*8+n*2+(lane>>4))^(r&7);
             if constexpr(SW){
                 unsigned smp=static_cast<unsigned>(__cvta_generic_to_shared(&sm.tiles[r][c*8]));
-                asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"::
-                        "r"(smp),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),"r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+                fr_w8::store4(smp, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
             }else{
                 #pragma unroll
                 for(int i=0;i<2;i++) {

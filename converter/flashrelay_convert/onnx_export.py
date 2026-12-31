@@ -9,8 +9,7 @@ from typing import Any
 import onnx
 
 from . import UserError
-from . import onnx_export_denoise as _denoise
-from . import onnx_export_details as _details
+from . import onnx_export_details as _w8
 from .checkpoint import detect_family, read_state
 from .sizes import ALIGNMENT
 
@@ -30,10 +29,7 @@ def export_onnx(
     """Auto-detect `flashrelay_details` vs `flashrelay_denoise` and export static 576x576 ONNX + manifest."""
     state, _ = read_state(checkpoint, state_key)
     family, _ = detect_family(state)
-    if family == "flashrelay_details":
-        return _details.export_onnx(checkpoint, state, scale, STATIC_SIZE if size is None else size)
-    del state
-    return _denoise.export_onnx(checkpoint, scale=scale, size=size, state_key=state_key)
+    return _w8.export_onnx(checkpoint, state, scale, STATIC_SIZE if size is None else size, family)
 
 
 def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
@@ -55,9 +51,4 @@ def read_manifest(onnx_bytes: bytes) -> dict[str, Any]:
     if raw_manifest is None:
         raise UserError("This .onnx file was not written by flashrelay-convert.")
 
-    family = raw_manifest.get("family")
-    if family == "flashrelay_details":
-        return _details.read_manifest(proto, raw_manifest)
-    if family == "flashrelay_denoise":
-        return _denoise.read_manifest(onnx_bytes)
-    raise UserError("Expected a flashrelay_details or flashrelay_denoise ONNX manifest.")
+    return _w8.read_manifest(proto, raw_manifest)

@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Adapted from FlashRelay Spindle576/src/fr_spindle.cu: truck (SM120).
 // Two non-residual epilogues: FP32 GELU or exact channel partial sums.
 namespace edge {
@@ -7,10 +8,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1, unsigned c0, unsigned c1) {
 
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+    fr_w8::mma_m16n8k16_f16(d0, d1, a0, a1, a2, a3, b0, b1, c0, c1);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {

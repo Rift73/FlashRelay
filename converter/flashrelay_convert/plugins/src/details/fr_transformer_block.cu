@@ -93,7 +93,7 @@ int launch_smooth_q_w32_band(
 }  // namespace fr_smooth_query
 
 namespace fr_fused_ffn {
-int init_fused_ffn() noexcept;
+int init_fused_ffn(bool& wide) noexcept;
 int launch_fused_ffn_band(
     __half const* gw, __half const* gb, __half const* GW, __half const* GB,
     bool do_sub,
@@ -108,7 +108,7 @@ int launch_fused_ffn_band(
     __half* Y_out, __half* ws_scratch,
     int H, int W, int ffn_r0, int ffn_r1, int proj_r0, int proj_r1,
     cudaStream_t stream,
-    float* Y_rms_out, __half const* exit_w) noexcept;
+    float* Y_rms_out, __half const* exit_w, bool wide) noexcept;
 }  // namespace fr_fused_ffn
 
 namespace fr_transformer_block {
@@ -176,7 +176,9 @@ static void build_plan(
     int target_h = 128;
     // RTX 3080 / tiny L2 (<16 MiB): keep full-frame to avoid starving SMs
     // RTX 5090 / huge L2 (full QKVG <= 85% L2): full-frame already fits L2
-    if (l2_bytes < 16 * 1024 * 1024 || H <= 64 ||
+    // The packed 288-square path validates and consumes one complete
+    // frame. Size the workspace and build the same plan for every L2.
+    if ((H == 288 && W == 288) || l2_bytes < 16 * 1024 * 1024 || H <= 64 ||
         full_qkvg <= (static_cast<size_t>(l2_bytes) * 85u) / 100u) {
         single_band = true;
     } else {
@@ -483,7 +485,7 @@ class TransformerBlockPlugin final : public IPluginV3,
     PluginFieldCollection fc_{11, f_};
 
     int l2_bytes_{64 * 1024 * 1024};
-    int sm_major_{0};
+    bool wide_ffn_{false};
     cudaStream_t aux_stream_{nullptr};
     cudaEvent_t ev_start_{nullptr};
     cudaEvent_t ev_done_{nullptr};
@@ -637,14 +639,8 @@ public:
                 e.dims.d[0]!=128 || e.dims.d[1]!=128) return 1;
         }
         l2_bytes_ = query_l2_bytes();
-        { int dev = 0, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) sm_major_ = maj; }
-        // This packed block is only validated for the static SM120 plan.
-        int dev4 = -1, minor4 = -1;
-        if (sm_major_ != 12 || cudaGetDevice(&dev4) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor4, cudaDevAttrComputeCapabilityMinor, dev4) != cudaSuccess ||
-            minor4 != 0) return 1;
         if (lg_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
-        if (fr_fused_ffn::init_fused_ffn() != 0) return 1;
+        if (fr_fused_ffn::init_fused_ffn(wide_ffn_) != 0) return 1;
         if (n_near_ < 4 && !aux_stream_) {
             cudaStream_t st = nullptr;
             cudaEvent_t es = nullptr, ed = nullptr;
@@ -865,7 +861,7 @@ public:
                         ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,
                         Y_out, ws_shared, H, W,
                         bs.ffn_r0, bs.ffn_r1, bs.proj_r0, bs.proj_r1, stream,
-                        can_fuse_rms ? Y_rms : nullptr, exit_w) != 0) {
+                        can_fuse_rms ? Y_rms : nullptr, exit_w, wide_ffn_) != 0) {
                     return 1;
                 }
             }

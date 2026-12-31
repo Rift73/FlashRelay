@@ -1,4 +1,4 @@
-"""Verify installed packages, NVIDIA GPUs, and the bundled FlashRelay Details plugin library:
+"""Verify installed packages, NVIDIA GPUs, and the bundled FlashRelay plugin libraries:
 
     python -m flashrelay_convert.environment
 """
@@ -43,13 +43,15 @@ def main() -> None:
         except metadata.PackageNotFoundError:
             pass
 
-    lib_path = plugin_library_path()
-    nb_creators = count_exported_creators(lib_path)
-    if nb_creators != 32:
-        raise SystemExit(
-            f"FlashRelay CUDA plugin library {lib_path.name} exported {nb_creators} creators (expected 32 for W8 Details)."
-        )
-    print(f"FlashRelay CUDA plugins: {lib_path.name} ({nb_creators} creators exported)")
+    for family, expected in (("flashrelay_details", 32), ("flashrelay_denoise", 33)):
+        lib_path = plugin_library_path(family=family)
+        nb_creators = count_exported_creators(lib_path)
+        if nb_creators != expected:
+            raise SystemExit(
+                f"FlashRelay CUDA plugin library {lib_path.name} exported {nb_creators} creators "
+                f"(expected {expected} for {family})."
+            )
+        print(f"FlashRelay CUDA plugins: {lib_path.name} ({nb_creators} creators exported)")
 
     supported = False
     try:

@@ -968,7 +968,6 @@ class TileRoutedBlockPlugin final : public IPluginV3,
                                      public IPluginV3OneBuild,
                                      public IPluginV3OneRuntime {
     int near_shift_, mode_, emit_ids_, pack_qk_{1}, v_perm_{1}, hwc8_{1}, half_qk_{1}, qk_norm_{0};
-    int l2_bytes_{64 * 1024 * 1024}, sm_major_{0};
     PluginField f_[8];
     PluginFieldCollection fc_{8, f_};
     cudaStream_t aux_stream_{nullptr};
@@ -1080,16 +1079,7 @@ public:
         return qkvg_bytes + desc_bytes;
     }
     int32_t onShapeChange(PluginTensorDesc const*, int32_t, PluginTensorDesc const*, int32_t) noexcept override {
-        {
-            int dev = 0, l2 = 64 * 1024 * 1024, maj = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess) {
-                cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-            }
-            l2_bytes_ = (l2 > 0) ? l2 : (64 * 1024 * 1024);
-            sm_major_ = maj;
-        }
-        if (sm_major_ != 12 || lg_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
+        if (lg_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
         // Per loaded CUDA image; process-global GNU-unique statics mask later modules.
         if (cudaFuncSetAttribute(iet_far_v2_kernel<0, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess ||
             cudaFuncSetAttribute(iet_far_v2_kernel<1, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess ||

@@ -26,18 +26,7 @@ DETAILS_REQUIRED_KEYS = (
     "tail_last.weight",
 )
 
-DENOISE_REQUIRED_KEYS = (
-    "_flashrelay_schema",
-    "stem_full.weight",
-    "stem_pack.weight",
-    "atd_g4.gate",
-    "g5_blocks.12.proj.weight",
-    "refine.1.proj.weight",
-    "finish.context.coeff",
-    "finish.light.coeff",
-    "finish.balance.coeff",
-    "finish.commands.weight",
-)
+DENOISE_REQUIRED_KEYS = (*DETAILS_REQUIRED_KEYS, "luma_guard.strength")
 
 REQUIRED_KEYS_BY_FAMILY: dict[str, tuple[str, ...]] = {
     "flashrelay_details": DETAILS_REQUIRED_KEYS,

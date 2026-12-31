@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 #pragma once
 
 #include <cuda_runtime.h>
@@ -31,8 +32,7 @@ __device__ __forceinline__ void stage(uint4 (*dst)[16], half const* src) {
     #pragma unroll
     for (int i = 0; i < Rows / 16; ++i) {
         // 16 rows = 4096 bytes. Row swizzle repeats every eight rows.
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                     :: "r"(sm + i * 4096), "l"(src + (t + i * 256) * 8) : "memory");
+        fr_w8::copy16(sm + i * 4096, src + (t + i * 256) * 8);
     }
 }
 
@@ -45,10 +45,7 @@ __device__ __forceinline__ uint4 matrix(uint4 const* ptr) {
 }
 
 __device__ __forceinline__ void mma(uint4 a, unsigned b0, unsigned b1, float4& d) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    fr_w8::mma_m16n8k16_f32(d.x, d.y, d.z, d.w, a.x, a.y, a.z, a.w, b0, b1, d.x, d.y, d.z, d.w);
 }
 
 __device__ __forceinline__ float2 unpack(unsigned u) {
@@ -94,12 +91,12 @@ void pixel128(half const* __restrict__ body, half const* __restrict__ side,
 
     stage<64>(sx, body + tile * 128);
     stage<128>(sw, W);
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    fr_w8::commit();
     uint4 const bias = reinterpret_cast<uint4 const*>(b)[vec];
 
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        fr_w8::wait<0>();
         __syncthreads();
 
         float4 acc[2][4] = {};
@@ -127,7 +124,7 @@ void pixel128(half const* __restrict__ body, half const* __restrict__ side,
         if (pass == 0) {
             __syncthreads();
             stage<64>(sx, side + tile * 128);
-            asm volatile("cp.async.commit_group;\n" ::: "memory");
+            fr_w8::commit();
         }
 
         // Weight rows p[8*j + 2*t + u] = 8*t + 2*j + u within each

@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // SM120 / ready121. Combine truck<8,3,true,0,false> with chart_gemm.
 // X is also the convolution skip. BOTH rounded residual and chart output
 // leave the CTA. The residual need not come back through global memory.
@@ -16,10 +17,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1, unsigned c0, unsigned c1) {
 
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
-                 "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};\n"
-                 : "=r"(d0), "=r"(d1)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+    fr_w8::mma_m16n8k16_f16(d0, d1, a0, a1, a2, a3, b0, b1, c0, c1);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, void const* ptr) {
@@ -29,14 +27,14 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 }
 __device__ __forceinline__ void cp_async_16_cg(void* smem_ptr, void const* gmem_ptr) {
     unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sm), "l"(gmem_ptr));
+    fr_w8::copy16(sm, gmem_ptr);
 }
 __device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    fr_w8::commit();
 }
 template<int N>
 __device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+    fr_w8::wait<N>();
 }
 
 // Three views over one 48 KiB allocation. The live convolution bias overlaps
@@ -58,7 +56,7 @@ static_assert(offsetof(Conv,bias)>=offsetof(Projection,ring)+3*128*16*sizeof(h))
 static_assert(offsetof(Chart,tiles)==sizeof(Projection::a)/2);
 static_assert(offsetof(Projection,ring)==32768);
 
-__global__ __launch_bounds__(256,2)
+__global__ __launch_bounds__(256,fr_w8::PanelBlocks)
 void conv_chart123(const h* __restrict__ x, const h* __restrict__ w,
                    const h* __restrict__ b, const h* __restrict__ full,
                    const h* __restrict__ d_proj, const h* __restrict__ e,
@@ -81,7 +79,7 @@ void conv_chart123(const h* __restrict__ x, const h* __restrict__ w,
                 bool in=(unsigned)ix<288 && (unsigned)iy<288;
                 int p=in?iy*288+ix:0;
                 unsigned dst=static_cast<unsigned>(__cvta_generic_to_shared(sm.main.patch[g&1][r]+(c^((r>>1)&3))*8));
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"::"r"(dst),"l"(x+p*128+g*32+c*8),"r"(in?16:0));
+                fr_w8::copy16(dst, x+p*128+g*32+c*8, in?16:0);
             }
         }
     };
@@ -156,17 +154,25 @@ void conv_chart123(const h* __restrict__ x, const h* __restrict__ w,
     };
     load(0); load(1); load(2);
 
+    // Compute the four per-lane addresses directly before SM90: shuffling
+    // the four bases into each lane spills on Ampere and Ada in this kernel.
     // Each warp owns one 64-channel plane. stmatrix uses the same N8
     // fragments as truck, with wn as plane instead of the high column bit.
     #pragma unroll
     for(int m=0;m<2;m++)
         #pragma unroll
         for(int n=0;n<4;n++){
+#if __CUDA_ARCH__ >= 900
             int r=(wm*2+m)*16+(lane&15),c=(n*2+(lane>>4))^(r&7);
             unsigned p=(unsigned)__cvta_generic_to_shared(&mid.a[wn][r][c*8]);
-            asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-              ::"r"(p),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),
-                "r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+            fr_w8::store4(p, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
+#else
+            #pragma unroll
+            for(int j=0;j<4;j++){
+                int r=(wm*2+m)*16+(j%2)*8+lane/4,c=(n*2+j/2)^(r&7);
+                reinterpret_cast<unsigned*>(mid.a[wn][r]+c*8)[lane%4]=z[m][n*2+j/2][j%2];
+            }
+#endif
         }
     __syncthreads();
     // D consumes exactly the same packed word that MultiTap receives.
@@ -230,11 +236,17 @@ void conv_chart123(const h* __restrict__ x, const h* __restrict__ w,
     for(int m=0;m<2;m++)
       #pragma unroll
       for(int n=0;n<4;n++){
+#if __CUDA_ARCH__ >= 900
         int r=(wm*2+m)*16+(lane&15),c=(wn*8+n*2+(lane>>4))^(r&7);
         unsigned p=(unsigned)__cvta_generic_to_shared(&chart.tiles[r][c*8]);
-        asm volatile("stmatrix.sync.aligned.m8n8.x4.shared.b16 [%0], {%1,%2,%3,%4};\n"
-          ::"r"(p),"r"(z[m][n*2][0]),"r"(z[m][n*2][1]),
-            "r"(z[m][n*2+1][0]),"r"(z[m][n*2+1][1]):"memory");
+        fr_w8::store4(p, z[m][n*2][0], z[m][n*2][1], z[m][n*2+1][0], z[m][n*2+1][1]);
+#else
+        #pragma unroll
+        for(int j=0;j<4;j++){
+            int r=(wm*2+m)*16+(j%2)*8+lane/4,c=(wn*8+n*2+j/2)^(r&7);
+            reinterpret_cast<unsigned*>(chart.tiles[r]+c*8)[lane%4]=z[m][n*2+j/2][j%2];
+        }
+#endif
       }
     cp_async_wait<0>(); __syncthreads();
     // Preserve both 16-element FP32 fmaf chains, the half rounding of

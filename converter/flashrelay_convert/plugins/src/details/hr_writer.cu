@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Static SM120 Six+ epilogue. One CTA owns 16 x 8 LR cells (32 x 16 HR).
 // Uses the #139 bicubic rounding tree and V3 registration conventions from
 // fr_v1_six_20261228/astra_far/epilogue12. No runtime dependency on that DSO.
@@ -17,10 +18,7 @@ static_assert(N % TW == 0 && N % TH == 0 && Cells <= Padded && Threads == 128);
 using u32 = unsigned;
 struct Frag { float x,y,z,w; };
 __device__ __forceinline__ void mma(uint4 a,u32 b0,u32 b1,Frag& v){
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},"
-                 "{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(v.x),"+f"(v.y),"+f"(v.z),"+f"(v.w)
-        : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(b0),"r"(b1));
+    fr_w8::mma_m16n8k16_f32(v.x, v.y, v.z, v.w, a.x, a.y, a.z, a.w, b0, b1, v.x, v.y, v.z, v.w);
 }
 // Converter fr_bicubic_output.cu (2173048a23e5), as compiled in fast17.so.
 // Neither a plain four-tap dot nor a single FMA chain has this rounding tree.

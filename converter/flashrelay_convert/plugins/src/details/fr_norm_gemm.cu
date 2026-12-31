@@ -2310,9 +2310,7 @@ static NormGemmAttnCreator g_ng_attn;
 } // namespace fr_norm_gemm
 
 namespace fr_norm_gemm_host {
-static bool g_ng_use_bn128 = false;
 int init_norm_gemm_attn() noexcept {
-    { int dev = 0, l2 = 64*1024*1024, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess) { cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev); cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev); } g_ng_use_bn128 = (l2 > 0 && l2 < 16*1024*1024 && maj >= 8); }
     if (cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_near4_fused_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_near4_fused_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
         cudaFuncSetAttribute(fr_norm_gemm::norm_gemm_448_bn128_kernel<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, 49152) != cudaSuccess ||
@@ -2330,7 +2328,7 @@ int init_norm_gemm_attn() noexcept {
 int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
-    int pack_qk, cudaStream_t stream, int qk_norm) noexcept {
+    int pack_qk, cudaStream_t stream, int qk_norm, bool use_bn128) noexcept {
     int const grid = (M + 127) / 128;
     if (qk_norm) {
         if (pack_qk && (M & 127) == 0)
@@ -2339,9 +2337,9 @@ int launch_norm_gemm_attn(
             fr_norm_gemm::norm_gemm_kernel<448, false, false, true,  true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
         else
             fr_norm_gemm::norm_gemm_kernel<448, false, false, false, true><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    } else if (g_ng_use_bn128 && pack_qk && (M & 127) == 0)
+    } else if (use_bn128 && pack_qk && (M & 127) == 0)
         fr_norm_gemm::norm_gemm_448_bn128_kernel<true ><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
-    else if (g_ng_use_bn128 && pack_qk && (M & 7) == 0)
+    else if (use_bn128 && pack_qk && (M & 7) == 0)
         fr_norm_gemm::norm_gemm_448_bn128_kernel<false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);
     else if (pack_qk && (M & 127) == 0)
         fr_norm_gemm::norm_gemm_kernel<448, false, true,  true,  false><<<grid, 512, 49152, stream>>>(X, lw, lb, W, B, O, M);

@@ -1,3 +1,4 @@
+#include "w8_tiles.cuh"
 // Near4Plus, SM120 / ready102 node 15 only. One translation unit replaces
 // BOTH fast17 entry_transformer_block.o and entry_fused_ffn.o. The spatial kernel
 // has a TU-local CUDA launch stub; use the exact original implementation.
@@ -49,12 +50,11 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, void con
 }
 __device__ __forceinline__ void copy16(void* dst, __half const* src) {
     unsigned sm = static_cast<unsigned>(__cvta_generic_to_shared(dst));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                 :: "r"(sm), "l"(src) : "memory");
+    fr_w8::copy16(sm, src);
 }
 template<int Keep>
 __device__ __forceinline__ void ready() {
-    asm volatile("cp.async.wait_group %0;" :: "n"(Keep) : "memory");
+    fr_w8::wait<Keep>();
     __syncthreads();
 }
 
@@ -94,7 +94,7 @@ __device__ __forceinline__ void load_stage(Tile& sm, int hp,
                    pos + (gh * 64 + (r - 56) * 8 + c8) * 8);
         }
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    fr_w8::commit();
 }
 
 // A warp owns 16 tokens and one head. Seven N8 fragments, each reduced
@@ -335,7 +335,7 @@ __device__ __forceinline__ void load_dense(Tile& sm, __half const* W) {
     for (int nh = 0; nh < 2; ++nh)
         copy16(&sm.b[KS][nh][r][swz64(r, c8) * 8],
                W + (nh * 64 + r) * 128 + KS * 64 + c8 * 8);
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    fr_w8::commit();
 }
 
 __device__ __forceinline__ void prefetch_skip(Tile& sm, int base, __half const* X) {
@@ -345,7 +345,7 @@ __device__ __forceinline__ void prefetch_skip(Tile& sm, int base, __half const* 
         int const r = it * 32 + (tid >> 4);
         copy16(&sm.scratch[r][c], X + pixel(base, r) * 128 + c);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    fr_w8::commit();
 }
 
 struct Acc128 { unsigned lo[8], hi[8]; };
@@ -621,7 +621,7 @@ int init_norm_gemm_attn() noexcept;
 int launch_norm_gemm_attn(
     __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half* O, int M,
-    int pack_qk, cudaStream_t stream, int qk_norm = 0) noexcept;
+    int pack_qk, cudaStream_t stream, int qk_norm, bool use_bn128) noexcept;
 int launch_norm_gemm_near_any(
     int n_near, int shift, __half const* X, __half const* lw, __half const* lb,
     __half const* W, __half const* B, __half const* pq_n, __half const* pk_n,
@@ -1020,6 +1020,7 @@ class TransformerBlockPlugin final : public IPluginV3,
 
     int l2_bytes_{64 * 1024 * 1024};
     int sm_major_{0};
+    bool use_sumlng_{false}, wide_sumlng_{false};
     cudaStream_t aux_stream_{nullptr};
     cudaEvent_t ev_start_{nullptr};
     cudaEvent_t ev_done_{nullptr};
@@ -1140,7 +1141,7 @@ public:
         l2_bytes_ = query_l2_bytes();
         { int dev = 0, maj = 0; if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) sm_major_ = maj; }
         if (fr_norm_gemm_host::init_norm_gemm_attn() != 0) return 1;
-        if (entry_fused_ffn::init_fused_ffn() != 0) return 1;
+        if (entry_fused_ffn::init_fused_ffn(use_sumlng_, wide_sumlng_) != 0) return 1;
         if (n_near_ < 4 && !aux_stream_) {
             cudaStream_t st = nullptr;
             cudaEvent_t es = nullptr, ed = nullptr;
@@ -1190,7 +1191,7 @@ public:
             if (cudaGetDevice(&dev) != cudaSuccess ||
                 cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
                 return 1;
-            if (minor == 0 && entry_fused_ffn::g_use_sumlng && entry_fused_ffn::g_use_sumlng_16x8 &&
+            if (minor == 0 && use_sumlng_ && wide_sumlng_ &&
                 b.p0 == 0 && b.p1 == 288 && b.wy0 == 0 && b.wy1 == 36 &&
                 b.far_cnt == 0 && b.ffn_r0 == 0 && b.ffn_r1 == 288 &&
                 b.proj_r0 == 0 && b.proj_r1 == 288) {
@@ -1302,7 +1303,8 @@ public:
             __half const* X_band = X + static_cast<size_t>(bs.p0) * W * 128u;
             if (fr_norm_gemm_host::launch_norm_gemm_attn(
                     X_band,
-                    ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream, qk_norm_) != 0) {
+                    ng_lw, ng_lb, ng_W, ng_B, ws_shared, M_band, eff_pack, stream, qk_norm_,
+                    l2_bytes_ < 16 * 1024 * 1024 && sm_major_ >= 8) != 0) {
                 return 1;
             }
 
@@ -1379,7 +1381,7 @@ public:
                         ln2_w, ln2_b, dw_w, dw_b, fc2_W, fc2_B,
                         Y_out, ws_shared, H, W,
                         bs.ffn_r0, bs.ffn_r1, bs.proj_r0, bs.proj_r1, stream,
-                        can_fuse_rms ? Y_rms : nullptr) != 0) {
+                        can_fuse_rms ? Y_rms : nullptr, use_sumlng_, wide_sumlng_) != 0) {
                     return 1;
                 }
             }

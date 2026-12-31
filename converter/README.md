@@ -1,6 +1,6 @@
 # flashrelay-convert
 
-`flashrelay-convert` turns a trained FlashRelay checkpoint (`.safetensors` or `.pth`) into an **NVIDIA TensorRT** engine. It automatically identifies **`flashrelay_details`** (W8 without OCAB, schema `[-6, 4, 8, 0, 0, 128, 12]`) and **`flashrelay_denoise`** (`[12, 0, 0]`):
+`flashrelay-convert` turns a trained FlashRelay checkpoint (`.safetensors` or `.pth`) into an **NVIDIA TensorRT** engine. It automatically identifies **`flashrelay_details`** (W8 without OCAB, schema `[-6, 4, 8, 0, 0, 128, 12]`) and **`flashrelay_denoise`** (W8 with luma guard, schema `[-6, 5, 8, 0, 0, 128, 12]`):
 
 - **TensorRT-only ONNX** (`--onnx`): an intermediate ONNX graph containing FlashRelay's fused custom TensorRT plugin nodes (intended for this tool's engine builder);
 - **Self-contained TensorRT engine** (`--engine`): a compiled `.engine` file with FlashRelay's CUDA plugin library embedded directly inside it — ready to load in any app using the same TensorRT version with **no external `.dll` or `.so` required**;
@@ -15,7 +15,7 @@ After every checkpoint build, the converter automatically loads the finished `.e
 - **OS:** Windows 10/11 (64-bit, Visual C++ 2015–2022 Redistributable) or Linux / WSL2 (`x86_64`, `glibc >= 2.34`).
 - **GPU:** NVIDIA RTX 50-series / Blackwell (`SM 12.0`) for `flashrelay_details` (`SM 12.0 + PTX`), and NVIDIA `SM 7.5–12.0 + PTX` (Turing through Blackwell) for `flashrelay_denoise`.
 - **Python:** 64-bit Python 3.12, 3.13, or 3.14.
-- **No compiler needed:** `flashrelay_convert/plugins/bin/` includes Windows and Linux libraries for Details (32 creators) and Denoise (16 creators). You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
+- **No compiler needed:** `flashrelay_convert/plugins/bin/` includes Windows and Linux libraries for Details (32 creators) and Denoise (33 creators). You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
 
 ---
 
@@ -86,8 +86,9 @@ Each engine writes a matching `.json` sidecar describing its exact I/O contract:
 
 - **Input:** `input_aligned_4`, FP32, NCHW, batch `1`, RGB in `[0, 1]`, shape `1×3×576×576`.
 - **Output:** `output`, FP32, NCHW, RGB, shape `1×3×1152×1152`. Clip to `[0, 1]` before converting to 8-bit.
-- **Builder settings:** Strongly typed (`STRONGLY_TYPED`), `DIRECT_IO`, `builder_optimization_level = 5`, `max_aux_streams = 0`, `8 GiB` workspace. Internal FP16 kernels use FP32 for selected operations. Details and Denoise use different reconstruction kernels.
+- **Builder settings:** Strongly typed (`STRONGLY_TYPED`), `DIRECT_IO`, `builder_optimization_level = 5`, `max_aux_streams = 0`, `8 GiB` workspace. Internal FP16 kernels use FP32 for selected operations. Both families use the same W8 reconstruction. Denoise also runs a final, color-preserving FP32 brightness correction.
 - **Zero external plugin dependencies (trusted engines):** enable embedded host code on your TensorRT runtime (`runtime.engine_host_code_allowed = True` in Python, or `IRuntime::setEngineHostCodeAllowed(true)` in C++) before calling `deserializeCudaEngine` in the matching TensorRT version. Because embedded plugins execute native code, enable this only for engines you trust.
+- **Using both families in the same application:** give each family its own TensorRT runtime. Their embedded libraries share 32 creator names. Keep the runtime alive until all its engines and execution contexts have been released.
 - **Capture CUDA graphs for peak speed:** run one uncaptured warm-up call per execution context, capture one `enqueueV3` / `execute_async_v3` call into a CUDA graph, and replay that graph on every subsequent frame.
 
 ---
@@ -97,11 +98,11 @@ Each engine writes a matching `.json` sidecar describing its exact I/O contract:
 FlashRelay ships dedicated pure-CUDA `IPluginV3` plugin libraries under [`flashrelay_convert/plugins/src/`](flashrelay_convert/plugins/src/) so each model family embeds only its own optimized kernels inside built `.engine` files:
 
 - **`details/`** (`flashrelay_details_trt_plugins.dll`, `libflashrelay_details_trt_plugins.so`, SM 12.0 + PTX, **33 CUDA units**, **32 creators**): W8 entry and trunk blocks, routed attention, channel-gated edge convolutions, pixel attention and the combined 59-channel HR readout. Both bundled binaries were rebuilt with CUDA 13.4.92 and TensorRT 11.4.0.106 headers, without the five obsolete creators.
-- **`denoise/`** (`flashrelay_denoise_trt_plugins.{dll,so}`, `SM 7.5–12.0 + PTX`, **20 CUDA units**, **16 creators**): fused trunk + native-lattice `ContourHead` (`FR_ContourExtend`, `FR_ContourWeave`, `FR_ContourCodes`, `FR_ContourOutput`, with `fr_contour.cu` compiled without `--use_fast_math`).
+- **`denoise/`** (`flashrelay_denoise_trt_plugins.dll`, `libflashrelay_denoise_trt_plugins.so`, SM 7.5/8.0/8.6/8.9/12.0 + PTX, **34 CUDA units**, **33 creators**): the shared W8 sources plus `Six_LumaGuard`. This last plugin consumes the LR image, the RGB prediction from `Six_PlusFuse59` and two FP32 strength values. It keeps the luma correction in FP32.
 
-The five Details dense exits concatenate 7, 6, 7, 6 and 7 block outputs, respectively, along the NHWC channel axis (`Concat`, axis 3). Each applies `MatMul` with the transposed linear weight, adds the bias and the last block output, then feeds `Six_ConvGate`. The projection uses ordinary channel order, not a packed joint FFN layout.
+In both families, the five dense exits concatenate 7, 6, 7, 6 and 7 block outputs, respectively, along the NHWC channel axis (`Concat`, axis 3). Each applies `MatMul` with the transposed linear weight, adds the bias and the last block output, then feeds `Six_ConvGate`. The projection uses ordinary channel order, not a packed joint FFN layout.
 
-Details requires raw W8 weights without OCAB, including both HR convolutions and all six early local branches. Earlier Six revisions and the W16 experiment are incompatible. Regenerate Details ONNX files and engines; the converter rejects old graph revisions and wiring.
+Both families require raw W8 weights without OCAB, including both HR convolutions and all six early local branches. Earlier Six revisions and the W16 experiment are incompatible. Regenerate ONNX files and engines; the converter rejects old graph revisions and wiring. The old v4 contour model (`[12, 0, 0]`) needs its matching converter. To start from raw W8 Details weights, run `python -m flashrelay_convert.init_denoise donor.safetensors denoise_init.safetensors` from this directory before exporting. Existing files are not overwritten.
 
 ### Rebuilding the CUDA plugins (optional)
 
