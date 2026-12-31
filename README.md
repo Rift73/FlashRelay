@@ -120,10 +120,11 @@ This source build targets Linux x86-64, SM 12.0, PyTorch CUDA 13.4 commit `45a70
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) identifies both families by the raw schemas above. Regenerate ONNX and engine files from a matching checkpoint. The bundled Windows and Linux Details libraries were rebuilt for W8 without OCAB (32 plugin creators, SM 12.0 + PTX). Denoise adds a 33rd creator, `Six_LumaGuard`. The engine embeds the matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
+The [TensorRT converter](converter/README.md) identifies both families by the raw schemas above. Regenerate ONNX and engine files from a matching checkpoint. The bundled Details (32 creators, SM 12.0 + PTX) and Denoise (33 creators, adding `Six_LumaGuard`) libraries specialize the `576×576` FP16 graph, while the multi-arch `flashrelay_any` library (14 `FR_Any*` creators, SM 8.0/8.6/8.9/12.0 + PTX) adds arbitrary fixed resolutions (`--size WxH`, multiples of 4 `>= 32×32`), Ampere/Ada support for `flashrelay_details`, and overflow-safe BF16 residual-trunk builds (`--precision auto|bf16`). Each engine embeds its matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
+flashrelay-convert model.safetensors --size 720x540
 flashrelay-convert model.safetensors --size 576x576 --test photo.png
 ```
 

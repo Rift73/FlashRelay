@@ -15,17 +15,19 @@ from typing import Any
 from . import UserError, __version__
 from .checkpoint import detect_family, read_state
 from .engine import (
+    MAX_AUX_STREAMS,
     OUTPUT,
     build_engine,
     family_from_manifest,
+    gpu_capability,
     gpu_name,
     gpu_names,
     input_name,
-    MAX_AUX_STREAMS,
+    plugin_family_from_manifest,
 )
 from .image import read_image
 from .onnx_export import STATIC_SIZE, export_onnx, read_manifest
-from .sizes import ALIGNMENT, parse_size, size_text
+from .sizes import ALIGNMENT, MIN_SIDE, check_indexing, parse_size, size_text
 
 CHECKPOINTS = (".safetensors", ".pth")
 FIXED_EXAMPLE = "--size 576x576"
@@ -36,15 +38,23 @@ TensorRT-only ONNX file (--onnx), into a self-contained TensorRT engine with
 FlashRelay's CUDA kernels embedded (--engine), or into both (default).
 
 The ONNX holds FlashRelay's fused TensorRT plugin nodes: only this tool's engine
-build can read it. Both models use the W8 reconstruction with an FP16 Tensor
-Core trunk and FP32 I/O. Denoise adds a final FP32 brightness correction.
+build can read it. Both models use the W8 reconstruction with Tensor Core
+acceleration and FP32 I/O (auto-selecting BF16 residual trunk when checkpoint
+activations exceed FP16's safe range). Denoise adds a final FP32 brightness correction.
 
 <input> is a raw unfused FP32 FlashRelay checkpoint (.safetensors or .pth)
 or an .onnx file written by this tool; from an .onnx file only an engine is built."""
 
 EPILOG = f"""\
 size:
-  FlashRelay TensorRT plugins specialize to fixed 576x576 input ({FIXED_EXAMPLE}).
+  Any fixed WIDTHxHEIGHT with width and height >= {MIN_SIDE} and multiples of {ALIGNMENT}
+  (default: 576x576; e.g. --size 720x540, --size 1280x720, --size 1920x1080).
+
+precision:
+  --precision auto (default) uses FP16 when checkpoint activations fit safely within
+  FP16 bounds, and automatically switches the inter-block residual trunk to BF16
+  (while keeping post-LayerNorm intra-block GEMMs and attention in FP16 Tensor Cores)
+  when activations exceed 16,000.
 
 check:
   After building an engine from a checkpoint, the engine is loaded in a fresh process
@@ -56,8 +66,10 @@ check:
 
 examples:
   flashrelay-convert model.safetensors --size 576x576
+  flashrelay-convert model.safetensors --size 720x540
+  flashrelay-convert model.safetensors --size 720x540 --precision bf16
   flashrelay-convert model.safetensors --size 576x576 --test photo.png
-  flashrelay-convert model_576x576.onnx"""
+  flashrelay-convert model_720x540.onnx"""
 
 
 def output_name(model: str, shape: str, extension: str) -> str:
@@ -65,14 +77,13 @@ def output_name(model: str, shape: str, extension: str) -> str:
 
 
 def model_name(onnx_stem: str) -> str:
-    return re.sub(r"_(dynamic|\d+x\d+)$", "", onnx_stem)
+    return re.sub(r"_(dynamic|\d+x\d+)(_(fp16|bf16))?$", "", onnx_stem)
 
 
 def run_child(
     mode: str, engine: Path, args: argparse.Namespace, source: Path, target: Path, *, raise_on_error: bool = False
 ) -> None:
     env = dict(os.environ)
-    env.setdefault("NVIDIA_TF32_OVERRIDE", "0")
     done = subprocess.run(
         [
             sys.executable,
@@ -103,11 +114,15 @@ def sidecar_contents(
 ) -> dict[str, Any]:
     spec = manifest["specialization"]
     family = family_from_manifest(manifest)
+    plugin_family = plugin_family_from_manifest(manifest)
+    precision = str(spec.get("precision", manifest.get("tail", {}).get("tail_precision", "fp16")))
     return {
         "tool": f"flashrelay-convert {__version__}",
         "model": family,
+        "plugin_family": plugin_family,
         "schema": manifest.get("schema"),
         "backend_revision": manifest.get("backend_revision"),
+        "precision": precision,
         "topology": manifest.get("structure", {}).get("topology")
         or manifest.get("structure", {}).get("wiring"),
         "scale": spec["scale"],
@@ -150,8 +165,8 @@ def self_check(
     free = reference.free_gib()
 
     def acceptable(candidate: tuple[int, int]) -> bool:
-        memory, _ = reference.cost(scale, candidate)
-        return reference.fits(memory, free)
+        memory, seconds = reference.cost(scale, candidate)
+        return reference.fits(memory, free) and seconds <= reference.RANGE_SECONDS
 
     size = reference.check_size(wanted, wanted, acceptable)
     x = reference.check_input(wanted)
@@ -165,11 +180,17 @@ def self_check(
         output = np.load(result)
 
     if size is None:
-        memory, _ = reference.cost(scale, wanted)
-        reason = (
-            f"the model on CPU would need about {memory:.1f} GiB"
-            f" at {size_text(wanted)}, and {free:.1f} GiB of memory is free"
-        )
+        memory, seconds = reference.cost(scale, wanted)
+        if not reference.fits(memory, free):
+            reason = (
+                f"the model on CPU would need about {memory:.1f} GiB"
+                f" at {size_text(wanted)}, and {free:.1f} GiB of memory is free"
+            )
+        else:
+            reason = (
+                f"the CPU FP32 reference at {size_text(wanted)} is estimated at"
+                f" {seconds:.0f} s (budget {reference.RANGE_SECONDS} s)"
+            )
         if not bool(np.isfinite(output).all()):
             return {"passed": False, "compared": False, "failure": "the engine's output is not finite."}
         print(
@@ -213,7 +234,7 @@ def self_check(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="flashrelay-convert",
-        usage="flashrelay-convert <input> [--size 576x576] [options]",
+        usage="flashrelay-convert <input> [--size WxH] [--precision auto|fp16|bf16] [options]",
         description=DESCRIPTION,
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -225,10 +246,18 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("-onnx", "--onnx", action="store_true", help="write the TensorRT-only ONNX")
     what.add_argument("-engine", "--engine", action="store_true", help="build the self-contained TensorRT engine")
 
-    sizes = parser.add_argument_group("size")
+    sizes = parser.add_argument_group("size and precision")
     sizes.add_argument(
         "-size", "--size", type=parse_size, default=STATIC_SIZE, metavar="WxH",
-        help="fixed input size (default and required: 576x576)",
+        help=f"fixed input size, multiples of {ALIGNMENT} >= {MIN_SIDE} (default: 576x576)",
+    )
+    sizes.add_argument(
+        "-precision", "--precision", choices=("auto", "fp16", "bf16"), default="auto",
+        help="residual trunk precision: auto (default), fp16, or bf16",
+    )
+    sizes.add_argument(
+        "-backend", "--backend", choices=("auto", "static", "any"), default="auto",
+        help="plugin backend: auto (default), static (576x576 FP16), or any (multi-arch SM 8.0-12.0+)",
     )
 
     model = parser.add_argument_group("model")
@@ -250,7 +279,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    os.environ.setdefault("NVIDIA_TF32_OVERRIDE", "0")
     parser = build_parser()
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
@@ -285,11 +313,12 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("--test and --no-verify apply to an engine build")
     if from_onnx and args.state_key:
         parser.error("--state-key applies only to a checkpoint input")
-    if args.size != STATIC_SIZE:
-        parser.error(
-            f"FlashRelay TensorRT plugins require fixed {size_text(STATIC_SIZE)} input, "
-            f"got {size_text(args.size)}."
-        )
+    if from_onnx and (args.precision != "auto" or args.backend != "auto"):
+        parser.error("--precision and --backend apply only to a checkpoint input (the .onnx already fixes both)")
+    try:
+        check_indexing("--size", args.size)
+    except ValueError as err:
+        parser.error(str(err))
 
     out_dir = (args.out or args.input.parent).resolve()
     if out_dir.exists() and not out_dir.is_dir():
@@ -300,6 +329,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
     trt_version = ""
     gpu_label = ""
+    gpu_cap = (0, 0)
     if write_engine:
         import tensorrt as trt
 
@@ -311,6 +341,7 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             listed = ", ".join(f"{i}: {n}" for i, n in enumerate(gpus))
             raise UserError(f"--gpu {args.gpu} is out of range (available: {listed}).")
         gpu_label = gpu_name(args.gpu)
+        gpu_cap = gpu_capability(args.gpu)
 
     onnx_bytes: bytes | None = None
     manifest: dict[str, Any]
@@ -338,7 +369,8 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         if img_sz != args.size:
             raise UserError(
                 f"{args.test.name} is {size_text(img_sz)}, but the fixed engine takes only"
-                f" {size_text(args.size)} (resize/crop the image to {size_text(args.size)})."
+                f" {size_text(args.size)} (resize/crop the image to {size_text(args.size)},"
+                f" or build with --size {size_text((img_sz[0], img_sz[1]))})."
             )
 
     shape_tag = size_text(args.size)
@@ -360,13 +392,30 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if not from_onnx:
+        eff_backend = args.backend
+        if (
+            eff_backend == "auto"
+            and write_engine
+            and family == "flashrelay_details"
+            and args.plugin_lib is None
+            and gpu_cap < (12, 0)
+        ):
+            # Static flashrelay_details_trt_plugins targets SM 12.0+; automatically route
+            # SM 8.0-8.9 GPUs (Ampere / Ada) to the multi-arch flashrelay_any plugin library.
+            eff_backend = "any"
         print(f"Exporting ONNX ({shape_tag}) ...", flush=True)
         onnx_bytes, manifest = export_onnx(
             args.input,
             scale=scale,
             size=args.size,
             state_key=args.state_key,
+            precision=args.precision,
+            backend=eff_backend,
         )
+        resolved_prec = manifest["specialization"].get("precision", "fp16")
+        resolved_pf = plugin_family_from_manifest(manifest)
+        if resolved_pf == "flashrelay_any":
+            print(f"Backend: {resolved_pf} ({manifest['backend_revision']}, trunk precision: {resolved_prec})", flush=True)
         if write_onnx:
             onnx_path.write_bytes(onnx_bytes)
             print(f"ONNX: {onnx_path} ({len(onnx_bytes) / 1e6:.2f} MB)")

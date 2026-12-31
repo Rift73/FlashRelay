@@ -12,6 +12,7 @@ SRC_DIR = Path(__file__).resolve().parent / "src"
 _FAMILY_LIB_BASENAMES: dict[str, tuple[str, str]] = {
     "flashrelay_details": ("flashrelay_details_trt_plugins.dll", "libflashrelay_details_trt_plugins.so"),
     "flashrelay_denoise": ("flashrelay_denoise_trt_plugins.dll", "libflashrelay_denoise_trt_plugins.so"),
+    "flashrelay_any": ("flashrelay_any_trt_plugins.dll", "libflashrelay_any_trt_plugins.so"),
 }
 
 

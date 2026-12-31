@@ -1,15 +1,17 @@
 """Build a self-contained TensorRT engine from a FlashRelay TensorRT-only ONNX.
 
-The matching Details or Denoise CUDA library is embedded in the engine via
-`config.plugins_to_serialize`. Load trusted engines with a compatible runtime.
+The matching Details, Denoise, or multi-arch Any-size CUDA library is embedded in
+the engine via `config.plugins_to_serialize`. Load trusted engines with a compatible runtime.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import UserError
 from .onnx_export import INPUT_NAME, OUTPUT_NAME
 from .plugins import plugin_library_path
 
@@ -18,8 +20,12 @@ if TYPE_CHECKING:
 
 WORKSPACE_GIB = 8
 OPTIMIZATION_LEVEL = 5
+ANY_OPTIMIZATION_LEVEL = 3
 MAX_AUX_STREAMS = 0
 OUTPUT = OUTPUT_NAME
+
+_PINNED_LIBS: dict[str, ctypes.CDLL] = {}
+_LOADED_HANDLES: list[Any] = []
 
 
 def family_from_manifest(manifest: dict[str, Any]) -> str:
@@ -27,6 +33,13 @@ def family_from_manifest(manifest: dict[str, Any]) -> str:
     if family not in ("flashrelay_details", "flashrelay_denoise"):
         raise ValueError(f"Unsupported FlashRelay model family: {family!r}")
     return family
+
+
+def plugin_family_from_manifest(manifest: dict[str, Any]) -> str:
+    plugin_family = manifest.get("plugin_family")
+    if plugin_family == "flashrelay_any":
+        return "flashrelay_any"
+    return family_from_manifest(manifest)
 
 
 def input_name(spec: dict[str, Any]) -> str:
@@ -51,7 +64,6 @@ def logger(verbose: bool) -> trt.ILogger:
 
 
 def _set_device(gpu: int) -> None:
-    os.environ.setdefault("NVIDIA_TF32_OVERRIDE", "0")
     try:
         from cuda.bindings import runtime as cudart
 
@@ -84,14 +96,37 @@ def build_engine(
         raise ValueError("Only a dynamic FlashRelay ONNX takes a size profile.")
 
     _set_device(gpu)
-    family = family_from_manifest(manifest)
-    lib_path = plugin_library_path(plugin_lib, family=family)
+    cap = gpu_capability(gpu)
+    plugin_family = plugin_family_from_manifest(manifest)
+    precision = str(spec.get("precision", "fp16"))
+    if plugin_family == "flashrelay_details" and plugin_lib is None and cap < (12, 0):
+        raise UserError(
+            f"This static 576x576 flashrelay_details ONNX targets SM 12.0+ (GPU {gpu} is SM {cap[0]}.{cap[1]}). "
+            "Build directly from the .safetensors/.pth checkpoint (or re-export ONNX with --backend any) "
+            "to use the multi-arch SM 8.0-12.0+ plugin library."
+        )
+    if plugin_family == "flashrelay_any" and cap < (8, 0):
+        raise UserError(
+            f"The arbitrary-size / BF16 FlashRelay backend requires NVIDIA Ampere (SM 8.0) or newer "
+            f"(GPU {gpu} is SM {cap[0]}.{cap[1]})."
+        )
+    if precision == "bf16" and cap < (8, 0):
+        raise UserError(f"BF16 precision requires SM 8.0+ (GPU {gpu} is SM {cap[0]}.{cap[1]}).")
+
+    lib_path = plugin_library_path(plugin_lib, family=plugin_family)
+    lib_str = str(lib_path)
+    # Pin the native plugin library in the OS loader so Python shutdown never unloads
+    # it before TensorRT's C++ IPluginV3 / INetworkDefinition objects are destroyed.
+    if lib_str not in _PINNED_LIBS:
+        _PINNED_LIBS[lib_str] = ctypes.CDLL(lib_str)
 
     log = logger(verbose)
     builder = trt.Builder(log)
     reg = builder.get_plugin_registry()
-    if reg.load_library(str(lib_path)) is None:
+    handle = reg.load_library(lib_str)
+    if handle is None:
         raise RuntimeError(f"TensorRT could not load plugin library: {lib_path}")
+    _LOADED_HANDLES.append(handle)
 
     network_flags = (
         1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
@@ -120,12 +155,14 @@ def build_engine(
             )
 
     config = builder.create_builder_config()
-    config.builder_optimization_level = OPTIMIZATION_LEVEL
+    config.builder_optimization_level = (
+        ANY_OPTIMIZATION_LEVEL if plugin_family == "flashrelay_any" else OPTIMIZATION_LEVEL
+    )
     config.max_aux_streams = MAX_AUX_STREAMS
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, WORKSPACE_GIB << 30)
-    if hasattr(trt.BuilderFlag, "DIRECT_IO"):
+    if hasattr(trt.BuilderFlag, "DIRECT_IO") and plugin_family != "flashrelay_any":
         config.set_flag(trt.BuilderFlag.DIRECT_IO)
-    config.plugins_to_serialize = [str(lib_path)]
+    config.plugins_to_serialize = [lib_str]
 
     image = network.get_input(0)
     image.name = input_name(spec)
@@ -175,3 +212,19 @@ def gpu_name(gpu: int) -> str:
         import torch
 
         return str(torch.cuda.get_device_name(gpu))
+
+
+def gpu_capability(gpu: int) -> tuple[int, int]:
+    """Return `(major, minor)` CUDA compute capability for `gpu`."""
+    try:
+        from cuda.bindings import runtime as cudart
+
+        error, props = cudart.cudaGetDeviceProperties(gpu)
+        if error != cudart.cudaError_t.cudaSuccess:
+            raise RuntimeError(f"GPU {gpu} cannot be read: {error}")
+        return int(props.major), int(props.minor)
+    except ImportError:
+        import torch
+
+        cap = torch.cuda.get_device_capability(gpu)
+        return int(cap[0]), int(cap[1])

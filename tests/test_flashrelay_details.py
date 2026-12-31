@@ -117,3 +117,65 @@ class DenoiseTests(unittest.TestCase):
         self.assertEqual(manifest["schema"], [-6, 5, 8, 0, 0, 128, 12])
         ops = [node.op_type for node in onnx.load_from_string(data).graph.node]
         self.assertEqual(ops[-2:], ["Six_PlusFuse59", "Six_LumaGuard"])
+
+
+class ArbitrarySizeAndPrecisionTests(unittest.TestCase):
+    def test_arbitrary_size_exports_for_details_and_denoise(self):
+        from converter.flashrelay_convert.cli import build_parser
+
+        parser = build_parser()
+        parsed = parser.parse_args(["model.safetensors", "--size", "720x540", "--precision", "bf16"])
+        self.assertEqual(parsed.size, (540, 720))
+        self.assertEqual(parsed.precision, "bf16")
+
+        with tempfile.TemporaryDirectory() as folder:
+            det_path = Path(folder, "details.safetensors")
+            den_path = Path(folder, "denoise.safetensors")
+            save_file(flashrelay_details().state_dict(), str(det_path))
+            initialize(det_path, den_path)
+
+            det_onnx, det_manifest = export_onnx(det_path, size=(540, 720), precision="bf16")
+            checked_det = read_manifest(det_onnx)
+            self.assertEqual(checked_det, det_manifest)
+            self.assertEqual(checked_det["plugin_family"], "flashrelay_any")
+            self.assertEqual(checked_det["backend_revision"], "details-any-w8-1")
+            self.assertEqual(checked_det["specialization"]["height"], 540)
+            self.assertEqual(checked_det["specialization"]["width"], 720)
+            self.assertEqual(checked_det["specialization"]["precision"], "bf16")
+            det_proto = onnx.load_from_string(det_onnx)
+            det_ops = [n.op_type for n in det_proto.graph.node]
+            self.assertEqual(det_ops.count("FR_AnyStdBlock"), 39)
+            self.assertEqual(det_ops.count("FR_AnyIetAttention"), 9)
+            self.assertEqual(det_ops.count("FR_AnyIetPostFFN"), 9)
+            self.assertEqual(det_ops.count("FR_AnySixDenseAdd"), 5)
+            self.assertEqual(det_ops[-1], "FR_AnyPlusFuse59")
+
+            den_onnx, _ = export_onnx(den_path, size=(64, 96), precision="fp16")
+            checked_den = read_manifest(den_onnx)
+            self.assertEqual(checked_den["family"], "flashrelay_denoise")
+            self.assertEqual(checked_den["backend_revision"], "denoise-any-w8-1")
+            self.assertEqual(checked_den["specialization"]["precision"], "fp16")
+            den_proto = onnx.load_from_string(den_onnx)
+            den_ops = [n.op_type for n in den_proto.graph.node]
+            self.assertEqual(den_ops[-2:], ["FR_AnyPlusFuse59", "FR_AnyLumaGuard"])
+
+            # Tampering with node attributes invalidates the manifest topology hash.
+            den_proto.graph.node[0].name = "tampered_node_name"
+            with self.assertRaises(UserError):
+                read_manifest(den_proto.SerializeToString())
+
+    def test_auto_precision_switches_to_bf16_when_activations_exceed_fp16_limit(self):
+        model = flashrelay_details()
+        state = model.state_dict()
+        # Inflate conv_after bias so activations exceed the 16,000 FP16 threshold while remaining finite.
+        state["conv_after.bias"] = torch.full_like(state["conv_after.bias"], 20000.0)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder, "high_act.safetensors")
+            save_file(state, str(path))
+            with self.assertRaises(UserError):
+                export_onnx(path, size=(576, 576), precision="fp16")
+            auto_onnx, auto_manifest = export_onnx(path, size=(576, 576), precision="auto")
+            self.assertEqual(auto_manifest["plugin_family"], "flashrelay_any")
+            self.assertEqual(auto_manifest["specialization"]["precision"], "bf16")
+            self.assertEqual(read_manifest(auto_onnx)["specialization"]["precision"], "bf16")
+
