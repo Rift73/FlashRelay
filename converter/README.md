@@ -13,9 +13,11 @@ After every checkpoint build, the converter automatically loads the finished `.e
 ## Requirements
 
 - **OS:** Windows 10/11 (64-bit, Visual C++ 2015–2022 Redistributable) or Linux / WSL2 (`x86_64`, `glibc >= 2.34`).
-- **GPU:** NVIDIA RTX 50-series / Blackwell (`SM 12.0`) for `flashrelay_details` (`SM 12.0 + PTX`), and NVIDIA `SM 7.5–12.0 + PTX` (Turing through Blackwell) for `flashrelay_denoise`.
+- **GPU:**
+  - **Arbitrary sizes (`--size WxH`), BF16 residual trunk (`--precision bf16` / `auto`), and `flashrelay_details` on Ampere/Ada:** NVIDIA `SM 8.0–12.0 + PTX` (RTX 30-series, RTX 40-series, RTX 50-series, A100/L40S) via `flashrelay_any_trt_plugins`.
+  - **Specialized static `576×576` FP16 graph:** NVIDIA `SM 12.0 + PTX` for `flashrelay_details_trt_plugins`, and `SM 7.5–12.0 + PTX` for `flashrelay_denoise_trt_plugins`.
 - **Python:** 64-bit Python 3.12, 3.13, or 3.14.
-- **No compiler needed:** `flashrelay_convert/plugins/bin/` includes Windows and Linux libraries for Details (32 creators) and Denoise (33 creators). You do not need Visual Studio, GCC, or the CUDA Toolkit to convert models.
+- **No Triton or compiler needed on Windows:** `flashrelay_convert/plugins/bin/` ships prebuilt pure-CUDA libraries (`details`, `denoise`, and `any`; on Linux, `libflashrelay_any_trt_plugins.so` can be built in one command with `build_plugins.py --family any`).
 
 ---
 
@@ -47,14 +49,17 @@ Running the installer again with another version switches the TensorRT version i
 
 ```text
 flashrelay-convert model.safetensors --size 576x576
+flashrelay-convert model.safetensors --size 720x540
+flashrelay-convert model.safetensors --size 720x540 --precision bf16
 flashrelay-convert model.safetensors --size 576x576 --test photo.png
-flashrelay-convert model_576x576.onnx
+flashrelay-convert model_720x540.onnx
 flashrelay-convert -help
 ```
 
-### Input size
+### Input size and precision
 
-FlashRelay's fused TensorRT plugins specialize to fixed **`576×576`** input (`1152×1152` output). Passing `--size 576x576` is optional (it is the default).
+- **Input size (`--size WxH`):** Defaults to `576x576` (`1152×1152` output). Any fixed `WIDTHxHEIGHT` where both dimensions are at least `32` and multiples of `4` (such as `720x540`, `1280x720`, or `1920x1080`) is supported for single-pass seam-free inference via `flashrelay_any_trt_plugins`.
+- **Precision (`--precision auto|fp16|bf16`):** `auto` (default) uses FP16 when checkpoint activations fit within FP16's safe `16,000` range, and automatically upgrades the inter-block residual trunk to **BF16** (while keeping post-LayerNorm intra-block GEMMs and attention on FP16 Tensor Cores) when a checkpoint exceeds `16,000`.
 
 ### All options
 
@@ -63,10 +68,12 @@ FlashRelay's fused TensorRT plugins specialize to fixed **`576×576`** input (`1
 | `<input>` | Raw unfused FP32 FlashRelay checkpoint (`.safetensors` or `.pth`) or an `.onnx` file exported by this tool |
 | `--onnx` | Write only the TensorRT-only `.onnx` graph |
 | `--engine` | Build only the self-contained `.engine` file (omit both flags to write both) |
-| `--size WxH` | Fixed input size (default and required: `576x576`) |
+| `--size WxH` | Fixed input size, multiples of `4` `>= 32x32` (default: `576x576`) |
+| `--precision {auto,fp16,bf16}` | Residual trunk precision: `auto` (default), `fp16`, or `bf16` |
+| `--backend {auto,static,any}` | Plugin backend: `auto` (default), `static` (`576x576` FP16), or `any` (`SM 8.0–12.0+` arbitrary size & BF16/FP16) |
 | `--state-key KEY` | Dictionary key inside a `.pth` file (default: auto-detects `params_ema`, `params`, `state_dict`, or `model`) |
 | `--out FOLDER` | Output folder (default: same folder as `<input>`) |
-| `--test IMAGE` | Upscale a `576×576` `IMAGE` with the new engine, save a PNG beside it, and print inference time |
+| `--test IMAGE` | Upscale an `IMAGE` matching `--size` with the new engine, save a PNG beside it, and print inference time |
 | `--no-verify` | Skip the post-build PyTorch FP32 accuracy check |
 | `--overwrite` | Overwrite existing outputs from a previous run |
 | `--gpu INDEX` | NVIDIA GPU index (default `0`) |
@@ -99,6 +106,7 @@ FlashRelay ships dedicated pure-CUDA `IPluginV3` plugin libraries under [`flashr
 
 - **`details/`** (`flashrelay_details_trt_plugins.dll`, `libflashrelay_details_trt_plugins.so`, SM 12.0 + PTX, **33 CUDA units**, **32 creators**): W8 entry and trunk blocks, routed attention, channel-gated edge convolutions, pixel attention and the combined 59-channel HR readout. Both bundled binaries were rebuilt with CUDA 13.4.92 and TensorRT 11.4.0.106 headers, without the five obsolete creators.
 - **`denoise/`** (`flashrelay_denoise_trt_plugins.dll`, `libflashrelay_denoise_trt_plugins.so`, SM 7.5/8.0/8.6/8.9/12.0 + PTX, **34 CUDA units**, **33 creators**): the shared W8 sources plus `Six_LumaGuard`. This last plugin consumes the LR image, the RGB prediction from `Six_PlusFuse59` and two FP32 strength values. It keeps the luma correction in FP32.
+- **`any/`** (`flashrelay_any_trt_plugins.dll`, `libflashrelay_any_trt_plugins.so`, SM 8.0/8.6/8.9/12.0 + PTX, **14 `FR_Any*` creators**): arbitrary fixed resolutions (`--size WxH`, multiples of 4 `>= 32×32`), multi-arch Ampere/Ada/Blackwell support for both `flashrelay_details` and `flashrelay_denoise` (including arbitrary-size FP32 `FR_AnyLumaGuard`), L2 horizontal band scheduling, and BF16/FP16 residual-trunk precision with FP16 Tensor Core intra-block GEMMs and attention.
 
 In both families, the five dense exits concatenate 7, 6, 7, 6 and 7 block outputs, respectively, along the NHWC channel axis (`Concat`, axis 3). Each applies `MatMul` with the transposed linear weight, adds the bias and the last block output, then feeds `Six_ConvGate`. The projection uses ordinary channel order, not a packed joint FFN layout.
 
@@ -112,13 +120,14 @@ Rebuilding requires `nvcc` (CUDA 12.8+ or 13.x), TensorRT 11.x headers (`NvInfer
 python flashrelay_convert/plugins/src/build_plugins.py --family all --audit
 python flashrelay_convert/plugins/src/build_plugins.py --family details --audit
 python flashrelay_convert/plugins/src/build_plugins.py --family denoise --audit
+python flashrelay_convert/plugins/src/build_plugins.py --family any --audit
 ```
 
 ---
 
 ## Limits
 
-- Input is fixed at `1×3×576×576` and output at `1×3×1152×1152`, both FP32. See the hardware requirements above for the GPU targets for each family.
+- Input is fixed per engine (`1×3×H×W`, multiples of `4` `>= 32×32`, default `576×576`) and output is `1×3×2H×2W`, both FP32. See the hardware requirements above for the GPU targets for each plugin library.
 - Requires a raw unfused FP32 training checkpoint; export-folded checkpoints cannot be converted directly.
 
 ## License

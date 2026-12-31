@@ -43,8 +43,14 @@ def main() -> None:
         except metadata.PackageNotFoundError:
             pass
 
-    for family, expected in (("flashrelay_details", 32), ("flashrelay_denoise", 33)):
-        lib_path = plugin_library_path(family=family)
+    for family, expected in (("flashrelay_details", 32), ("flashrelay_denoise", 33), ("flashrelay_any", 14)):
+        try:
+            lib_path = plugin_library_path(family=family)
+        except FileNotFoundError as err:
+            if family == "flashrelay_any":
+                print(f"FlashRelay CUDA plugins (optional until built on this OS): {err}")
+                continue
+            raise
         nb_creators = count_exported_creators(lib_path)
         if nb_creators != expected:
             raise SystemExit(
