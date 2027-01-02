@@ -19,7 +19,7 @@ from onnx import helper as oh, numpy_helper as nh
 import torch
 from torch import Tensor
 
-from . import UserError
+from . import FP16RangeError, UserError
 from .vendor import flashrelay_arch as arch
 
 MANIFEST_KEY = "flashrelay.tensorrt.export"
@@ -125,17 +125,37 @@ def _qk_half_fits(
     return 1 if worst < limit else 0
 
 
-def _hr59(model) -> Tensor:
+def _pv_half_fits(
+    w_v: Tensor,
+    b_v: Tensor,
+    g_ln: Tensor,
+    off_ln: Tensor,
+    chunk_keys: int = 64,
+    limit: float = 50000.0,
+) -> int:
+    """Rigorous worst-case upper bound on FP16 P@V chunk sums after folded LayerNorm."""
+    c_in = float(w_v.shape[1])
+    sqrt_c = math.sqrt(c_in)
+    wd, bd, gd, od = w_v.detach().double(), b_v.detach().double(), g_ln.detach().double(), off_ln.detach().double()
+    m = wd * gd
+    m = m - m.mean(dim=1, keepdim=True)
+    ctr = wd @ od + bd
+    v_bound = sqrt_c * m.norm(dim=1) + ctr.abs()
+    worst = float(chunk_keys) * float(v_bound.max().item())
+    return 1 if worst < limit else 0
+
+
+def _pack_hr27_f32(model) -> Tensor:
     """Re-index a cross-correlation, without folding residuals or changing coefficients.
 
     An LR cell contributes to HR coordinates -1..2 on both axes. For each
     output phase, the source cell is either local or the adjacent cell on
     that phase's side. Each half4 is one input channel's four PS2 phases.
     """
-    w = torch.cat((model.hr_refine.weight, model.plus.hr.weight), 1).half().numpy()
+    w = torch.cat((model.hr_refine.weight, model.plus.hr.weight), 1).detach().float().cpu().numpy()
     # Physical LR channel 3 is padding between RGB and t_prime.
-    idx = np.r_[0:3, 4:60]
-    packed = np.zeros((15, 6, 8, 4, 4), dtype=np.float16)
+    idx = np.r_[0:3, 4:28]
+    packed = np.zeros((7, 6, 8, 4, 4), dtype=np.float32)
     for py, px, ny, nx, iy, ix in np.ndindex(2, 2, 2, 2, 2, 2):
         ky = 1 + iy - py + 2 * ny * (2 * py - 1)
         kx = 1 + ix - px + 2 * nx * (2 * px - 1)
@@ -145,7 +165,7 @@ def _hr59(model) -> Tensor:
                 packed[idx // 4, 2 * color + ny, col, idx % 4, 2 * iy + ix] = w[
                     color, :, ky, kx
                 ]
-    return torch.from_numpy(packed.reshape(15, 6, 32, 4))
+    return torch.from_numpy(packed.reshape(7, 6, 32, 4))
 
 
 def _stem(weight: Tensor) -> Tensor:
@@ -278,9 +298,13 @@ class _Graph:
                     pk,
                     heads,
                 ):
-                    raise UserError(
+                    raise FP16RangeError(
                         "Attention bounds exceed this FP16 engine's safe range."
                     )
+        if not _pv_half_fits(w[192:320], bias[192:320], b.norm1.weight, b.norm1.bias):
+            raise FP16RangeError(
+                "Attention V bounds exceed this FP16 engine's safe P@V range."
+            )
         duo = half and role is None
 
         attrs = dict(
@@ -346,13 +370,16 @@ class _Graph:
             if group.mid_conv is not None and i + 1 == group.mid_idx:
                 x = self.op("FR312_Residual128", x, x, *_packed_conv(group.mid_conv))
                 rev = 0
-                x = self.nhwc(self.nchw(x))
         m = group.six
-        # Taps and the residual are ordinary NHWC. Keep the linear projection
-        # in channel order, without the old joint FFN plugin's MMA packing.
-        history = self.op("Concat", *taps, axis=3)
-        dense = self.op("MatMul", history, m.dense.weight.T.half())
-        z = self.op("Add", x, self.op("Add", dense, m.dense.bias.half()))
+        depth = len(taps)
+        weight = (
+            m.dense.weight[_mma(128)]
+            .reshape(128, 4 * depth, 32)
+            .permute(1, 0, 2)
+            .contiguous()
+            .half()
+        )
+        z = self.op(f"Six_Dense{depth}", *taps, x, weight, m.dense.bias.half())
         conv, weight = self.op(
             "Six_ConvGate",
             z,
@@ -384,7 +411,7 @@ class _Graph:
             *_cross(m.cross_g2),
         )
         side2 = op("Six_GeluResidual128", side, *_packed_conv(m.cross_g2.conv_s))
-        side = self.nhwc(self.nchw(side2))
+        side = side2
         state2 = op("FR_ReverseProjAdd", side, *_pair(m.rev_proj_g2), state, mode=1)
         state = self.group(3, state2, m.groups[3], m.plus)
         state = self.group(4, state, m.groups[4], m.plus)
@@ -400,7 +427,6 @@ class _Graph:
         side = op("FR_SpatialFFNAddPacked", y, *_ffn_end(f), side)
         side = op("Six_CrossB", state, *_cross(m.cross_g4), side)
         side = op("Six_GeluResidual128", side, *_packed_conv(m.cross_g4.conv_s))
-        side = self.nhwc(self.nchw(side))
         state = op("FR_ReverseProjAdd", side, *_pair(m.rev_proj_g4), state, mode=1)
         dk, dv, pool, read, gate = m.atd_g4.effective_params()
         state = op(
@@ -445,7 +471,7 @@ class _Graph:
             sub_mode=1,
         )
         x = op("FR312_Residual128", x, x, *_packed_conv(m.conv_g5))
-        final = self.nhwc(self.nchw(x))
+        final = x
         side = op("Six_CrossB", final, *_cross(m.cross_g5), side)
         body = op("FR312_Residual128", x, first, *_packed_conv(m.conv_after))
         self.tail(m, body, side, full, state2, side2, final)
@@ -513,18 +539,11 @@ class _Graph:
             torch.nn.functional.pad(w[:, :, 0, 0], (0, 4, 0, 4)),
             torch.nn.functional.pad(b, (0, 4)),
         )
-        base = self.nchw(op("Six_Prime32", act, private))
+        u = op("Six_Prime32", act, private)
+        base = self.nchw(u)
         out = self.conv(base, m.plus.project)
         out = op("Mul", out, op("Sigmoid", self.conv(out, m.plus.project_pa.pa_conv)))
-        up = m.plus.up
-        t = self.conv(self.nchw(body), up[0])
-        t = self.conv(op("Gelu", t, approximate="none"), up[2])
-        t = op("Mul", t, op("Sigmoid", self.conv(t, up[3].pa_conv)))
-        t = self.conv(op("DepthToSpace", t, blocksize=2, mode="CRD"), up[5])
-        u, v, t = self.nhwc(base), self.nhwc(out), self.nhwc(t)
-        w, b = _projection(up[6].pa_conv)
-        t = op("Six_PlainPA128", t, w[:, :, 0, 0], b)
-        raw = op("Six_PlusFuse59", INPUT, rgb, u, v, t, _hr59(m))
+        raw = op("Six_PlusFuse27", INPUT, rgb, u, self.nhwc(out), _pack_hr27_f32(m).half())
         if m.luma_guard is not None:
             op("Six_LumaGuard", INPUT, raw, m.luma_guard.strength.float())
         self.nodes[-1].output[0] = OUTPUT
@@ -556,12 +575,12 @@ _SPEC = dict(
 # Only the learnt readout coefficient and the initializer bytes vary by model.
 _FAMILIES = {
     "flashrelay_details": (
-        arch.FlashRelayDetails, "details-six-w8-2",
-        "b8d7c849944b671dfa951ebb24e117401c69e14479a4fe254e144d37c6ed4f46",
+        arch.FlashRelayDetails, "details-six-w8-4",
+        "7d4fb107b4fb379c9cf19ed63fa463eaf538e4a9dd6cb897a0682a81773a1809",
     ),
     "flashrelay_denoise": (
-        arch.FlashRelayDenoise, "denoise-six-w8-1",
-        "02c04e0469d664826a867419ec141d87333e175442e8194956dc54b665c62fb9",
+        arch.FlashRelayDenoise, "denoise-six-w8-3",
+        "4cf558f3166cccb2d9e5b1965b85058bf31ea0a0045488e760f0d2ab86f514aa",
     ),
 }
 
@@ -604,7 +623,7 @@ def _check_range(model):
     def record(key, x):
         peak = float(x.float().abs().max())
         if not math.isfinite(peak) or peak > 16000:
-            raise UserError(f"Unsafe FP16 activation at {key}: {peak}")
+            raise FP16RangeError(f"Unsafe FP16 activation at {key}: {peak}")
         peaks[key] = max(peaks.get(key, 0.0), peak)
 
     def watch(key):
@@ -679,7 +698,7 @@ def export_onnx(checkpoint: Path, state, scale, size, family: str):
     cls, revision, expected = _FAMILIES[family]
     if scale != 2 or size != SIZE:
         raise UserError("FlashRelay W8 TensorRT export requires static 2x, 576x576 input.")
-    source_schema = state["_flashrelay_schema"].tolist()
+    source_schema = list(cls._schema)
     try:
         net = cls.from_state_dict(state).eval()
         model = _fold(net)

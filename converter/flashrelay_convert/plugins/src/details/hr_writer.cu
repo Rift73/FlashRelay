@@ -101,7 +101,7 @@ __device__ __forceinline__ void accumulate(
 
 __device__ __forceinline__ void project(Partial& sm, int bx, int by,
         uint2 const* rgb, uint2 const* t, uint2 const* proj,
-        uint2 const* up, uint2 const* weights) {
+        uint2 const* weights) {
     int const lane = threadIdx.x & 31;
     int const row = (threadIdx.x >> 5) * Rows + (lane >> 2);
     int const phase = lane & 3;
@@ -119,7 +119,6 @@ __device__ __forceinline__ void project(Partial& sm, int bx, int by,
     accumulate<1, 0>(acc, rgb, pixel, weights);
     accumulate<2, 1>(acc, t, pixel, weights);
     accumulate<4, 3>(acc, proj, pixel, weights);
-    accumulate<8, 7>(acc, up, pixel, weights);
 
     #pragma unroll
     for (int i = 0; i < 3; ++i) {
@@ -137,15 +136,15 @@ __device__ __forceinline__ void project(Partial& sm, int bx, int by,
 }
 
 __global__ __launch_bounds__(Threads, 2)
-void plus_fuse59(float const* __restrict__ input, uint2 const* __restrict__ rgb,
+void plus_fuse27(float const* __restrict__ input, uint2 const* __restrict__ rgb,
         uint2 const* __restrict__ t, uint2 const* __restrict__ proj,
-        uint2 const* __restrict__ up, uint2 const* __restrict__ weights,
+        uint2 const* __restrict__ weights,
         float* __restrict__ output) {
     __shared__ Scratch buf;
     __shared__ half corr[3][Threads][4];
     int const tid = threadIdx.x;
     int const bx = blockIdx.x * TW, by = blockIdx.y * TH;
-    project(buf.partial, bx, by, rgb, t, proj, up, weights);
+    project(buf.partial, bx, by, rgb, t, proj, weights);
     __syncthreads();
 
     // A four-lane group gathers one pixel. No neighboring CTA is read.
@@ -211,8 +210,8 @@ void plus_fuse59(float const* __restrict__ input, uint2 const* __restrict__ rgb,
     }
 }
 
-constexpr char kName[] = "Six_PlusFuse59";
-constexpr int kInputs = 6;
+constexpr char kName[] = "Six_PlusFuse27";
+constexpr int kInputs = 5;
 struct Shape {
     DataType type;
     int d[4];
@@ -229,8 +228,7 @@ constexpr Shape slots[kInputs+1] = {
     {DataType::kHALF, {1,N,N,16}},
     {DataType::kHALF, {1,N,N,32}},
     {DataType::kHALF, {1,N,N,64}},
-    {DataType::kHALF, {1,N,N,128}},
-    {DataType::kHALF, {15,6,32,4}},
+    {DataType::kHALF, {7,6,32,4}},
     {DataType::kFLOAT,{1,3,2*N,2*N}}
 };
 
@@ -287,10 +285,10 @@ public:
         if(!out || !in || onShapeChange(d,kInputs,od,getNbOutputs())) return 1;
         for(int p=0;p<kInputs;p++) if(!in[p]) return 1;
         if (!out[0]) return 1;
-        plus_fuse59<<<dim3(N/TW,N/TH),Threads,0,s>>>(
+        plus_fuse27<<<dim3(N/TW,N/TH),Threads,0,s>>>(
             static_cast<float const*>(in[0]), static_cast<uint2 const*>(in[1]),
             static_cast<uint2 const*>(in[2]), static_cast<uint2 const*>(in[3]),
-            static_cast<uint2 const*>(in[4]), static_cast<uint2 const*>(in[5]),
+            static_cast<uint2 const*>(in[4]),
             static_cast<float*>(out[0]));
         return cudaPeekAtLastError() == cudaSuccess ? 0 : 1;
     }

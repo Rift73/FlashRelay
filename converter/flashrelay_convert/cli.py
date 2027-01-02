@@ -393,16 +393,6 @@ def convert(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
     if not from_onnx:
         eff_backend = args.backend
-        if (
-            eff_backend == "auto"
-            and write_engine
-            and family == "flashrelay_details"
-            and args.plugin_lib is None
-            and gpu_cap < (12, 0)
-        ):
-            # Static flashrelay_details_trt_plugins targets SM 12.0+; automatically route
-            # SM 8.0-8.9 GPUs (Ampere / Ada) to the multi-arch flashrelay_any plugin library.
-            eff_backend = "any"
         print(f"Exporting ONNX ({shape_tag}) ...", flush=True)
         onnx_bytes, manifest = export_onnx(
             args.input,

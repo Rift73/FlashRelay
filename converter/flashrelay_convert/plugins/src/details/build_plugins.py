@@ -1,7 +1,7 @@
 """Build the two-platform FlashRelay W8 TensorRT IPluginV3 library.
 
 The entry and trunk blocks use different parameter layouts. Keep both specializations;
-the static 576x576 graph uses 32 common creators and a Denoise-only readout. Registry and the per-pixel,
+the static 576x576 graph uses 33 common creators and a Denoise-only readout. Registry and the per-pixel,
 projection and exit units in NO_FAST_MATH_SOURCES use their original IEEE math flags.
 """
 
@@ -49,7 +49,6 @@ SOURCES = (
     "conv_cross.cu",
     "hr_writer.cu",
     "hr_prime.cu",
-    "pixel_attention.cu",
     "tail_attention.cu",
     "fr_plugin_registry.cu",
 )
@@ -62,7 +61,6 @@ NO_FAST_MATH_SOURCES = frozenset({
     "residual.cu",
     "hr_writer.cu",
     "hr_prime.cu",
-    "pixel_attention.cu",
     "tail_attention.cu",
     "fr_plugin_registry.cu",
 })
@@ -167,7 +165,7 @@ def main(*, denoise: bool = False) -> None:
     ap = argparse.ArgumentParser(description="Build unified FlashRelay pure-CUDA TensorRT IPluginV3 library")
     ap.add_argument("--trt-include", default=None, help="Directory containing NvInfer.h / NvInferRuntimePlugin.h")
     ap.add_argument("--nvcc", default=None, help="Path to nvcc")
-    ap.add_argument("--arches", default="75,80,86,89,120" if denoise else "120", help="Comma-separated SM targets")
+    ap.add_argument("--arches", default="75,80,86,89,120" if denoise else "80,86,89,120", help="Comma-separated SM targets")
     ap.add_argument("--no-ptx", action="store_true", help="Omit PTX fallback for highest arch")
     ap.add_argument("--out", default=None, help="Output .dll / .so path")
     ap.add_argument("--jobs", type=int, default=4, help="Parallel nvcc compilation workers")
@@ -195,7 +193,10 @@ def main(*, denoise: bool = False) -> None:
         for sm in arches:
             gencodes += ["-gencode", f"arch=compute_{sm},code=sm_{sm}"]
         if not args.no_ptx and arches:
+            # Emit both a baseline PTX (for intervening major archs like SM 9.x) and top-arch PTX.
             top = arches[-1]
+            if len(arches) > 1 and "80" in arches and top != "80":
+                gencodes += ["-gencode", "arch=compute_80,code=compute_80"]
             gencodes += ["-gencode", f"arch=compute_{top},code=compute_{top}"]
 
     t0 = time.time()

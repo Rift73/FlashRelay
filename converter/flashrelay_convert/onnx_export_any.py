@@ -1,7 +1,7 @@
 """Arbitrary-size, multi-arch (SM 8.0–12.0+), BF16/FP16 W8 Details and Denoise ONNX export.
 
 Emits a self-describing TensorRT-plugin ONNX graph targeting `flashrelay_any_trt_plugins`
-(14 zero-spill pure-CUDA `IPluginV3` creators, zero Triton dependency). Keeping the inter-block
+(16 zero-spill pure-CUDA `IPluginV3` creators, zero Triton dependency). Keeping the inter-block
 residual trunk in BF16 (`precision="bf16"`) eliminates FP16 overflow on high-activation
 checkpoints while running post-LayerNorm intra-block GEMMs and attention on FP16 Tensor Cores.
 """
@@ -21,30 +21,34 @@ from onnx import TensorProto, helper as oh, numpy_helper as nh
 import torch
 from torch import Tensor
 
-from . import UserError
-from .onnx_export_details import INPUT, MANIFEST_KEY, OUTPUT, _fold
+from . import FP16RangeError, UserError
+from .onnx_export_details import INPUT, MANIFEST_KEY, OUTPUT, _fold, _pack_hr27_f32, _pv_half_fits
 from .sizes import ALIGNMENT, check_indexing, parse_size, size_text
 from .vendor import flashrelay_arch as arch
 
 ANY_PLUGIN_FAMILY = "flashrelay_any"
 ANY_REVISIONS: dict[str, tuple[type, str]] = {
-    "flashrelay_details": (arch.FlashRelayDetails, "details-any-w8-1"),
-    "flashrelay_denoise": (arch.FlashRelayDenoise, "denoise-any-w8-1"),
+    "flashrelay_details": (arch.FlashRelayDetails, "details-any-w8-3"),
+    "flashrelay_denoise": (arch.FlashRelayDenoise, "denoise-any-w8-3"),
 }
 
 
-def _far_qk_half_fits(blk: Any, limit: float = 16000.0) -> int:
+def _qk_group_half_fits(
+    blk: Any,
+    start_ch: int,
+    n_heads: int,
+    pq: Tensor,
+    pk: Tensor,
+    limit: float = 16000.0,
+) -> int:
     """Rigorous spectral upper bound on scaled FP16 Q@K^T logits (incl. both k=16 MMA halves)."""
-    if blk.n_far == 0:
+    if n_heads <= 0:
         return 1
-    start = blk.n_near * 24
-    nh_far = blk.n_far
-    q_sl = slice(start, start + 24 * nh_far)
-    k_sl = slice(96 + start, 96 + start + 24 * nh_far)
+    q_sl = slice(start_ch, start_ch + 24 * n_heads)
+    k_sl = slice(96 + start_ch, 96 + start_ch + 24 * n_heads)
     w_q, b_q = blk.qkvg.weight[q_sl], blk.qkvg.bias[q_sl]
     w_k, b_k = blk.qkvg.weight[k_sl], blk.qkvg.bias[k_sl]
     g_ln, o_ln = blk.norm1.weight, blk.norm1.bias
-    pq, pk = blk.far_pos.factors_rect(32, 32)
     c_in = float(w_q.shape[1])
     sqrt_c = math.sqrt(c_in)
     log2e_inv_sqrt24 = 1.4426950408889634 / math.sqrt(24.0)
@@ -54,13 +58,13 @@ def _far_qk_half_fits(blk: Any, limit: float = 16000.0) -> int:
         m = wd * gd
         m = m - m.mean(dim=1, keepdim=True)
         ctr = wd @ od + bd
-        return m.view(nh_far, 24, -1), ctr.view(nh_far, 24)
+        return m.view(n_heads, 24, -1), ctr.view(n_heads, 24)
 
     mq, cq = _prep(w_q, b_q)
     mk, ck = _prep(w_k, b_k)
     pqd, pkd = pq.detach().double(), pk.detach().double()
     worst = 0.0
-    for h in range(nh_far):
+    for h in range(n_heads):
         pos_b = float((pqd[h].abs().max(dim=0).values * pkd[h].abs().max(dim=0).values).sum().item())
         for sl in (slice(0, 24), slice(0, 16), slice(16, 24)):
             mqs, mks = mq[h, sl], mk[h, sl]
@@ -78,18 +82,16 @@ def _far_qk_half_fits(blk: Any, limit: float = 16000.0) -> int:
     return 1 if worst < limit else 0
 
 
-def _pack_hr59_f32(model: Any) -> Tensor:
-    w = torch.cat((model.hr_refine.weight.detach(), model.plus.hr.weight.detach()), dim=1).float().cpu().numpy()
-    idx = np.r_[0:3, 4:60]
-    packed = np.zeros((15, 6, 8, 4, 4), dtype=np.float32)
-    for py, px, ny, nx, iy, ix in np.ndindex(2, 2, 2, 2, 2, 2):
-        ky = 1 + iy - py + 2 * ny * (2 * py - 1)
-        kx = 1 + ix - px + 2 * nx * (2 * px - 1)
-        if 0 <= ky < 3 and 0 <= kx < 3:
-            col = 2 * (2 * py + px) + nx
-            for color in range(3):
-                packed[idx // 4, 2 * color + ny, col, idx % 4, 2 * iy + ix] = w[color, :, ky, kx]
-    return torch.from_numpy(packed.reshape(15, 6, 32, 4))
+def _near_qk_half_fits(blk: Any, pq_n: Tensor, pk_n: Tensor, limit: float = 16000.0) -> int:
+    return _qk_group_half_fits(blk, 0, int(blk.n_near), pq_n, pk_n, limit=limit)
+
+
+def _far_qk_half_fits(blk: Any, pq_f: Tensor | None = None, pk_f: Tensor | None = None, limit: float = 16000.0) -> int:
+    if blk.n_far == 0:
+        return 1
+    if pq_f is None or pk_f is None:
+        pq_f, pk_f = blk.far_pos.factors_rect(32, 32)
+    return _qk_group_half_fits(blk, int(blk.n_near) * 24, int(blk.n_far), pq_f, pk_f, limit=limit)
 
 
 @torch.inference_mode()
@@ -346,8 +348,27 @@ class _AnyGraph:
     def ln_affine(self, x: str, mod: torch.nn.LayerNorm) -> str:
         return self.op("FR_AnyLayerNorm", x, self.f32(mod.weight), self.f32(mod.bias))
 
-    def eca_add_nhwc(self, base_nhwc: str, z_nhwc: str, eca_conv1d: torch.nn.Conv1d) -> str:
-        return self.op("FR_AnyEcaAdd", base_nhwc, z_nhwc, self.f32(eca_conv1d.weight.detach().float().view(3)))
+    def eca_add_nhwc(
+        self,
+        base_nhwc: str,
+        z_nhwc: str,
+        eca_conv1d: torch.nn.Conv1d,
+        *,
+        skip_nhwc: str | None = None,
+        skip_gain: Tensor | None = None,
+    ) -> str:
+        eca_w = self.f32(eca_conv1d.weight.detach().float().view(3))
+        if skip_nhwc is not None and skip_gain is not None:
+            return self.op(
+                "FR_AnyEcaAdd",
+                base_nhwc,
+                z_nhwc,
+                eca_w,
+                skip_nhwc,
+                self.f32(skip_gain.detach().float().view(128)),
+                has_skip=1,
+            )
+        return self.op("FR_AnyEcaAdd", base_nhwc, z_nhwc, eca_w)
 
     def local_detail_add(self, state: str, block_input: str, branch: Any) -> str:
         z = self.conv2d(
@@ -356,7 +377,25 @@ class _AnyGraph:
         )
         return self.eca_add_nhwc(state, self.nhwc(z), branch.eca)
 
-    def group_exit(self, taps: list[str], x: str, exit_mod: Any) -> str:
+    def conv3x3_res(self, x_nhwc: str, mod: torch.nn.Conv2d, *, mode: int) -> str:
+        w = (
+            mod.weight.detach()
+            .reshape(128, 4, 32, 3, 3)
+            .permute(1, 3, 4, 0, 2)
+            .reshape(36, 128, 32)
+            .contiguous()
+        )
+        return self.op("FR_AnyConv3x3Res", x_nhwc, self.lowp(w), self.bias_f32(mod, 128), mode=int(mode))
+
+    def group_exit(
+        self,
+        taps: list[str],
+        x: str,
+        exit_mod: Any,
+        *,
+        skip_nhwc: str | None = None,
+        skip_gain: Tensor | None = None,
+    ) -> str:
         depth = len(taps)
         if depth in (6, 7):
             w_d = exit_mod.dense.weight.detach().view(128, depth, 128).permute(1, 2, 0).contiguous()
@@ -370,13 +409,13 @@ class _AnyGraph:
             )
         else:
             y = self.op("Add", x, self.linear_nhwc(self.op("Concat", *taps, axis=3), exit_mod.dense))
-        z = self.nhwc(self.conv2d(self.nchw(y), exit_mod.edge._folded_conv))
-        return self.eca_add_nhwc(y, z, exit_mod.eca)
+        z = self.conv3x3_res(y, exit_mod.edge._folded_conv, mode=0)
+        return self.eca_add_nhwc(y, z, exit_mod.eca, skip_nhwc=skip_nhwc, skip_gain=skip_gain)
 
     def phase_crossing(self, s: str, x_primary: str, mod: Any) -> str:
         j = self.linear_nhwc(self.ln_affine(x_primary, mod.norm_x), mod.proj_x)
-        b_s, g_s_nchw = self.op("FR_AnyOriginShift", s, j, count=2, mode=0)
-        return self.op("Add", b_s, self.nhwc(self.conv2d(g_s_nchw, mod.conv_s)))
+        b_s = self.op("FR_AnyOriginShift", s, j, mode=2)
+        return self.conv3x3_res(b_s, mod.conv_s, mode=2)
 
     def standalone_ffn_add(self, x: str, norm_mod: Any, ffn_mod: Any) -> str:
         dw_w = ffn_mod.dw.weight.detach().float().view(128, 9).t().contiguous()
@@ -419,14 +458,24 @@ class _AnyGraph:
         emit_explore_ids: bool = False,
     ) -> tuple[str, tuple[str, str] | None, str | None]:
         pq_n, pk_n = blk.near_pos.factors_rect(8, 8)
-        fast_f16 = _far_qk_half_fits(blk) if blk.n_far > 0 else 1
-        if blk.n_far > 0 and fast_f16:
+        if not _pv_half_fits(
+            blk.qkvg.weight[192:320], blk.qkvg.bias[192:320], blk.norm1.weight, blk.norm1.bias
+        ):
+            raise FP16RangeError("Attention V bounds exceed the safe FP16 P@V chunk range.")
+        near_f16 = _near_qk_half_fits(blk, pq_n, pk_n)
+        if blk.n_far > 0:
+            pq_f, pk_f = blk.far_pos.factors_rect(32, 32)
+            far_f16 = _far_qk_half_fits(blk, pq_f, pk_f)
+        else:
+            pq_f = pk_f = None
+            far_f16 = 1
+        if (near_f16 and far_f16) if blk.n_far > 0 else bool(near_f16):
             self.half_qk_blocks += 1
         dw_w = blk.ffn.dw.weight.detach().float().view(128, 9).t().contiguous()
 
         if role == "std":
             if blk.n_far > 0:
-                pq_f, pk_f = blk.far_pos.factors_rect(32, 32)
+                assert pq_f is not None and pk_f is not None
                 pq_f_t, pk_f_t = self.f16(pq_f), self.f16(pk_f)
             else:
                 pq_f_t = pk_f_t = self._dummy_pf_f16
@@ -456,7 +505,8 @@ class _AnyGraph:
                 n_near=int(blk.n_near),
                 near_shift=int(blk.near_shift),
                 far_shift=16 if blk.far_shift else 0,
-                half_qk=int(fast_f16),
+                half_qk_near=int(near_f16),
+                half_qk_far=int(far_f16),
                 rev=int(rev),
             )
             return out, seed_state, reuse_ids
@@ -481,12 +531,12 @@ class _AnyGraph:
                 self.f16(iq),
                 self.f32(ik),
                 self.f32(freq),
-                count=3,
-                mode=0,
-                n_near=int(blk.n_near),
-                half_qk=int(fast_f16),
-                emit_ids=1,
-            )
+                    count=3,
+                    mode=0,
+                    n_near=int(blk.n_near),
+                    half_qk=int(far_f16),
+                    emit_ids=1,
+                )
             out_seed_state = (s_ids, s_mass)
             cur_ids = s_ids
         elif role == "explore":
@@ -503,7 +553,7 @@ class _AnyGraph:
                     count=2,
                     mode=1,
                     n_near=int(blk.n_near),
-                    half_qk=int(fast_f16),
+                    half_qk=int(far_f16),
                     emit_ids=1,
                 )
                 cur_ids = e_ids
@@ -519,7 +569,7 @@ class _AnyGraph:
                     count=1,
                     mode=1,
                     n_near=int(blk.n_near),
-                    half_qk=int(fast_f16),
+                    half_qk=int(far_f16),
                     emit_ids=0,
                 )
         elif role == "reuse":
@@ -534,7 +584,7 @@ class _AnyGraph:
                 count=1,
                 mode=2,
                 n_near=int(blk.n_near),
-                half_qk=int(fast_f16),
+                half_qk=int(far_f16),
                 emit_ids=0,
             )
         else:
@@ -561,6 +611,7 @@ class _AnyGraph:
             self.bias_f32(blk.ffn.fc2, 128),
             n_near=int(blk.n_near),
             near_shift=int(blk.near_shift),
+            half_qk_near=int(near_f16),
         )
         return out, out_seed_state, cur_ids
 
@@ -609,12 +660,16 @@ class _AnyGraph:
                     state = self.local_detail_add(state, block_input, local[local_start + i // 2])
                 reads.append(state)
                 if group.mid_conv is not None and i + 1 == group.mid_idx:
-                    state = self.op("Add", state, self.nhwc(self.conv2d(self.nchw(state), group.mid_conv)))
+                    state = self.conv3x3_res(state, group.mid_conv, mode=1)
                     rev = 0
 
-            state = self.group_exit(reads, state, group.six)
-            ggain = self.lowp(model.plus.group_gain[g_idx].view(1, 1, 1, 128))
-            state = self.op("Add", state, self.op("Mul", group_input, ggain))
+            state = self.group_exit(
+                reads,
+                state,
+                group.six,
+                skip_nhwc=group_input,
+                skip_gain=model.plus.group_gain[g_idx],
+            )
 
             if g_idx == 0:
                 s_state = self.phase_crossing(s_state, state, model.cross_g0)
@@ -634,7 +689,7 @@ class _AnyGraph:
         assert x_g2 is not None and s_g2 is not None
 
         # G5 bridge
-        y_state = self.op("Add", state, self.nhwc(self.conv2d(self.nchw(state), model.mid_conv_g5)))
+        y_state = self.conv3x3_res(state, model.mid_conv_g5, mode=1)
         dy_lr = self.pixel_shuffle2(self.nchw(self.linear_nhwc(y_state, model.chart_d)))
         ef_lr = self.nchw(self.linear_nhwc(self.nhwc(full), model.chart_e))
         chart_c = int(model.chart_e.weight.shape[0])
@@ -669,32 +724,29 @@ class _AnyGraph:
                 u = cur
         h13 = cur
 
-        # Multi-tap synthesis
+        # Multi-tap synthesis (fused 3-tap readout + residual)
         theta_t = float(torch.tanh(model.cell2_theta.detach().float()).item())
         alpha_u = 1.0 + 0.5 * theta_t
-        a_m1 = 0.5 * theta_t
-        d1 = self.op(
-            "Add",
-            self.op("Sub", self.scale_lowp(self.op("Add", h2, u), 0.5), z0),
-            self.scale_lowp(self.op("Sub", u, h2), 0.5 * a_m1),
-        )
-        x5_prime = self.op(
-            "Add",
-            self.op(
-                "Add",
-                y_state,
-                self.scale_lowp(
-                    self.op(
-                        "Add",
-                        self.linear_nhwc(self.op("Sub", h1, z0), model.synth_0),
-                        self.linear_nhwc(d1, model.synth_1),
-                    ),
-                    0.5,
-                ),
+        w_mt = torch.stack(
+            (
+                model.synth_0.weight.detach().float().t() * 0.5,
+                model.synth_1.weight.detach().float().t() * 0.5,
+                model.g5_proj13.weight.detach().float().t() * 0.25,
             ),
-            self.scale_lowp(self.linear_nhwc(self.op("Sub", h13, u), model.g5_proj13), 0.25),
+            dim=0,
+        ).contiguous()
+        x5_prime = self.op(
+            "FR_AnyMultiTapReadout",
+            y_state,
+            z0,
+            h1,
+            h2,
+            u,
+            h13,
+            self.lowp(w_mt),
+            c_u=float(0.5 * alpha_u),
         )
-        g_state = self.op("Add", x5_prime, self.nhwc(self.conv2d(self.nchw(x5_prime), model.conv_g5)))
+        g_state = self.conv3x3_res(x5_prime, model.conv_g5, mode=1)
         s_state = self.phase_crossing(s_state, g_state, model.cross_g5)
 
         # Dual-origin tail
@@ -750,22 +802,15 @@ class _AnyGraph:
         ph_out = self.conv2d(pv, ph.in_conv, weight=w12, bias=b12, padding=(1, 1), groups=1)
         out_pre = self.op("Add", self.conv2d(t_act, model.tail_last), ph_out)
 
-        # HR reconstruction via fused FR_AnyPlusFuse59 (+ FR_AnyLumaGuard on Denoise)
-        up = model.plus.up
-        u_x = self.op("Gelu", self.conv2d(body, up[0]), approximate="none")
-        u_x = self.pixel_shuffle2(self.pixel_attention(self.conv2d(u_x, up[2]), up[3]))
-
         out_nhwc = self.pixel_attention_to_nhwc(out_pre, model.pre_rgb_pa, scale2=True)
         detail_nhwc = self.pixel_attention_to_nhwc(self.conv2d(t_prime, model.plus.project), model.plus.project_pa)
-        u_x_nhwc = self.pixel_attention_to_nhwc(self.conv2d(u_x, up[5]), up[6])
         raw = self.op(
-            "FR_AnyPlusFuse59",
+            "FR_AnyPlusFuse27",
             INPUT,
             out_nhwc,
             self.nhwc(t_prime),
             detail_nhwc,
-            u_x_nhwc,
-            self.lowp(_pack_hr59_f32(model)),
+            self.lowp(_pack_hr27_f32(model)),
             emit_base=0,
         )
         if model.luma_guard is not None:
@@ -802,7 +847,10 @@ def _graph_digest(proto: onnx.ModelProto) -> str:
         elif w.data_type in (TensorProto.FLOAT, TensorProto.FLOAT16):
             if not np.isfinite(nh.to_array(raw)).all():
                 raise UserError(f"Non-finite weight in FlashRelay graph: {w.name}")
-        w.ClearField("raw_data")
+        # Keep INT32 / INT64 control tensors (reshape dims, slice indices, pad amounts, perm_idx)
+        # in the digest so tampering with indexing or shape constants invalidates topology!
+        if w.data_type in (TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16):
+            w.ClearField("raw_data")
     return hashlib.sha256(desc.SerializeToString(deterministic=True)).hexdigest()
 
 
@@ -829,7 +877,7 @@ def export_onnx_any(
         raise UserError(str(error)) from error
 
     cls, revision = ANY_REVISIONS[family]
-    source_schema = state["_flashrelay_schema"].tolist()
+    source_schema = list(cls._schema)
     try:
         net = cls.from_state_dict(state).eval()
         model = _fold(net)
@@ -841,7 +889,7 @@ def export_onnx_any(
         resolved_precision = "bf16" if max_peak > 16000.0 else "fp16"
     elif precision in ("bf16", "fp16"):
         if precision == "fp16" and max_peak > 16000.0:
-            raise UserError(
+            raise FP16RangeError(
                 f"Unsafe FP16 activation peak ({max_peak:.1f} > 16000); use --precision bf16 (or --precision auto)."
             )
         resolved_precision = precision
@@ -938,6 +986,22 @@ def read_manifest_any(proto: onnx.ModelProto, manifest: dict[str, Any]) -> dict[
     alpha_u = structure.get("alpha_u")
     if not isinstance(alpha_u, (int, float)) or not (0.5 <= float(alpha_u) <= 1.5):
         raise UserError("Invalid FlashRelay synthesis coefficient in manifest.")
+    # Validate ONNX graph I/O names, dtypes, and static shapes match the manifest specialization.
+    if len(proto.graph.input) != 1 or len(proto.graph.output) != 1:
+        raise UserError("FlashRelay ONNX graph must have exactly 1 input and 1 output.")
+    g_in, g_out = proto.graph.input[0], proto.graph.output[0]
+    in_dims = [d.dim_value for d in g_in.type.tensor_type.shape.dim]
+    out_dims = [d.dim_value for d in g_out.type.tensor_type.shape.dim]
+    if (
+        g_in.name != INPUT
+        or g_out.name != OUTPUT
+        or g_in.type.tensor_type.elem_type != TensorProto.FLOAT
+        or g_out.type.tensor_type.elem_type != TensorProto.FLOAT
+        or in_dims != [1, 3, height, width]
+        or out_dims != [1, 3, height * 2, width * 2]
+    ):
+        raise UserError("FlashRelay ONNX graph I/O signature does not match manifest specialization.")
+
     topology = _graph_digest(proto)
     if structure.get("topology") != topology:
         raise UserError("Unexpected FlashRelay W8 graph topology or tampered ONNX nodes.")

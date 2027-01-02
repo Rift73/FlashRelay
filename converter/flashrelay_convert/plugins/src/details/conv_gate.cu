@@ -304,7 +304,9 @@ public:
 
 nvinfer1::IPluginCreatorInterface* const* six_group_conv_gate(int32_t& n) noexcept {
     static conv_gate::convgate97::ConvGateCreator creator;
-    static nvinfer1::IPluginCreatorInterface* const creators[] = {&creator};
-    n = 1;
+    static conv_gate::Creator<conv_gate::Fusion<6>> dense6;
+    static conv_gate::Creator<conv_gate::Fusion<7>> dense7;
+    static nvinfer1::IPluginCreatorInterface* const creators[] = {&creator, &dense6, &dense7};
+    n = 3;
     return creators;
 }

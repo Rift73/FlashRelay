@@ -69,9 +69,23 @@ def _run_selective_ckpt(fn: Any, *args: Any, policy: Any = _selective_checkpoint
 # ---------------------------------------------------------------------------
 # Architecture Constants & Dual-Origin Grid Helpers
 # ---------------------------------------------------------------------------
-# Six revision 4: near window, no overlap window or exits, trunk width, RGB phases.
-_DETAILS_SCHEMA = (-6, 4, 8, 0, 0, 128, 12)
-_DENOISE_SCHEMA = (-6, 5, 8, 0, 0, 128, 12)
+# Family, revision, near window, overlap window and exits, trunk width, RGB phases.
+_LEGACY_DETAILS_SCHEMA = (-6, 4, 8, 0, 0, 128, 12)
+_LEGACY_DENOISE_SCHEMA = (-6, 5, 8, 0, 0, 128, 12)
+_DETAILS_SCHEMA = (-6, 6, 8, 0, 0, 128, 12)
+_DENOISE_SCHEMA = (-6, 7, 8, 0, 0, 128, 12)
+_HR27_UPGRADES = {
+    _LEGACY_DETAILS_SCHEMA: _DETAILS_SCHEMA,
+    _LEGACY_DENOISE_SCHEMA: _DENOISE_SCHEMA,
+}
+_LEGACY_UP_SHAPES = {
+    "plus.up.0.weight": (32, 128, 3, 3),
+    "plus.up.0.bias": (32,),
+    **{f"plus.up.{i}.weight": (128, 32, 3, 3) for i in (2, 5)},
+    **{f"plus.up.{i}.bias": (128,) for i in (2, 5)},
+    **{f"plus.up.{i}.pa_conv.weight": (128, 128, 1, 1) for i in (3, 6)},
+    **{f"plus.up.{i}.pa_conv.bias": (128,) for i in (3, 6)},
+}
 _RGB_MEAN = (0.4488, 0.4371, 0.4040)
 _AMP_BOUND = 2.0
 _SQRT_2 = math.sqrt(2.0)
@@ -384,6 +398,33 @@ def normalize_state_dict(state_dict: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _check_hr_layout(state_dict: Mapping[str, Any], prefix: str, marker: tuple[int, ...]) -> None:
+    legacy = marker in _HR27_UPGRADES
+    head = state_dict.get(prefix + "plus.hr.weight")
+    if not isinstance(head, Tensor) or head.shape != (3, 48 if legacy else 16, 3, 3):
+        raise ValueError("FlashRelay HR readout does not match the checkpoint schema.")
+    up = {
+        k[len(prefix):]: tuple(v.shape) if isinstance(v, Tensor) else None
+        for k, v in state_dict.items() if k.startswith(prefix + "plus.up.")
+    }
+    if up != (_LEGACY_UP_SHAPES if legacy else {}):
+        raise ValueError("FlashRelay upsampling branch does not match the checkpoint schema.")
+
+
+def _upgrade_hr27(
+    state_dict: dict[str, Tensor], prefix: str, marker: tuple[int, ...]
+) -> dict[str, Tensor]:
+    """Drop only the old body upsampler; the first 16 channels are projected detail."""
+    if marker not in _HR27_UPGRADES:
+        return state_dict
+    mapped = {k: v for k, v in state_dict.items() if not k.startswith(prefix + "plus.up.")}
+    key = prefix + "plus.hr.weight"
+    mapped[key] = state_dict[key][:, :16].clone(memory_format=torch.contiguous_format)
+    schema = prefix + "_flashrelay_schema"
+    mapped[schema] = state_dict[schema].new_tensor(_HR27_UPGRADES[marker])
+    return mapped
+
+
 def resolve_checkpoint_schema(
     state_dict: Mapping[str, Any], *, prefix: str = ""
 ) -> tuple[str, bool, bool]:
@@ -391,13 +432,14 @@ def resolve_checkpoint_schema(
     raw = state_dict.get(prefix + "_flashrelay_schema")
     if isinstance(raw, Tensor) and raw.dtype == torch.int32 and raw.ndim == 1:
         marker = tuple(raw.tolist())
-        if marker in (_DETAILS_SCHEMA, _DENOISE_SCHEMA):
+        if marker in (_DETAILS_SCHEMA, _DENOISE_SCHEMA) or marker in _HR27_UPGRADES:
             if any(k.startswith(prefix + "groups.") and ".six.ocab." in k for k in state_dict):
                 raise ValueError("FlashRelay W8 cannot load OCAB weights.")
             for name in ("hr_refine.weight", "plus.group_gain", "plus.project.weight", "plus.hr.weight"):
                 if prefix + name not in state_dict:
                     raise ValueError(f"FlashRelay W8 is missing reconstruction weight {name}.")
-            if marker == _DENOISE_SCHEMA:
+            _check_hr_layout(state_dict, prefix, marker)
+            if marker in (_DENOISE_SCHEMA, _LEGACY_DENOISE_SCHEMA):
                 strength = state_dict.get(prefix + "luma_guard.strength")
                 if not isinstance(strength, Tensor) or strength.shape != (2,):
                     raise ValueError("FlashRelay Denoise requires both luma guard strengths.")
@@ -2286,26 +2328,14 @@ class ParallelReconstruction(nn.Module):
         self.local = nn.ModuleList(LocalDetail() for _ in range(6))
         self.project = nn.Conv2d(32, 64, 3, padding=1)
         self.project_pa = PixelAttention(64)
-        self.up = nn.Sequential(
-            nn.Conv2d(128, 32, 3, padding=1),
-            nn.GELU(),
-            nn.Conv2d(32, 128, 3, padding=1),
-            PixelAttention(128),
-            nn.PixelShuffle(2),
-            nn.Conv2d(32, 128, 3, padding=1),
-            PixelAttention(128),
-            nn.PixelShuffle(2),
-        )
-        # Keep the old 11-channel readout and its AdamW moments intact.
-        # At export the two linear kernels concatenate into a 59-channel readout.
-        self.hr = nn.Conv2d(16 + 32, 3, 3, padding=1, bias=False)
+        # These 16 projected channels join the original 11 at export.
+        self.hr = nn.Conv2d(16, 3, 3, padding=1, bias=False)
         nn.init.zeros_(self.hr.weight)
 
-    def forward(self, body: Tensor, t_prime: Tensor, h: int, w: int) -> Tensor:
+    def forward(self, t_prime: Tensor, h: int, w: int) -> Tensor:
         detail = F.pixel_shuffle(self.project_pa(self.project(t_prime)), 2)
-        features = torch.cat((detail, self.up(body)), dim=1)
         # Match the original output boundary: crop before, not after, the HR filter.
-        return self.hr(features[:, :, :h, :w])
+        return self.hr(detail[:, :, :h, :w])
 
 
 class FlashRelayDetails(nn.Module):
@@ -2324,7 +2354,7 @@ class FlashRelayDetails(nn.Module):
         self.use_check = bool(use_check)
         self.g5_roles = dict(_G5_IET_ROLES)
         self.compile_cache_key_tag = (
-            f"flashrelay-details-w8-hr59-local6-check{int(self.use_check)}"
+            f"flashrelay-details-w8-hr27-local6-check{int(self.use_check)}"
         )
         self.register_buffer(
             "_flashrelay_schema", torch.tensor(self._schema, dtype=torch.int32)
@@ -2555,10 +2585,11 @@ class FlashRelayDetails(nn.Module):
         family, _, _ = resolve_checkpoint_schema(state_dict, prefix=prefix)
         if family != self._family:
             raise ValueError(f"Expected a {self._family} checkpoint.")
-        return state_dict
+        marker = tuple(state_dict[prefix + "_flashrelay_schema"].tolist())
+        return _upgrade_hr27(state_dict, prefix, marker)
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
-        self.map_state_dict(state_dict, prefix)
+        mapped = self.map_state_dict(state_dict, prefix)
         for name, value in state_dict.items():
             if (
                 name.startswith(prefix)
@@ -2569,6 +2600,9 @@ class FlashRelayDetails(nn.Module):
                     raise ValueError(
                         f"Expected finite, unfolded FP32 training weights: {name}"
                     )
+        if mapped is not state_dict:
+            state_dict.clear()
+            state_dict.update(mapped)
         super()._load_from_state_dict(state_dict, prefix, *args)
 
     def forward(self, x: Tensor) -> Tensor:
@@ -2855,7 +2889,7 @@ class FlashRelayDetails(nn.Module):
         hr = F.pixel_shuffle(torch.cat((out, t_prime), dim=1), self.scale)
         hr = hr[:, :, : h * self.scale, : w * self.scale]
         correction = self.hr_refine(hr)
-        extra = self.plus(body, t_prime, h * 2, w * 2)
+        extra = self.plus(t_prime, h * 2, w * 2)
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             base = F.interpolate(
                 x.float(), scale_factor=self.scale, mode="bicubic", align_corners=False
@@ -2924,7 +2958,7 @@ class FlashRelayDenoise(FlashRelayDetails):
     def __init__(self, scale: int = 2, use_check: bool = False) -> None:
         super().__init__(scale=scale, use_check=use_check)
         self.luma_guard = LumaGuard()
-        self.compile_cache_key_tag = f"flashrelay-denoise-w8-guard4-check{int(self.use_check)}"
+        self.compile_cache_key_tag = f"flashrelay-denoise-w8-guard4-hr27-check{int(self.use_check)}"
 
     @classmethod
     def from_details(
@@ -2936,6 +2970,7 @@ class FlashRelayDenoise(FlashRelayDetails):
         if family != "flashrelay_details":
             raise ValueError("Denoise transfer requires an unfused W8 Details checkpoint.")
         model = cls(scale=scale, use_check=use_check)
+        weights = _upgrade_hr27(weights, "", tuple(weights["_flashrelay_schema"].tolist()))
         weights["_flashrelay_schema"] = model._flashrelay_schema.detach().clone()
         weights["luma_guard.strength"] = model.luma_guard.strength.detach().clone()
         model.load_state_dict(weights, strict=True)

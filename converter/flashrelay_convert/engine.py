@@ -99,11 +99,10 @@ def build_engine(
     cap = gpu_capability(gpu)
     plugin_family = plugin_family_from_manifest(manifest)
     precision = str(spec.get("precision", "fp16"))
-    if plugin_family == "flashrelay_details" and plugin_lib is None and cap < (12, 0):
+    if plugin_family == "flashrelay_details" and plugin_lib is None and cap < (8, 0):
         raise UserError(
-            f"This static 576x576 flashrelay_details ONNX targets SM 12.0+ (GPU {gpu} is SM {cap[0]}.{cap[1]}). "
-            "Build directly from the .safetensors/.pth checkpoint (or re-export ONNX with --backend any) "
-            "to use the multi-arch SM 8.0-12.0+ plugin library."
+            f"The static 576x576 flashrelay_details backend requires NVIDIA Ampere (SM 8.0) or newer "
+            f"(GPU {gpu} is SM {cap[0]}.{cap[1]})."
         )
     if plugin_family == "flashrelay_any" and cap < (8, 0):
         raise UserError(

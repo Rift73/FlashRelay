@@ -43,7 +43,7 @@ def main() -> None:
         except metadata.PackageNotFoundError:
             pass
 
-    for family, expected in (("flashrelay_details", 32), ("flashrelay_denoise", 33), ("flashrelay_any", 14)):
+    for family, expected in (("flashrelay_details", 33), ("flashrelay_denoise", 34), ("flashrelay_any", 16)):
         try:
             lib_path = plugin_library_path(family=family)
         except FileNotFoundError as err:

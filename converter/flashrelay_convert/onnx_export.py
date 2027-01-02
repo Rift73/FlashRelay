@@ -8,7 +8,7 @@ from typing import Any
 
 import onnx
 
-from . import UserError
+from . import FP16RangeError, UserError
 from . import onnx_export_any as _any
 from . import onnx_export_details as _w8
 from .checkpoint import detect_family, read_state
@@ -52,13 +52,8 @@ def export_onnx(
     if backend == "auto" and target_size == STATIC_SIZE and precision in ("auto", "fp16"):
         try:
             return _w8.export_onnx(checkpoint, state, scale, target_size, family)
-        except UserError as err:
-            msg = str(err)
-            is_fp16_range = (
-                "Unsafe FP16 activation" in msg
-                or "Attention bounds exceed this FP16 engine's safe range" in msg
-            )
-            if precision == "auto" and is_fp16_range:
+        except FP16RangeError:
+            if precision == "auto":
                 return _any.export_onnx_any(
                     checkpoint, state, scale, target_size, family, precision="bf16"
                 )

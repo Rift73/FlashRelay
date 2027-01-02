@@ -18,11 +18,11 @@ $$y = \operatorname{Bicubic}_{2\times}(x) + R(x) \tag{1}$$
 | Property | `flashrelay_details` | `flashrelay_denoise` |
 |---|---|---|
 | Factory / scale | `flashrelay_details(scale=2, use_check=False)` | `flashrelay_denoise(scale=2, use_check=False)` |
-| Checkpoint schema | `[-6, 4, 8, 0, 0, 128, 12]` (raw) | `[-6, 5, 8, 0, 0, 128, 12]` (raw) |
+| Checkpoint schema | `[-6, 6, 8, 0, 0, 128, 12]` (raw) | `[-6, 7, 8, 0, 0, 128, 12]` (raw) |
 | Backbone layout | Dual-origin PU2 (128 channels), 33 blocks in G0–G4, regional Flash-ATD, 13 blocks in G5 | Same W8 backbone and exits |
 | Exit refinement (2 blocks) | Private exit tower (`priv_block`, `priv_block_2`) on Haar-packed tail/tap/stem feedback | Same private exit tower |
-| Reconstruction | RGB and phase residuals, HR convolution and parallel 32-channel upsampling path | Same reconstruction, followed by `LumaGuard` |
-| Parameters | 14,247,966 trainable / 9,714,302 folded | 14,247,968 trainable / 9,714,304 folded |
+| Reconstruction | RGB and phase residuals, 11-channel HR correction and 16-channel projected detail | Same reconstruction, followed by `LumaGuard` |
+| Parameters | 14,103,198 trainable / 9,569,534 folded | 14,103,200 trainable / 9,569,536 folded |
 
 The 48 bifocal blocks include two exit-refinement blocks. The families share a layout, not a state dictionary.
 
@@ -63,7 +63,7 @@ $$B(u,\, v + \Delta) = \sum_{f=1}^{4} \Big[\, a_f \cos\!\big(\omega_f^\top (u - 
 
 ### 2.5  Different paths to RGB
 
-**Details.** Each G0–G4 exit adds a learned projection of all block outputs to the final block, then applies a channel-gated edge convolution as a residual. In G0 and G1, blocks 0, 2 and 4 each add a local branch from the block input before the history tap. The final readout combines two packed origins, a G2 tap and private refinement. In parallel, a 32-channel path uses two successive 2× PixelShuffle stages with pixel attention. A separate LR feature projection supplies 16 HR channels. In the TensorRT graph, the 11-channel HR correction and the 48-channel parallel correction become one 59-channel projection. This model can predict RGB detail directly; it has no hard constraint preventing a color change on neutral input.
+**Details.** Each G0–G4 exit adds a learned projection of all block outputs to the final block, then applies a channel-gated edge convolution as a residual. In G0 and G1, blocks 0, 2 and 4 each add a local branch from the block input before the history tap. The final readout combines two packed origins, a G2 tap and private refinement. A projection with pixel attention and 2× PixelShuffle supplies 16 HR channels. The TensorRT graph combines these with the original 11-channel HR correction in one 27-channel readout. There is no separate 32-channel body upsampler. This model can predict RGB detail directly; it has no hard constraint preventing a color change on neutral input.
 
 **Denoise.** The same reconstruction runs first. `LumaGuard` estimates a repeating brightness error from the residual over bicubic at each subpixel position. It reduces this correction near edges and regular input patterns, then smooths weak, dense, non-repeating texture. This can soften grain already present in the input. Choose Details to retain it. Both corrections are active at initialization. Two learned parameters scale the local grid correction (0.875–1.125) and grain blend (0.68–1.00); they cannot turn these operations off. The same correction is applied to R, G and B. Brightening stops when the highest channel reaches 1; darkening stops when the lowest reaches 0. Pixels already at or outside either limit are left unchanged. It cannot recover color missed by the backbone, remove every grid or guarantee unchanged color after additional training.
 
@@ -93,7 +93,9 @@ with torch.inference_mode():
     sr = deploy(torch.rand(1, 3, 256, 256))
 ```
 
-For raw FP32 checkpoints, use `FlashRelayDetails.from_state_dict(state)` or `FlashRelayDenoise.from_state_dict(state)`. Details requires the W8 marker above, all six local branches and both HR paths. Six revisions 1–3 contain OCAB and are incompatible. The W16 experiment (`[-6, 4, 16, 0, 0, 128, 12]`) can have the same parameter shapes but uses different windows and shifts. Do not relabel either checkpoint or reuse its optimizer state. Legacy v4 Denoise (`[12, 0, 0]`) needs the earlier code and converter.
+For raw FP32 checkpoints, use `FlashRelayDetails.from_state_dict(state)` or `FlashRelayDenoise.from_state_dict(state)`. The loader also accepts complete previous W8 checkpoints (Details `[-6, 4, 8, 0, 0, 128, 12]`, Denoise `[-6, 5, 8, 0, 0, 128, 12]`). It drops `plus.up.*` and keeps the first 16 input channels of `plus.hr.weight` in memory. This changes the prediction; it does not overwrite the file or convert optimizer state. Resume an old training run only with a trainer that migrates its optimizer too.
+
+Six revisions 1–3 with OCAB, the W16 experiment and legacy v4 Denoise (`[12, 0, 0]`) need their original implementations. Do not relabel these checkpoints.
 
 To initialize the new Denoise model, use `FlashRelayDenoise.from_details(state)` or the converter from the repository root:
 
@@ -120,7 +122,7 @@ This source build targets Linux x86-64, SM 12.0, PyTorch CUDA 13.4 commit `45a70
 
 ### TensorRT Deployment
 
-The [TensorRT converter](converter/README.md) identifies both families by the raw schemas above. Regenerate ONNX and engine files from a matching checkpoint. The bundled Details (32 creators, SM 12.0 + PTX) and Denoise (33 creators, adding `Six_LumaGuard`) libraries specialize the `576×576` FP16 graph, while the multi-arch `flashrelay_any` library (14 `FR_Any*` creators, SM 8.0/8.6/8.9/12.0 + PTX) adds arbitrary fixed resolutions (`--size WxH`, multiples of 4 `>= 32×32`), Ampere/Ada support for `flashrelay_details`, and overflow-safe BF16 residual-trunk builds (`--precision auto|bf16`). Each engine embeds its matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
+The [TensorRT converter](converter/README.md) identifies both families by their checkpoint schemas. **Regenerate ONNX files and engines** for the new readout. The fixed `576×576` FP16 plugins support SM 8.0/8.6/8.9/12.0 + PTX for both families, plus SM 7.5 for Denoise. The `flashrelay_any` library adds arbitrary fixed resolutions (`--size WxH`, multiples of 4 `>= 32×32`) and BF16 residual-trunk builds on SM 8.0+. Each engine embeds its matching CUDA library, so a compatible TensorRT runtime can load a trusted engine without an external plugin file:
 
 ```text
 flashrelay-convert model.safetensors --size 576x576

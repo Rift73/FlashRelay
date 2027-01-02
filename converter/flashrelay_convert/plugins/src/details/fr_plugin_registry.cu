@@ -63,7 +63,6 @@ Creator* const* six_group_stem_cross(int32_t&) noexcept;
 Creator* const* six_group_conv_cross(int32_t&) noexcept;
 Creator* const* six_group_hr_writer(int32_t&) noexcept;
 Creator* const* six_group_hr_prime(int32_t&) noexcept;
-Creator* const* six_group_pixel_attention(int32_t&) noexcept;
 Creator* const* six_group_tail_attention(int32_t&) noexcept;
 #ifdef FR_DENOISE
 Creator* const* six_group_luma_guard(int32_t&) noexcept;
@@ -80,6 +79,8 @@ constexpr char const* names[] = {
     "Six_ECA",
     "Six_PreRGB",
     "Six_ConvGate",
+    "Six_Dense6",
+    "Six_Dense7",
     "Six_TailPA43",
     "Six_DuoV1",
     "Six_DuoExit",
@@ -100,9 +101,8 @@ constexpr char const* names[] = {
     "Six_CrossB",
     "Six_StemCrossB",
     "Six_ConvCrossB",
-    "Six_PlusFuse59",
+    "Six_PlusFuse27",
     "Six_Prime32",
-    "Six_PlainPA128",
 #ifdef FR_DENOISE
     "Six_LumaGuard",
 #endif
@@ -151,7 +151,6 @@ struct Registry {
             six_group_conv_cross,
             six_group_hr_writer,
             six_group_hr_prime,
-            six_group_pixel_attention,
             six_group_tail_attention,
 #ifdef FR_DENOISE
             six_group_luma_guard,
